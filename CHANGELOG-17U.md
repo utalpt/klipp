@@ -9,6 +9,29 @@ The fork's priority: log video, above all from George's camera mods for the Xiao
 other log profiles, HLG out); their Dolby Vision video next. All while staying a general video editor for any phone
 and any footage.
 
+## 0.23.0-alpha.15-17u.2
+
+A quick release, still on Klipp 0.23.0-alpha.15, for exports with titles that failed (reported by u1tr0nex in
+issue #3). Klipp 0.23.0-alpha.16 comes in the next release. Everything below was tested on a Xiaomi 17 Ultra.
+
+From Klipp (Flabbjaxaren's fix, taken ahead of 0.23.0-alpha.16):
+
+- An export with a timeline look over two layers keeps the upper layer.
+
+From Klipp Lab:
+
+- Titles in an export that keeps HDR (HDR · keep, Dolby Vision · keep HDR): the export stopped at once with "Video
+  frame processing error" - Media3 took a title for an Ultra HDR picture and asked for its gain map. Titles and
+  captions now go in as SDR pictures at HDR reference white (75 % HLG, 203 nits). Measured in an HLG export: the
+  title text sits at 75 %. HDR · keep is Klipp's (since 0.16.1); Dolby Vision · keep HDR is Klipp Lab's.
+- An empty stretch on a layer in those exports (e.g. a title running past the last clip): the export stopped
+  partway ("configured for HDR output, but received SDR input"), as the stretch was filled with an SDR blank
+  picture. It's now HDR black: a short black HLG or PQ clip made for the export. Tested with HDR · keep and Dolby
+  Vision · keep HDR.
+- Share log: Settings → About → Share log (also on the bug report page) saves the app's log - this run, the run
+  before, the last crash and the end of the RAW develop log - to Download/Klipp Lab and opens the share sheet, so
+  a log can be sent without a computer. The bug report form on GitHub has a field for it.
+
 ## 0.23.0-alpha.15-17u.1
 
 Based on Klipp 0.23.0-alpha.15 (see Klipp's changelog: among them 5.1 sound played whole, folded down to stereo;

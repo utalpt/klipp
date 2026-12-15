@@ -1,5 +1,9 @@
 package se.gendut.klipp
 
+import kotlinx.coroutines.launch
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.getValue
+
 import android.content.Context
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
@@ -156,6 +160,7 @@ private fun ColumnScope.AboutTop(nav: AboutNav) {
         modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp).testTag("about:fork"))
     // (reports first: what people come here for most)
     LinkRow("🐞 " + stringResource(R.string.about_feedback_bug), stringResource(R.string.about_feedback_bug_hint), "about:bug") { nav.stack.add(AboutStep.Feedback(Feedback.Kind.BUG)) }
+    ShareLogRow()
     LinkRow("💡 " + stringResource(R.string.about_feedback_idea), stringResource(R.string.about_feedback_idea_hint), "about:idea") { nav.stack.add(AboutStep.Feedback(Feedback.Kind.IDEA)) }
     for ((title, url, tag) in KlippLabAbout.LINKS) LinkRow(title, url, tag) { runCatching { links.openUri(url) } }
     LinkRow("🙏 Credits", "Whose work Klipp Lab is built on", "about:credits") { nav.stack.add(AboutStep.Credits) }
@@ -182,7 +187,24 @@ private fun ColumnScope.FeedbackPage(kind: Feedback.Kind) {
     LinkRow(stringResource(R.string.about_feedback_github), stringResource(R.string.about_feedback_github_hint), "feedback:github") {
         runCatching { links.openUri(Feedback.githubUrl(kind, info)) }
     }
+    if (kind == Feedback.Kind.BUG) ShareLogRow()
     // (Klipp Lab: no e-mail row - Klipp's address is Flabbjaxaren's; Klipp Lab's reports go to its GitHub issues)
+}
+
+/** Klipp Lab: saves the app's log to Download/Klipp Lab and opens the share sheet (see [LogShare17u]). */
+@Composable
+private fun ShareLogRow() {
+    val ctx = LocalContext.current
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    var note by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf<String?>(null) }
+    LinkRow("📋 " + stringResource(R.string.about17u_share_log), note ?: stringResource(R.string.about17u_share_log_hint), "about:log") {
+        scope.launch {
+            val uri = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { LogShare17u.save(ctx) }
+            if (uri == null) { note = ctx.getString(R.string.about17u_share_log_failed); return@launch }
+            note = ctx.getString(R.string.about17u_share_log_saved)
+            runCatching { ctx.startActivity(LogShare17u.shareIntent(uri)) }
+        }
+    }
 }
 
 /** Where bug reports and feature wishes go, and what they carry (the version and the phone – nothing else). */

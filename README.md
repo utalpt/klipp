@@ -43,6 +43,7 @@ Its focus: **log video, RAW video and HDR** from phone cameras, graded and expor
 - 🖐️ **Drag to reframe** a filling clip on the monitor: it stops at the frame's edge for good, so no black shows (Klipp's lets go when pushed on)
 - ⏱️ **Standard frame rates** for phone clips (58.6 → 60)
 - 📤 **Export screen** with progress, time left and speed · clip count on the edit page
+- 🌗 **Titles in HDR exports** that keep HDR (HDR · keep, Dolby Vision · keep HDR): titles and captions at HDR reference white (75 % HLG), and an empty stretch on a layer in HDR black, so the export doesn't stop
 - 📥 **Import:** Pictures, delete files from the phone, a picture on ProRes and CineForm cards, tags on the cards (the log curve the file names or Xiaomi's LOG, HLG / PQ, DOLBY VISION, 10-BIT, the codec, LOG? for a MotionCam pair Klipp doesn't read) and a Log chip · ℹ️ **Clip details** (ⓘ): the last picked clip's specs - video or RAW (.mcraw, .rraw, DNG, .CRAW) - with HDR10's mastering display, MaxCLL and MaxFALL, and a Dolby Vision clip's brightness in nits from its own metadata
 - 🎬 **Blackmagic Camera MOV** files open (Android refused their empty metadata fields) · **iPhone spatial audio** (APAC), which Android can't decode, is left off the timeline instead of coming in as a silent clip
 - 🎛️ **Insta360 I-Log** as an input (X6 and Luna): suggested for a clip from the X6 that says it's I-Log; a clip exported from Insta360's app is picked by hand. Klipp Lab doesn't edit 360 video: reframe it to a flat video in Insta360's app first
@@ -54,6 +55,7 @@ Its focus: **log video, RAW video and HDR** from phone cameras, graded and expor
 - 📖 **Guide** in Settings → Help: what to do with each kind of file, step by step
 - 💾 **Storage page:** what the app keeps on the phone, with a Clear for each kind
 - 🖥️ **Full screen**, three interface sizes, resizable picture in landscape
+- 📋 **Share log** in Settings → About: the app's log saved to Download/Klipp Lab and shared, to send with a bug report
 
 <details open>
 <summary><b>🎛️ Insta360 I-Log: how to</b> (tested with an X6 - flat video only, Klipp Lab doesn't edit 360 video)</summary>

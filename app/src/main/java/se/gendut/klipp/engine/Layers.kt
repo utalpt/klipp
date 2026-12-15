@@ -856,7 +856,9 @@ class TimedOverlay(
     val time: TimeBase,
     /** Klipp Lab: the HLG export – the images' SDR colours as HLG ([SdrHlg]). */
     private val hlg: Boolean = false,
-) : BitmapOverlay() {
+) : BitmapOverlay(), androidx.media3.effect.KlippSdrOverlay {
+    /** Klipp Lab: in an export that keeps HDR, the SDR images go in at the SDR white's level ([HdrTitles17u]). */
+    override fun sdrToHdrMatrix(): FloatArray = HdrTitles17u.matrix()
     private val empty: Bitmap by lazy { Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.TRANSPARENT) } }
     private val cache = object : LinkedHashMap<Overlay, Bitmap>(8, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Overlay, Bitmap>?) = size > 6

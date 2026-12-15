@@ -44,7 +44,7 @@ object CrashReport {
         val line = java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.ROOT).format(java.util.Date()) + "  " + msg
         synchronized(trail) {
             trail.addLast(line)
-            while (trail.size > 40) trail.removeFirst()
+            while (trail.size > TRAIL) trail.removeFirst()
         }
         // to file on its own thread (never the main thread); several events in a row become one write
         if (writePending.compareAndSet(false, true)) writer.execute {
@@ -56,6 +56,8 @@ object CrashReport {
             runCatching { c.getExternalFilesDir(null)?.let { File(it, "spar.txt").writeText(text) } }
         }
     }
+    /** Klipp Lab: 300 events (Klipp keeps 40) - enough for a whole export and what led to it in a shared log. */
+    private const val TRAIL = 300
     private val writePending = java.util.concurrent.atomic.AtomicBoolean(false)
     private val writer = java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "trail").apply { isDaemon = true; priority = Thread.MIN_PRIORITY } }
     private fun seen(c: Context) = c.getSharedPreferences("klipp", Context.MODE_PRIVATE)
@@ -82,12 +84,36 @@ object CrashReport {
         }
     }
 
-    private fun header(version: String = BuildConfigShim.version, at: Long = System.currentTimeMillis()) = "Klipp $version · Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) · " +
+    private fun header(version: String = BuildConfigShim.version, at: Long = System.currentTimeMillis()) = "Klipp Lab $version · Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) · " +
         "${Build.MANUFACTURER} ${Build.MODEL}" + (if (Build.VERSION.SDK_INT >= 31) " · ${Build.SOC_MANUFACTURER} ${Build.SOC_MODEL}" else "") + "\n" +
         java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.ROOT).format(java.util.Date(at)) + "\n"
 
-    /** The report from the previous run (once), or null. */
-    @Synchronized fun takePending(context: Context): String? {
+    /** Klipp Lab: the last crash report shown, kept for a shared log (takePending deletes the pending one). */
+    private fun lastShownFile(c: Context) = File(c.filesDir, "last_crash_shown.txt")
+
+    /** Klipp Lab: the report from the previous run (once), or null - and a copy for [logText]. */
+    @Synchronized fun takePending(context: Context): String? =
+        takePending0(context)?.also { r -> runCatching { lastShownFile(context).writeText(r) } }
+
+    /**
+     * Klipp Lab: everything a bug report needs, as one text - the phone, this run's events, the previous run's, the
+     * last crash report and the end of the RAW develop log. Nothing leaves the phone unless the user shares it.
+     */
+    fun logText(c: Context): String {
+        fun read(f: File?) = runCatching { f?.takeIf { it.exists() }?.readText() }.getOrNull().orEmpty()
+        val now = synchronized(trail) { trail.joinToString("\n") }.ifBlank { read(trailFile(c)) }
+        val develop = read(c.getExternalFilesDir(null)?.let { File(it, "mcraw_log.txt") }).lines().takeLast(150).joinToString("\n")
+        return buildString {
+            append(header())
+            append("\n== This run ==\n").append(now.ifBlank { "(nothing yet)" })
+            append("\n\n== Previous run ==\n").append(read(prevTrailFile(c)).ifBlank { "(none)" })
+            append("\n\n== Last crash report ==\n").append(read(lastShownFile(c)).ifBlank { "(none)" })
+            if (develop.isNotBlank()) append("\n\n== RAW develop log (end) ==\n").append(develop)
+            append("\n")
+        }
+    }
+
+    @Synchronized private fun takePending0(context: Context): String? {
         if (pendingTaken) return null
         pendingTaken = true
         file(context).takeIf { it.exists() }?.let { f ->

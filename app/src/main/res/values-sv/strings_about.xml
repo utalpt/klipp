@@ -44,4 +44,9 @@
     <string name="about_feedback_subject_idea">Klipp %1$s – idé: </string>
     <string name="about_feedback_body_bug">Vad hände?\n\n\nVad väntade du dig skulle hända?\n\n\nHur gör man för att få det att hända?\n1. \n2. \n\n—\n%1$s</string>
     <string name="about_feedback_body_idea">Vad vill du att Klipp ska kunna?\n\n\nVad skulle du använda det till?\n\n\n—\n%1$s</string>
+    <!-- Klipp Lab: Share log -->
+    <string name="about17u_share_log">Dela logg</string>
+    <string name="about17u_share_log_hint">Appens logg för en felrapport, sparad i Download/Klipp Lab och skickad dit du väljer (Telegram, e-post…). Den innehåller vad appen gjorde och filnamn - inget skickas av sig självt</string>
+    <string name="about17u_share_log_saved">Sparad i Download/Klipp Lab - välj vart den ska skickas</string>
+    <string name="about17u_share_log_failed">Loggen kunde inte sparas</string>
 </resources>

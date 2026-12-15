@@ -148,6 +148,9 @@ import java.io.IOException;
             float[] luminanceMatrix = GlUtil.create4x4IdentityMatrix();
             float multiplier =
                 overlay.getOverlaySettings(presentationTimeUs).getHdrLuminanceMultiplier();
+            // Klipp Lab: an SDR image's own conversion (primaries and white level), see KlippSdrOverlay
+            if (overlay instanceof KlippSdrOverlay) luminanceMatrix = ((KlippSdrOverlay) overlay).sdrToHdrMatrix();
+            else
             Matrix.scaleM(luminanceMatrix, /* mOffset= */ 0, multiplier, multiplier, multiplier);
             glProgram.setFloatsUniform(
                 formatInvariant("uLuminanceMatrix%d", texUnitIndex), luminanceMatrix);
@@ -204,7 +207,8 @@ import java.io.IOException;
     int overlaySamplersAvailable = MAX_OVERLAY_SAMPLERS;
     for (int i = 0; i < overlays.size(); i++) {
       TextureOverlay overlay = overlays.get(i);
-      if (overlay instanceof TextOverlay) {
+      // Klipp Lab: SDR images marked as such go the text way (no gainmap needed), see KlippSdrOverlay
+      if (overlay instanceof TextOverlay || overlay instanceof KlippSdrOverlay) {
         // TextOverlay must be checked first since they extend BitmapOverlay.
         hdrTypes[i] = HDR_TYPE_TEXT;
         overlaySamplersAvailable -= 1;

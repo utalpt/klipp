@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting! One bug per report, please. In the app, **Settings → About → Report a bug** fills in the version and phone for you.
+        Thanks for reporting! One bug per report, please. In the app, **Settings → About → Report a bug** fills in the version and phone for you, and **Share log** saves the app's log to attach below.
   - type: textarea
     id: what
     attributes:
@@ -27,6 +27,13 @@ body:
         1. Open a project with …
         2. Tap …
         3. …
+    validations:
+      required: false
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: "Klipp Lab: in the app, Settings → About → Share log saves the app's log in Download/Klipp Lab. Do what went wrong first, then attach that .txt file here (drag it in, or tap to attach). It holds what the app did and file names."
     validations:
       required: false
   - type: textarea

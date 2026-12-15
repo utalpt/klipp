@@ -533,6 +533,17 @@ object CompositionBuilder {
      * missing for up to 5 frames in 2 of 6 renders, depending on timing). One size per layer, the pool is never rebuilt.
      */
     private fun videoGap(b: EditedMediaItemSequence.Builder, sec: Double, multi: Boolean, fps: Double, fit: androidx.media3.common.Effect, fill: androidx.media3.common.Effect? = null) {
+        // Klipp Lab: an export that keeps HDR - black in HDR, clipped to the stretch (an SDR image fails it, see HdrBlank17u)
+        HdrBlank17u.active?.let { hb ->
+            b.addItem(
+                EditedMediaItem.Builder(MediaItem.Builder().setUri(Uri.fromFile(hb))
+                    .setClippingConfiguration(MediaItem.ClippingConfiguration.Builder().setEndPositionUs(us(sec).coerceAtLeast(1)).build()).build())
+                    .setRemoveAudio(true)
+                    .setEffects(androidx.media3.transformer.Effects(emptyList(), listOfNotNull(fit)))
+                    .build()
+            )
+            return
+        }
         val f = if (multi) BlankFrame.file() else null
         if (f == null) { b.addGap(us(sec)); return }
         b.addItem(
@@ -1880,7 +1891,16 @@ object Exporter {
             return exportOnce(context, s, uriOf, name, look, master, grades, fx, VideoPipeline.toneMapMode(anyHdr, false), plan.effective, true, side, onProgress, mix)
         }
         if (plan.hdr) {
-            return exportOnce(context, s, uriOf, name, look, master, grades, fx, androidx.media3.transformer.Composition.HDR_MODE_KEEP_HDR, plan.effective, false, side, onProgress, mix)
+            // Klipp Lab: where SDR white goes for the titles and captions in this HDR file (see HdrTitles17u)
+            withContext(Dispatchers.IO) {
+                HdrTitles17u.setFor(context, q0?.video.orEmpty().flatMap { it.clips }.filter { it.text == null }.mapNotNull { uriOf(it.item) })
+                // Klipp Lab: the empty stretches in HDR black (HdrBlank17u), as long as the timeline at the export's rate
+                HdrBlank17u.active = HdrBlank17u.make(context, q0?.duration ?: 0.0, plan.effective.outputFps(s.fps).takeIf { it > 0.0 } ?: s.fps,
+                    pq = HdrTitles17u.white == HdrTitles17u.PQ_WHITE)
+            }
+            try {
+                return exportOnce(context, s, uriOf, name, look, master, grades, fx, androidx.media3.transformer.Composition.HDR_MODE_KEEP_HDR, plan.effective, false, side, onProgress, mix)
+            } finally { HdrBlank17u.active = null }
         }
         val tenBit = plan.tenBit
         val st = plan.effective
