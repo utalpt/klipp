@@ -17,7 +17,7 @@ Its focus: **log video, RAW video and HDR** from phone cameras, graded and expor
 
 | | |
 |---|---|
-| **Rawr RAW** (.rraw) | Recorded by the Rawr 17U fork: opens directly (no CinemaDNG step) and develops on the GPU into a log video, with each frame's levels and white balance and the sound in the file. Rawr's lens shading map, when the file carries it, is applied too (Klipp Lab only). In Klipp too since 0.23.0-alpha.8, after Klipp Lab's. |
+| **Rawr RAW** (.rraw) | Recorded by the Rawr 17U fork: opens directly (no CinemaDNG step) and develops on the GPU into a log video, with each frame's levels and white balance and the sound in the file. Rawr's lens shading map, when the file carries it, is applied too (in Klipp too since 0.23.0-alpha.16, #22); Rawr's log videos are tagged with their curve. In Klipp too since 0.23.0-alpha.8, after Klipp Lab's. |
 | **One RAW tab** | .rraw, .mcraw, .CRAW and DNG clips together, from as many source folders as you add (× removes one); a coloured badge says which kind each card is. In Klipp too since 0.23.0-alpha.8, after Klipp Lab's. |
 | **DNG clips** | A folder per recording (PhotonCamera's DNG folders and its ZIP container, read without unpacking) - add the folder they're recorded into once and every recording shows. In Klipp too since 0.23.0-alpha.8, after Klipp Lab's. |
 | **MotionCam RAW** (.mcraw) | Developed on the GPU into a log video (S-Log3, LogC4, F-Log2, DaVinci Intermediate…). Clips go on the timeline at once and switch to their develop when ready. Needs a 10-bit HEVC encoder. In Klipp too since 0.22.0-beta.1, ported from here (#12). |
@@ -44,8 +44,8 @@ Its focus: **log video, RAW video and HDR** from phone cameras, graded and expor
 - ⏱️ **Standard frame rates** for phone clips (58.6 → 60)
 - 📤 **Export screen** with progress, time left and speed · clip count on the edit page
 - 🌗 **Titles in HDR exports** that keep HDR (HDR · keep, Dolby Vision · keep HDR): titles and captions at HDR reference white (75 % HLG), and an empty stretch on a layer in HDR black, so the export doesn't stop
-- 📥 **Import:** Pictures, delete files from the phone, a picture on ProRes and CineForm cards, tags on the cards (the log curve the file names or Xiaomi's LOG, HLG / PQ, DOLBY VISION, 10-BIT, the codec, LOG? for a MotionCam pair Klipp doesn't read) and a Log chip · ℹ️ **Clip details** (ⓘ): the last picked clip's specs - video or RAW (.mcraw, .rraw, DNG, .CRAW) - with HDR10's mastering display, MaxCLL and MaxFALL, and a Dolby Vision clip's brightness in nits from its own metadata
-- 🎬 **Blackmagic Camera MOV** files open (Android refused their empty metadata fields) · **iPhone spatial audio** (APAC), which Android can't decode, is left off the timeline instead of coming in as a silent clip
+- 📥 **Import:** Pictures, delete files from the phone, a picture on ProRes and CineForm cards, tags on the cards (the log curve the file names, Xiaomi's LOG or Rawr's, HLG / PQ, DOLBY VISION, 10-BIT, the codec, LOG? for a MotionCam pair Klipp doesn't read) and a Log chip · ℹ️ **Clip details** (ⓘ): the last picked clip's specs - video or RAW (.mcraw, .rraw, DNG, .CRAW) - with HDR10's mastering display, MaxCLL and MaxFALL, and a Dolby Vision clip's brightness in nits from its own metadata
+- 🎬 **Blackmagic Camera MOV** files open (Android refused their empty metadata fields) · **iPhone spatial audio** (APAC), which Android can't decode, is left off the timeline instead of coming in as a silent clip (in Klipp too since 0.23.0-alpha.16, #20, #21)
 - 🎛️ **Insta360 I-Log** as an input (X6 and Luna): suggested for a clip from the X6 that says it's I-Log; a clip exported from Insta360's app is picked by hand. Klipp Lab doesn't edit 360 video: reframe it to a flat video in Insta360's app first
 - 🎛️ **GoPro GP-Log2** (suggested for a clip straight from the camera) and **Xiaomi Mi-Log** as inputs · **Settings → Pipeline → Xiaomi LOG clips**: S-Log3 (George Kiarie's mod, default) or Mi-Log (stock camera)
 - 🎛️ **Apple Log 2** as an input (Apple's own tag) · **MotionCam log exports** found by their file name: V-Log, LogC3, DaVinci Intermediate, ACEScct, S-Log3, Apple Log 2 - export each curve with its own gamut
@@ -200,7 +200,7 @@ version and keep your projects. Requires Android 10+ on a 64-bit ARM phone.
 - 🎧 **Audio:** volume lines on the clips in the timeline (tap for a keyframe, drag the line or a keyframe, double tap
   to delete), mixer with automation, effects on clips and tracks (noise reduction and speech enhance worked out ahead
   over the whole clip, EQ, compressor …), ducking under
-  speech, loudness measurement, voice-over, text to speech (the phone's voices), built-in sound effect packs.
+  speech, loudness measurement, voice-over, text to speech (the phone's own voices – never one that needs the network), built-in sound effect packs.
 - 📷 **RAW and pro formats:** ProRes and CineForm import, MotionCam RAW (`.mcraw`) and Cinematic RAW Studio (`.CRAW`) developed on
   the phone into an editable log copy (see Known limitations).
 - 📱 **Fits the screen:** the picture follows the project's shape (16:9, 9:16, 4:3 …) and its height is kept per
@@ -208,7 +208,8 @@ version and keep your projects. Requires Android 10+ on a 64-bit ARM phone.
   size *Normal*, *Compact* or *Small* and a full screen without the system bars in **Settings → Appearance**.
 - ⚡ **Performance:** proxies, pre-rendering of heavy parts, render cache, HDR and 10-bit.
 - 🔒 **Private:** nothing leaves the phone: speech recognition and all processing run locally, and Klipp collects no
-  usage data. The network is only used to download the speech models you ask for.
+  usage data. The network is only used to download the speech models you ask for. Android's automatic backup and
+  device transfer are turned off for Klipp's data – projects move with Klipp's own backups or project packages.
 
 ## 🔬 Experimental features
 

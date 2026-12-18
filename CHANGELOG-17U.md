@@ -9,6 +9,32 @@ The fork's priority: log video, above all from George's camera mods for the Xiao
 other log profiles, HLG out); their Dolby Vision video next. All while staying a general video editor for any phone
 and any footage.
 
+## 0.23.0-alpha.16-17u.1
+
+Based on Klipp 0.23.0-alpha.16 (see Klipp's changelog: among them the RAW develop on threads of its own, so a stuck
+codec no longer holds up the app; the export reading checked copies of its sources first - Export → Sources: Copy
+first / In place; face analysis on the GPU first with the CPU as fallback, from Klipp's own build of MediaPipe;
+freeze frames that keep a clip's 10-bit values; and two crashes on Android 10 and 11 fixed). Klipp 0.23.0-alpha.16
+also does Klipp Lab's three reports its own way: Rawr's lens shading maps (#22), Blackmagic Camera MOVs (#21) and
+iPhone spatial audio left off the timeline (#20). Everything below was tested on a Xiaomi 17 Ultra.
+
+From Klipp Lab:
+
+- Rawr log videos: the curve Rawr names in its own file (com.rawr.transfer / com.rawr.color-gamut) is read -
+  S-Log3, LogC3, V-Log and DaVinci Intermediate get their tag on the card and their input in the grade. Rawr's
+  F-Log2 C (F-Gamut C) has no matching input yet and stays untagged; HLG and PQ stay HDR. Tested with S-Log3 and
+  LogC3 clips from Rawr.
+- .rraw sound: Klipp 0.23.0-alpha.16 places RAW sound blocks by their own times (to keep a dropped block's
+  silence). Rawr stamps its blocks when they are handed over, up to ~50 ms off, so the sound got short gaps and cuts
+  and crackled. Rawr's blocks are joined end to end again, unless they fall behind their times by more than 100 ms
+  in all (blocks really lost). Tested: a .rraw that crackled developed clean and in sync.
+- Export: Klipp's "HDR format: HEVC / Dolby Vision 8.4" row isn't shown - it is the same choice as the Dolby Vision
+  · keep HDR and Dolby Vision · OpenDRT options above it. Tested: a Dolby Vision · keep HDR export of two camera
+  Dolby Vision clips - Dolby Vision 8.4, its HLG within about 1 % of the clips'.
+- Share log: also says what Follow face found (face samples, keyframes) or why it failed.
+- Kept through the merge and tested again: keep-HDR exports with titles and with a title past the last clip, the
+  RAW develop of .rraw and .mcraw with sound, and Follow face with Klipp's own MediaPipe build.
+
 ## 0.23.0-alpha.15-17u.2
 
 A quick release, still on Klipp 0.23.0-alpha.15, for exports with titles that failed (reported by u1tr0nex in

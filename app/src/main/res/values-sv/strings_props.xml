@@ -117,6 +117,8 @@
     <string name="panels_normalize_done">Normalisering %1$+.1f dB → %2$.1f LUFS</string>
     <string name="panels_normalize_limiter">Normaliserad till %1$.1f LUFS – en limiter på mixen tar ner de högsta topparna upp till %2$.1f dB</string>
     <string name="panels_normalize_remove">Ta bort normaliseringen</string>
+    <string name="panels_normalize_changed">Ljudet ändrades under mätningen – inget ändrades, mät igen</string>
+    <string name="panels_normalize_short">Normaliserad till %1$.1f LUFS – inte ända fram till målet %2$.0f: en limiter på mixen tar ner de högsta topparna upp till %3$.1f dB</string>
     <string name="panels_target">Mål</string>
     <string name="panels_volume_automation">Volymautomation</string>
     <string name="panels_automation_hint">◆ lägger en nyckelruta vid spelhuvudet med faderns värde (eller tar bort den som ligger där). Med nyckelrutor följer fadern dem, och när du drar i den skrivs en ny ruta.</string>
@@ -183,4 +185,11 @@
     <string name="panels_left_place">Lägg in</string>
     <string name="panels_left_drop">Ta bort</string>
     <string name="panels_left_drop_sure">Ja, ta bort</string>
+    <string name="properties_channels">Kanaler</string>
+    <string name="properties_channels_assumed">Filen anger inte var dess %1$d kanaler hör hemma – Klipp antar den markerade ordningen. Välj rätt om det låter fel.</string>
+    <string name="properties_channels_file">Var kanalerna hör hemma, enligt filen.</string>
+    <string name="properties_channels_chosen">Ditt val av var kanalerna hör hemma.</string>
+    <string name="properties_channels_separate">Separata (var och en i båda sidorna)</string>
+    <string name="properties_channels_reset">Som filen säger</string>
+    <string name="channel_layout_assumed">%1$s: filen anger inte var kanalerna hör hemma – Klipp antar %2$s. Ändra under klippets Egenskaper → Volym.</string>
 </resources>

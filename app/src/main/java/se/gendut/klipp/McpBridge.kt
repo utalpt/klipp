@@ -750,8 +750,12 @@ object McpBridge {
             "of what they do when the project changes meanwhile. op=reframe (clip: auto reframe), op=follow_look (clip, at: the persons at that " +
             "time, as the sheet opens), op=follow (the person chosen first, as Follow), op=window (clip, node: track the node's window – turned on " +
             "if off), op=mask (clip: track the layer mask – a default mask if none), op=pin (clip: the video under; title: track the title's corner " +
-            "pin – a default pin if none), op=title (at, seconds: a title added, its id), op=status (each analysis: target, progress, message).",
-            JSONObject().put("op", prop("string", "reframe | follow_look | follow | window | mask | pin | title | status")).put("clip", prop("number", "clip id"))
+            "pin – a default pin if none), op=title (at, seconds: a title added, its id), op=status (each analysis: target, progress, message; " +
+            "face: where the last face analysis ran and what it cost), op=cancel (stops every analysis), op=compute (mode: auto | cpu – the setting, " +
+            "which also forgets a GPU failure; fault: init | run:N | none – a GPU fault injected into the next face analyses; faces: window and " +
+            "mask tracking follow faces, for this run of the app; dump: frame numbers whose luma is saved; trace: log each followed frame).",
+            JSONObject().put("op", prop("string", "reframe | follow_look | follow | window | mask | pin | title | status | cancel | compute")).put("clip", prop("number", "clip id"))
+                .put("mode", prop("string", "compute: auto | cpu")).put("fault", prop("string", "compute: init | run:N | none"))
                 .put("title", prop("number", "pin: title clip id")).put("node", prop("number", "window: node id")).put("at", prop("number", "s"))
                 .put("seconds", prop("number", "title length")), listOf("op")) { a ->
             val ctx = activity ?: error("no activity")
@@ -789,7 +793,17 @@ object McpBridge {
                     return@Tool texts(JSONObject().put("title", done.get(10, java.util.concurrent.TimeUnit.SECONDS)).toString())
                 }
                 "status" -> Unit
-                else -> error("op: reframe, follow_look, follow, window, mask, pin, title, status")
+                "cancel" -> onMain { AutoReframe.cancel(); FollowPerson.cancel(); TrackService.cancel(); MaskTrackService.cancel(); PinTrackService.cancel() }
+                "compute" -> {
+                    val fc = se.gendut.klipp.engine.FaceCompute
+                    a.optString("mode").takeIf { it.isNotEmpty() }?.let { m -> onMain { fc.setMode(ctx, if (m == "cpu") se.gendut.klipp.engine.FaceCompute.Mode.CPU else se.gendut.klipp.engine.FaceCompute.Mode.AUTO) } }
+                    a.optString("fault").takeIf { it.isNotEmpty() }?.let { f -> fc.fault = f.takeIf { it != "none" } }
+                    if (a.has("trace")) fc.trace = a.optBoolean("trace")
+                    // window and mask tracking follow faces (the setting "Follow: Face", for this run of the app only)
+                    if (a.has("faces")) onMain { se.gendut.klipp.engine.WindowTracker.faces = a.optBoolean("faces") }
+                    if (a.has("dump")) fc.dump = a.optString("dump").split(',').mapNotNull { it.trim().toIntOrNull() }.toSet()
+                }
+                else -> error("op: reframe, follow_look, follow, window, mask, pin, title, status, cancel, compute")
             }
             texts(onMain {
                 fun o(target: Any?, progress: Float?, message: String?) = JSONObject().put("target", target?.toString() ?: JSONObject.NULL)
@@ -801,6 +815,14 @@ object McpBridge {
                     .put("pin", o(PinTrackService.target, PinTrackService.progress, PinTrackService.message))
                     // the open project's corner pins: tracked or not (a result landing in the wrong project shows here)
                     .put("pins", JSONObject().also { o -> gs.pins.forEach { (t, pin) -> o.put(t.toString(), pin.track != null) } })
+                    .put("face", se.gendut.klipp.engine.FaceCompute.let { fc ->
+                        JSONObject().put("mode", fc.mode.key).put("gpuFailure", fc.gpuFailure ?: JSONObject.NULL).put("fault", fc.fault ?: JSONObject.NULL)
+                            .put("fallbacks", fc.fallbacks).put("last", fc.last?.let { r ->
+                                JSONObject().put("path", r.path.name).put("fellBack", r.fellBack ?: JSONObject.NULL).put("initMs", r.initMs)
+                                    .put("landmarkers", r.landmarkers).put("calls", r.calls).put("callMs", r.callMs).put("frames", r.frames).put("found", r.found)
+                                    .put("ms", r.ms).put("outcome", r.outcome)
+                            } ?: JSONObject.NULL)
+                    })
             }.toString())
         },
         if (!BuildConfig.TEST_HOOKS) null else Tool("audio_timing", "Test build only (TEST_HOOKS): checks the audio stream's timing at path as the " +
@@ -891,8 +913,12 @@ object McpBridge {
         },
         if (!BuildConfig.TEST_HOOKS) null else Tool("film_test", "Test build only (TEST_HOOKS): op=unscaled with on=true plays the film unscaled (as before N1: reference 0) " +
             "and rebuilds the player; on=false back to normal. op=preview with short sets the preview size for this session only (0 = full). " +
-            "op=proxies with on turns proxies on/off for this session only. op=late with clip and delay_ms forgets the clip's source size and gives it back after the delay.",
-            JSONObject().put("op", prop("string", "unscaled | preview | proxies | late")).put("on", prop("boolean", "")).put("short", prop("number", "")).put("clip", prop("number", "op=late"))
+            "op=proxies with on turns proxies on/off for this session only. op=late with clip and delay_ms forgets the clip's source size and gives it back after the delay. " +
+            "op=holds: the freeze frames' pictures (16-bit, how many full/quick) and the values' range of the latest one a player read (below 0 / above 1 = kept); " +
+            "with clip (a freeze-frame clip): its picture's header (flags chain/tone-mapped/proxy/grabber, size) and value range. " +
+            "op=look: where the timeline's look is applied in the preview (path NONE/MAIN/SCREEN/RENDERED, the program stack's tag, API level, the GPU path), " +
+            "the stretches with an upper layer and those still waiting for their render (RENDERED: shown only rendered).",
+            JSONObject().put("op", prop("string", "unscaled | preview | proxies | late | holds | look | lookunit")).put("on", prop("boolean", "")).put("short", prop("number", "")).put("clip", prop("number", "op=late"))
                 .put("delay_ms", prop("number", "op=late")), listOf("op")) { a ->
             when (a.getString("op")) {
                 "unscaled" -> {
@@ -917,7 +943,48 @@ object McpBridge {
                     Thread({ Thread.sleep(a.optLong("delay_ms", 4000)); se.gendut.klipp.engine.SourceSizes.probed(u, m.width, m.height) }, "late-size").start()
                     texts("size of ${u.lastPathSegment} forgotten; back in ${a.optLong("delay_ms", 4000)} ms")
                 }
-                else -> error("op is unscaled, preview, proxies or late")
+                // A15-F23: what the freeze frames hold (device check: a clip with super-whites frozen → hi above 1)
+                "holds" -> {
+                    val out = JSONObject().put("summary", se.gendut.klipp.engine.FrameHolds.describe().trim())
+                    if (a.has("clip")) {
+                        val c = ctl()
+                        val cl = c.snapshot.sequence?.video?.flatMap { it.clips }?.firstOrNull { it.id == a.getLong("clip") } ?: error("no such clip")
+                        val sec = cl.hold ?: error("not a freeze frame")
+                        val u = c.uriOf(cl.item) ?: error("no file")
+                        val full = se.gendut.klipp.engine.FrameHolds.fullFile(u, sec)
+                        val f = full ?: se.gendut.klipp.engine.FrameHolds.file(u, sec) ?: error("no picture yet")
+                        val info = f.inputStream().use { se.gendut.klipp.engine.HoldImage.info(it) } ?: error("not a 16-bit freeze frame: ${f.name}")
+                        val range = f.inputStream().buffered().use { se.gendut.klipp.engine.HoldImage.decode(it, factor = 4) }?.range()
+                        out.put("file", f.name).put("full", full != null).put("width", info.width).put("height", info.height)
+                            .put("chain", info.has(se.gendut.klipp.engine.HoldImage.FROM_CHAIN)).put("toneMapped", info.has(se.gendut.klipp.engine.HoldImage.TONE_MAPPED))
+                            .put("proxy", info.has(se.gendut.klipp.engine.HoldImage.FROM_PROXY)).put("grabber", info.has(se.gendut.klipp.engine.HoldImage.FROM_GRABBER))
+                            .put("lo", range?.first?.toDouble() ?: JSONObject.NULL).put("hi", range?.second?.toDouble() ?: JSONObject.NULL)
+                    }
+                    texts(out.toString())
+                }
+                // A15-F32: the look's order in the preview (device check on API 29–32: RENDERED, upper layers without a look)
+                // (A/B: whether the look's pass sets texture unit 0 active again after its draw – the video graph's inputs,
+                // compositor and finishing passes share one GL context)
+                "lookunit" -> { androidx.media3.effect.KlippPrecision.restoreTextureUnit = a.optBoolean("on", true); texts("restoreUnit=${androidx.media3.effect.KlippPrecision.restoreTextureUnit}") }
+                "look" -> {
+                    val c = ctl()
+                    val snap = c.snapshot
+                    val grades = gradesOf?.invoke().orEmpty()
+                    val path = se.gendut.klipp.engine.LookOrder.shown
+                    val cuts = se.gendut.klipp.engine.CompositionBuilder.previewPlan(snap, c::uriOf, transitions = false)
+                    val chunks = se.gendut.klipp.engine.CompositionBuilder.previewPlan(snap, c::uriOf)
+                        ?.let { p -> se.gendut.klipp.engine.RenderCache.chunks(p, { id -> grades[id] }, c::uriOf, snap.fps, se.gendut.klipp.engine.VideoPipeline.renderShortFor(p.width, p.height)) }.orEmpty()
+                    val windows = se.gendut.klipp.engine.RenderCache.transitionWindows(snap)
+                    fun spans(l: List<ClosedFloatingPointRange<Double>>) = org.json.JSONArray(l.map { "%.3f–%.3f".format(java.util.Locale.ROOT, it.start, it.endInclusive) })
+                    texts(JSONObject().put("sdk", android.os.Build.VERSION.SDK_INT)
+                        .put("gpuSupported", se.gendut.klipp.engine.GpuGrade.supported).put("gpuBroken", se.gendut.klipp.engine.GpuGrade.broken)
+                        .put("path", path.name).put("tag", se.gendut.klipp.engine.LookOrder.tag(path)).put("describe", se.gendut.klipp.engine.LookOrder.describe(path))
+                        .put("upperLayersLook", "none").put("stackOnlyRendered", se.gendut.klipp.engine.LookOrder.stackOnlyRendered(path))
+                        .put("stacked", spans(cuts?.let { se.gendut.klipp.engine.RenderCache.stackWindows(it) }.orEmpty()))
+                        .put("waiting", spans(cuts?.let { se.gendut.klipp.engine.RenderCache.waitingStacks(it, chunks, windows, snap.fps) }.orEmpty()))
+                        .toString())
+                }
+                else -> error("op is unscaled, preview, proxies, late, holds or look")
             }
         }) }
 

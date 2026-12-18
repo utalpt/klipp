@@ -51,12 +51,18 @@ object WindowTracker {
         context: Context, uri: Uri, ref: Double, lo: Double, hi: Double, win: Window, onProgress: (Float) -> Unit,
         /** Every tracked frame (from the tracking threads), to show progress. */
         onSample: (Sample) -> Unit = {},
+        /**
+         * The samples so far are void: face following failed on the GPU and starts again from the beginning on the CPU
+         * (see [FaceCompute]) – whatever was gathered from [onSample] is dropped, so nothing mixes the two runs.
+         */
+        onRestart: () -> Unit = {},
         /** Only forward from [ref] (continue tracking after a correction). */
         forwardOnly: Boolean = false,
         /** Follow a face ([faces], the setting, by default); corner pins follow surfaces, so always points. */
         face: Boolean = faces,
     ): WindowTrack = coroutineScope {
         val file = Proxies.videoUri(uri)
+        if (se.gendut.klipp.BuildConfig.TEST_HOOKS && face) android.util.Log.i("WindowTracker", "faces from " + if (file == uri) "the source" else "its proxy")
         val total = (if (forwardOnly) hi - ref else hi - lo).coerceAtLeast(1e-3)
         val done = DoubleArray(2)
         fun report() = onProgress(((done[0] + done[1]) / total).toFloat().coerceIn(0f, 1f))
@@ -70,13 +76,19 @@ object WindowTracker {
             fwdPool.close(); bwdPool.close()
             throw e
         }
+        val t0 = System.nanoTime()
         if (mediaPipe) try {
-            val fwd = async(fwdPool) { forwardFaces(context, file, ref, hi, win, onSample) { t -> done[0] = t - ref; report() } }
-            val bwd = async(bwdPool) { if (!forwardOnly && ref - lo > 0.02) backwardFaces(context, file, ref, lo, win, onSample) { t -> done[1] = ref - t; report() } else null }
-            val f = fwd.await()
-            val b = bwd.await()
-            onProgress(1f)
-            return@coroutineScope withContext(Dispatchers.Default) { merge(faceSamples((b?.steps?.asReversed() ?: emptyList()) + f.steps, ref, f.w, f.h)) }
+            // both directions, on the GPU or the CPU; a failure in one stops the other (this scope)
+            suspend fun followFaces(gpu: Boolean, stats: FaceCompute.Run): WindowTrack = coroutineScope {
+                done[0] = 0.0; done[1] = 0.0
+                val fwd = async(fwdPool) { forwardFaces(context, file, ref, hi, win, gpu, stats, onSample) { t -> done[0] = t - ref; report() } }
+                val bwd = async(bwdPool) { if (!forwardOnly && ref - lo > 0.02) backwardFaces(context, file, ref, lo, win, gpu, stats, onSample) { t -> done[1] = ref - t; report() } else null }
+                val f = fwd.await()
+                val b = bwd.await()
+                onProgress(1f)
+                withContext(Dispatchers.Default) { merge(faceSamples((b?.steps?.asReversed() ?: emptyList()) + f.steps, ref, f.w, f.h)) }
+            }
+            return@coroutineScope FaceCompute.gpuFirst(context, onRestart) { gpu, stats -> followFaces(gpu, stats) }
         } finally {
             fwdPool.close(); bwdPool.close()
         }
@@ -87,6 +99,8 @@ object WindowTracker {
             val b = bwd.await()
             onProgress(1f)
             withContext(Dispatchers.Default) { merge(if (face) FaceSmooth.apply(b.asReversed() + f) else b.asReversed() + f) }
+                // (faces without MediaPipe: YuNet in the engine – told in the diagnostics too)
+                .also { if (face) FaceCompute.report(FaceCompute.Run(FaceCompute.Path.YUNET).also { it.frames.set(b.size + f.size) }, null, t0, "done") }
         } finally {
             fwdPool.close(); bwdPool.close()
         }
@@ -139,6 +153,7 @@ object WindowTracker {
             v.ex.seekTo((from * 1e6).toLong().coerceAtLeast(0), MediaExtractorCompat.SEEK_TO_PREVIOUS_SYNC)
             val info = MediaCodec.BufferInfo()
             var inputDone = false
+            var logged = false
             val half = 0.5 / frameRate(v.format)
             while (true) {
                 currentCoroutineContext().ensureActive()
@@ -163,6 +178,12 @@ object WindowTracker {
                     val eos = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
                     if (info.size > 0 && pts >= from - half && pts <= to + half) {
                         val img = codec.getOutputImage(o)
+                        if (se.gendut.klipp.BuildConfig.TEST_HOOKS && !logged && img != null) {
+                            logged = true
+                            val p0 = img.planes[0]
+                            android.util.Log.i("WindowTracker", "decode ${codec.name}: format ${img.format} ${img.width}x${img.height} crop ${img.cropRect} " +
+                                "luma rowStride ${p0.rowStride} pixelStride ${p0.pixelStride} rotation ${v.rotation} out ${codec.outputFormat}")
+                        }
                         try { if (img != null) onFrame(pts, img) } finally { img?.close() }
                     }
                     codec.releaseOutputBuffer(o, false)
@@ -354,7 +375,7 @@ object WindowTracker {
         }
     }
 
-    private suspend fun forwardFaces(context: Context, uri: Uri, ref: Double, hi: Double, win: Window, onSample: (Sample) -> Unit, progress: (Double) -> Unit): FaceSteps {
+    private suspend fun forwardFaces(context: Context, uri: Uri, ref: Double, hi: Double, win: Window, gpu: Boolean, stats: FaceCompute.Run, onSample: (Sample) -> Unit, progress: (Double) -> Unit): FaceSteps {
         val v = open(context, uri)
         try {
             val out = ArrayList<Pair<Double, FaceFollow.Obs?>>()
@@ -364,10 +385,13 @@ object WindowTracker {
             try {
                 decode(v, ref, hi) { t, img ->
                     val p = img.planes[0]
-                    val tr = tracker ?: FacePicture.workSize(img.width, img.height, v.rotation).let { (w, h) -> MpFaceTracker(context, w, h, win) }.also { tracker = it; live = FaceLive(it.w, it.h) }
+                    val tr = tracker ?: FacePicture.workSize(img.width, img.height, v.rotation).let { (w, h) -> MpFaceTracker(context, w, h, win, gpu, stats) }.also { tracker = it; live = FaceLive(it.w, it.h) }
                     val pic = FacePicture(p.buffer, p.buffer.position(), p.rowStride, p.pixelStride, img.width, img.height, v.rotation, tr.w, tr.h)
+                    if (se.gendut.klipp.BuildConfig.TEST_HOOKS && stats.frames.get() in FaceCompute.dump) dumpLuma(context, img, stats.frames.get())
                     val o = hint.run { tr.frame(pic) }
+                    stats.frames.incrementAndGet(); if (o != null) stats.found.incrementAndGet()
                     out += t to o
+                    if (withdraw(out, tr.withdrawn, stats)) live = FaceLive(tr.w, tr.h)
                     onSample(live!!.sample(t, o))
                     progress(t)
                 }
@@ -382,10 +406,22 @@ object WindowTracker {
     }
 
     /**
+     * A false start ([MpFaceTracker.withdrawn]): the face kept for those frames (numbered from 1 in the order the tracker
+     * was given them – [out]'s order) was not the chosen one; dropped, and not counted as found. Whether anything was.
+     */
+    private fun withdraw(out: ArrayList<Pair<Double, FaceFollow.Obs?>>, frames: IntArray, stats: FaceCompute.Run): Boolean {
+        for (f in frames) {
+            val (t, o) = out[f - 1]
+            if (o != null) { out[f - 1] = t to null; stats.found.decrementAndGet() }
+        }
+        return frames.isNotEmpty()
+    }
+
+    /**
      * Backward, as [backward]: chunks are decoded forward, their luma stored at the analysed size (at most
      * [FaceLandmarks.WORK] on the long side, ~0.9 MB a frame – so a chunk is about 30 frames) and followed in reverse.
      */
-    private suspend fun backwardFaces(context: Context, uri: Uri, ref: Double, lo: Double, win: Window, onSample: (Sample) -> Unit, progress: (Double) -> Unit): FaceSteps {
+    private suspend fun backwardFaces(context: Context, uri: Uri, ref: Double, lo: Double, win: Window, gpu: Boolean, stats: FaceCompute.Run, onSample: (Sample) -> Unit, progress: (Double) -> Unit): FaceSteps {
         val v = open(context, uri)
         try {
             val out = ArrayList<Pair<Double, FaceFollow.Obs?>>()
@@ -417,13 +453,15 @@ object WindowTracker {
                     if (frames.isEmpty()) break
                     val (sw, sh) = store!!
                     val (w, h) = work!!
-                    val tr = tracker ?: MpFaceTracker(context, w, h, win).also { tracker = it; live = FaceLive(w, h) }
+                    val tr = tracker ?: MpFaceTracker(context, w, h, win, gpu, stats).also { tracker = it; live = FaceLive(w, h) }
                     val buf = direct ?: ByteBuffer.allocateDirect(sw * sh).order(ByteOrder.nativeOrder()).also { direct = it }
                     for ((t, px) in frames.asReversed()) {
                         currentCoroutineContext().ensureActive()
                         buf.clear(); buf.put(px); buf.flip()
                         val o = hint.run { tr.frame(FacePicture(buf, 0, sw, 1, sw, sh, v.rotation, w, h)) }
+                        stats.frames.incrementAndGet(); if (o != null) stats.found.incrementAndGet()
                         out += t to o
+                        if (withdraw(out, tr.withdrawn, stats)) live = FaceLive(w, h)
                         onSample(live!!.sample(t, o))
                         progress(t)
                     }
@@ -454,6 +492,19 @@ object WindowTracker {
         val r = sm.minBy { abs(it.t - ref) }
         return sm.mapIndexed { i, s ->
             Sample(s.t, ((s.cx - r.cx) / w).toFloat(), ((s.cy - r.cy) / h).toFloat(), (s.size / r.size).toFloat(), 1f, found[i].second!!.pts, (s.angle - r.angle).toFloat())
+        }
+    }
+
+    /** Test builds: the first analysed frame's luma plane as it is read, to files/diag/luma-<w>x<h>.pgm. */
+    private fun dumpLuma(context: Context, img: Image, n: Int) {
+        runCatching {
+            val p = img.planes[0]; val b = p.buffer; val base = b.position()
+            val out = ByteArray(img.width * img.height)
+            for (y in 0 until img.height) for (x in 0 until img.width) out[y * img.width + x] = b.get(base + y * p.rowStride + x * p.pixelStride)
+            val dir = java.io.File(context.getExternalFilesDir(null), "diag").apply { mkdirs() }
+            java.io.File(dir, "luma-${System.currentTimeMillis()}-f$n-${img.width}x${img.height}.pgm").outputStream().use { o ->
+                o.write("P5\n${img.width} ${img.height}\n255\n".toByteArray()); o.write(out)
+            }
         }
     }
 

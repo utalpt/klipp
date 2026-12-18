@@ -197,7 +197,7 @@ class Engine {
         @JvmStatic external fun nativeFxProcess(fx: Long, data: FloatArray, len: Int, channels: Int, rate: Int)
         @JvmStatic external fun nativeFxProcessDirect(fx: Long, buf: java.nio.ByteBuffer, offset: Int, frames: Int, channels: Int, float: Boolean, rate: Int): Boolean
         @JvmStatic external fun nativeMeasureWav(path: String): String
-        /** Rendered sound effects (rust/src/offline.rs): raw 16-bit PCM → 16-bit WAV. null = done, else the error. */
+        /** Rendered sound effects (rust/src/offline.rs, version 4+): raw 32-bit float PCM → 32-bit float WAV. null = done, else the error. */
         @JvmStatic external fun nativeAfxRender(json: String, raw: String, rate: Int, channels: Int, out: String, job: Long): String?
         @JvmStatic external fun nativeAfxProgress(job: Long): Float
         @JvmStatic external fun nativeAfxVersion(): Int
@@ -454,12 +454,27 @@ data class SequenceSnap(
      * or "Adaptive". A bridge or snapshot without it is Stereo.
      */
     val mix: String = "Stereo",
+    /**
+     * The engine's targeted tracks (ids, video and audio): an extract cuts every unlocked track that is targeted or
+     * sync-locked (what a text cut says before it is made, [se.gendut.klipp.transcriptCut]). null: not known.
+     */
+    val targeted: Set<Long>? = null,
 ) {
     /** A Mono project: the program plays both sides the same and the export makes one channel (see CompositionBuilder). */
     val mono get() = mix == "Mono"
 }
 
-data class CaptionTrackSnap(val id: Long, val name: String, val enabled: Boolean, val count: Int, val captionIds: List<Long> = emptyList(), val style: CaptionStyle = CaptionStyle())
+/**
+ * A caption track. [locked] / [syncLock]: a text cut (the engine's extract) shortens and removes the captions of an unlocked,
+ * sync-locked caption track only – the others stay where they are ([cutByExtract]; a bridge without them: unlocked and
+ * sync-locked, as every track the app makes).
+ */
+data class CaptionTrackSnap(
+    val id: Long, val name: String, val enabled: Boolean, val count: Int, val captionIds: List<Long> = emptyList(), val style: CaptionStyle = CaptionStyle(),
+    val locked: Boolean = false, val syncLock: Boolean = true,
+) {
+    val cutByExtract get() = !locked && syncLock
+}
 
 /** The caption track's style (the engine's, applies to all lines on the track). Colors ARGB. Size in px at 1080 lines. */
 data class CaptionStyle(
@@ -684,9 +699,11 @@ data class Snapshot(
                     captionTracks = q.optJSONArray("captionTracks").list { c ->
                         CaptionTrackSnap(c.optLong("id"), c.optString("name"), c.optBoolean("enabled", true), c.optInt("count"),
                             c.optJSONArray("captionIds")?.let { a -> List(a.length()) { a.optLong(it) } }.orEmpty(),
-                            CaptionStyle.fromJson(c.optJSONObject("style")).withWordsOf(c.optString("name")))
+                            CaptionStyle.fromJson(c.optJSONObject("style")).withWordsOf(c.optString("name")),
+                            locked = c.optBoolean("locked", false), syncLock = c.optBoolean("syncLock", true))
                     },
                     words = q.optJSONArray("words").list { w -> SpeechLine(w.optDouble("start"), w.optDouble("end"), w.optString("text")) },
+                    targeted = q.optJSONArray("targeted")?.let { a -> (0 until a.length()).mapTo(HashSet()) { a.optLong(it) } },
                 )
             }
             return Snapshot(

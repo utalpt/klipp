@@ -44,11 +44,33 @@ jobs:
           path: |
             tools/ffmpeg/build/ffmpeg-*.tar.xz
             tools/ffmpeg/build/android-arm64
+            tools/ffmpeg/build/host
           key: ffmpeg-${{ hashFiles('tools/ffmpeg/build.sh') }}
       - name: Build the ProRes import library
         run: |
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865"
           tools/ffmpeg/build.sh
+      # Klipp's MediaPipe (face following, Follow person: third_party/mediapipe/out/mediapipe-tasks-klipp.aar, not in the
+      # repository) – built from MediaPipe's public tag by tools/mediapipe/build.sh (Bazel, NDK r28c). The AAR is cached
+      # per build script, patches and module lock; Bazel's repository cache (every archive by SHA-256) too
+      - uses: actions/cache@v4
+        id: mediapipe
+        with:
+          path: third_party/mediapipe/out
+          key: mediapipe-out-${{ runner.os }}-${{ hashFiles('tools/mediapipe/**', '!tools/mediapipe/**/*.md') }}
+      - uses: actions/cache@v4
+        if: steps.mediapipe.outputs.cache-hit != 'true'
+        with:
+          path: third_party/mediapipe/work/repocache
+          key: mediapipe-repocache-${{ hashFiles('tools/mediapipe/build.sh', 'tools/mediapipe/patches/**', 'tools/mediapipe/MODULE.bazel.lock') }}
+      - name: Build MediaPipe
+        if: steps.mediapipe.outputs.cache-hit != 'true'
+        run: |
+          sdkmanager --install "ndk;28.2.13676358" "platforms;android-36" "build-tools;37.0.0"
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+          # (the module lock was made on macOS: module extensions may resolve differently on Linux)
+          KLIPP_MP_LOCKFILE=update KLIPP_MP_JOBS=4 tools/mediapipe/build.sh
+          rm -rf third_party/mediapipe/work/bazel third_party/mediapipe/work/src
       # v5: Node 24 and MIT throughout (v6 moved its caching into a separately licensed, proprietary component)
       - uses: gradle/actions/setup-gradle@v5
       # every Rust crate in the bridge, every Maven library in the APK and every asset needs a reviewed license entry,
@@ -57,10 +79,28 @@ jobs:
         run: |
           ./gradlew -q :app:dependencies --configuration releaseRuntimeClasspath > "$RUNNER_TEMP/release-deps.txt"
           python3 tools/licenses/inventory.py check --gradle-deps "$RUNNER_TEMP/release-deps.txt"
+      # the ProRes test media (tools/ffmpeg/test-media.txt): a full ffmpeg writes eight, the host tool the ninth (the
+      # intermediate's four-channel PCM). All nine are required from here on: a missing one fails this step, the test
+      # task and the tests (instead of skipping them), and the folder is an input of the test task
+      - name: ProRes test media
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg nasm
+          tools/ffmpeg/build.sh --host
+          KLIPP_REQUIRE_TEST_MEDIA=1 tools/ffmpeg/make_test_media.sh "$RUNNER_TEMP/promedia"
+          echo "KLIPP_PRORES_MEDIA=$RUNNER_TEMP/promedia" >> "$GITHUB_ENV"
+          echo "KLIPP_REQUIRE_TEST_MEDIA=1" >> "$GITHUB_ENV"
       - name: Unit tests
         run: ./gradlew testDebugUnitTest
+      # every test counted: run, passed, skipped (with the reason) – skipped tests are listed, not hidden
+      - name: Test counts
+        if: always()
+        run: python3 tools/release/test_counts.py app/build/test-results/testDebugUnitTest
       - name: Lint and release build
         run: ./gradlew lintRelease assembleRelease
+      # the type-check gate checked itself on real R8 output of a small program: a known crash (test 436's) flagged, its
+      # guarded form passed, another R8 run's mapping refused (tools/api-casts/selftest.py)
+      - name: API-cast gate self-test
+        run: python3 tools/api-casts/selftest.py
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -87,7 +127,7 @@ jobs:
         run: |
           sudo apt-get update && sudo apt-get install -y ffmpeg
           mkdir -p "$RUNNER_TEMP/media" && cd "$RUNNER_TEMP/media"
-          for n in a b; do
+          for n in a b c; do
             ffmpeg -loglevel error -f lavfi -i testsrc=size=1280x720:rate=25:duration=10 -f lavfi -i sine=frequency=440:duration=10 \
               -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest "klipp_$n.mp4"
           done

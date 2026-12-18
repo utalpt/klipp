@@ -1,0 +1,3 @@
+{
+ "_about": "Maven artifacts whose code is in the APK but whose publisher puts out no -sources.jar: where their source is, pinned by SHA-256. make_source_package.sh downloads each file into third_party-sources/upstream/ and stops if the checksum differs. Reviewed by hand; an artifact with code that isn't listed here stops the packaging. An entry with gap_doc is a KNOWN GAP: the file is only the nearest public counterpart, not the verified source of the binary; the packager marks it SOURCE INCOMPLETE, writes SOURCE-GAPS.md and stops unless KLIPP_ACCEPT_SOURCE_GAPS=1."
+}

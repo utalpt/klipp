@@ -7,6 +7,11 @@ https://github.com/androidx/media), with a few changes. The module replaces the 
 
 ## Changes
 
+- `MuxerWrapper.addTrackFormat`: a QuickTime (`mdta`) metadata entry with an empty value is not passed to the muxer
+  (`isEmptyMdtaEntry`). Media3 copies a source's metadata into what it writes; Blackmagic Camera leaves its project,
+  title and director fields empty, and Android's own MP4 reader (MediaExtractor, MediaMetadataRetriever, the media
+  scanner) refuses a whole file with such an entry – an export or proxy of a timeline beginning with such a clip had no
+  length and no picture in the gallery and other apps (issue #21's export side). `KlippMuxerMetadataTest` in the app.
 - `ExoPlayerAssetLoader.getProgress`: an item shorter than a millisecond reports progress 0. Media3 computed the
   percentage over the duration in whole milliseconds and divided by zero – the export failed with "Unexpected runtime
   error". A render's pre-roll can begin in a clip's last fraction of a frame where its file ends (a transition whose
@@ -61,3 +66,13 @@ https://github.com/androidx/media), with a few changes. The module replaces the 
   full range, transfer unspecified) is SDR with its own matrix and range instead of BT.709 limited – sampled as BT.709
   limited, full-range BT.2020 YUV came out with contrast and saturation ×1.17 (measured against the source). Its
   output is BT.709 limited like other SDR.
+- `SequenceAssetLoader.java` (new `closeConsumers`, `SampleConsumerWrapper`), `TransformerInternal.endInternal`: at the
+  end of an export (failed, cancelled or completed) the way from the asset loaders to the sample consumers is closed,
+  under a lock, before the sample exporters are released. Media3 releases the exporters before the asset loaders (so a
+  video decoder's frames held by the video exporter are let go first), and in between an asset loader's own playback
+  thread kept feeding its consumer: a late call reached a released `AudioGraphInput` and threw an
+  `IllegalStateException` on that thread, logged there as a second "Playback error" after the export had already ended
+  with its first error – at every cancel, and after every failure (a misleading trail: the first error was reported to
+  the app all along). After the close every per-sample call through the wrapper answers "not now" (no input buffer,
+  not queued, try again later), which the asset loaders handle until they are released right after.
+  `TransformerShutdownTest` (app tests): an injected first error and a cancel, each followed by late calls.

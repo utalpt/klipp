@@ -173,7 +173,7 @@ class ExportJobsTest {
         startAndRun("I bakgrunden", { _, _ -> gate.await(); Result.success(file) })
         gate.complete(Unit)
         assertNull("nothing for a screen that isn't there", ExportJobs.status)
-        assertEquals(ExportGuard.Notice("I bakgrunden", saved = true), ExportGuard.notice)
+        assertEquals(ExportGuard.Notice("I bakgrunden", saved = true, place = Str.t(R.string.exportui_place_default)), ExportGuard.notice)
         assertEquals(Phase.SAVED, ExportJobs.last?.phase)
     }
 
@@ -181,6 +181,43 @@ class ExportJobsTest {
         ExportJobs.watching = false
         startAndRun("Fel", { _, _ -> Result.failure(IllegalStateException("kodaren sa nej")) })
         assertEquals(ExportGuard.Notice("Fel", saved = false, failure = "kodaren sa nej"), ExportGuard.notice)
+    }
+
+    /**
+     * A15-F34: an end nobody saw outlives the process – the marks were cleared and the notice held in memory only, so a
+     * process gone before the next screen lost the failure. Kept in the preferences, said once at the next start.
+     */
+    @Test fun anUnseenFailureOutlivesTheProcess() {
+        ExportJobs.watching = false
+        startAndRun("Fel", { _, _ -> Result.failure(IllegalStateException("kodaren sa nej")) })
+        // the process gone: what memory held is lost
+        ExportGuard.notice = null
+        assertEquals(ExportGuard.Notice("Fel", saved = false, failure = "kodaren sa nej"), ExportGuard.interrupted(c))
+        assertNull("said once", ExportGuard.interrupted(c))
+        // read on a screen in the same process: not said again at the next start
+        startAndRun("Fel igen", { _, _ -> Result.failure(IllegalStateException("igen")) })
+        ExportGuard.dismiss(c)
+        assertNull(ExportGuard.notice)
+        assertNull(ExportGuard.interrupted(c))
+    }
+
+    /**
+     * A15-F38: the end says where the file went, decided when the job ends from the file's own address – also for a
+     * cancel after publishing (no URI back), and whatever place is chosen after.
+     */
+    @Test fun theEndSaysWhereTheFileWent() {
+        val a = "primary:Film/A"
+        val doc = android.provider.DocumentsContract.buildDocumentUriUsingTree(Uri.parse("content://com.android.externalstorage.documents/tree/" + Uri.encode(a)), "$a/Hel.mp4")
+        startAndRun("Hel", { ctx, _ -> ExportGuard.writing(ctx, doc); ExportGuard.published(ctx); awaitCancellation() })
+        ExportJobs.cancel(ExportJobs.Reason.USER)
+        assertEquals(Phase.SAVED, ExportJobs.status?.phase)
+        assertEquals("Film/A", ExportJobs.status?.place)
+        // unseen, then the process gone: the notice keeps the place
+        ExportJobs.status?.let { ExportJobs.ack(it.id) }
+        ExportJobs.watching = false
+        startAndRun("Hel igen", { ctx, _ -> ExportGuard.writing(ctx, doc); ExportGuard.published(ctx); Result.success(doc) })
+        ExportGuard.notice = null
+        assertEquals("Film/A", ExportGuard.interrupted(c)?.place)
     }
 
     /** Work that throws instead of returning its failure: a failed export with the error, not a stopped one, no crash. */

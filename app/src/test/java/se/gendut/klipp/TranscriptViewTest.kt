@@ -8,9 +8,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
@@ -100,14 +103,18 @@ class TranscriptViewTest {
     }
 
     @Test fun theCutIsSaidBeforeItIsMade() {
-        val cut = TranscriptCut(3.0f, 4.52f, listOf("V1", "A1"), 2, true, listOf("V2"), 1)
+        val cut = TranscriptCut(3.0f, 4.52f, listOf("V1", "A1"), 2, true, listOf("V2"), 1, captionsGone = 2, captionsKept = 1,
+            keptWords = listOf(CutWord("hej", "A2")))
         rule.setContent { KlippTheme { Column(Modifier.background(K.Bg)) { TranscriptCutInfo(cut) } } }
         rule.waitForIdle()
         rule.onNodeWithTag("tx:cut:range").assertIsDisplayed()
         rule.onNodeWithText("Klipps ur V1, A1: 2 klipp").assertIsDisplayed()
         rule.onNodeWithText("Det som kommer efter flyttas 1,5 s tidigare på de spåren.", substring = false).assertExists()
         rule.onNodeWithText("Ändras inte: V2", substring = true).assertIsDisplayed()
-        rule.onNodeWithText("1 undertext ligger i området – dess text ändras inte.").assertIsDisplayed()
+        rule.onNodeWithText("1 undertext går över områdets kant – den kortas, dess text ändras inte.").assertIsDisplayed()
+        rule.onNodeWithText("2 undertexter ligger helt i området – de tas bort.").assertIsDisplayed()
+        rule.onNodeWithText("1 undertext i området ligger kvar (undertextspåret är låst eller inte synklåst).").assertIsDisplayed()
+        rule.onNodeWithText("Valda ord som blir kvar (spåret är låst, eller varken målspår eller synklåst): hej (A2)").assertIsDisplayed()
     }
 
     // ---- the words view: room for the text with the monitor open (a phone held upright showed one line of it) ----
@@ -185,6 +192,141 @@ class TranscriptViewTest {
         rule.onNodeWithTag("tx:w$shown").performClick(); rule.waitForIdle()
         rule.runOnUiThread { st.playhead = 2 * 0.4f + 0.1f }; rule.waitForIdle()
         assertTrue("word 2 in view again", inView(2))
+    }
+
+    /**
+     * A15-F27: two speakers at once (A1, A2) – both keep their words, each as its own paragraph; the summary of a picked
+     * word says the other speaker's word that goes with it, the details name it; a track can be left out of the view.
+     */
+    @Test fun twoSpeakersAtOnceTheSummarySaysWhatGoesOfTheOther() {
+        fun w(text: String, s: Double, e: Double, track: Int, index: Int) =
+            se.gendut.klipp.engine.ProjectController.TxWord(0, text, s, e, clip = track + 1L, index = index, item = track + 1L, track = track, trackId = 100L + track)
+        val all = listOf(w("Hello", 1.0, 1.4, 0, 0), w("Goodbye", 1.0, 1.79, 1, 0), w("there", 2.0, 2.4, 0, 1), w("now", 2.6, 2.9, 1, 1))
+        // the speakers' clips on A1 and A2 (rows 3 and 4), all sync-locked
+        val st = EditorState(listOf(Clip(1, "a", ClipKind.AUDIO, 3, 0f, 10f, 0f, 10f, 0), Clip(2, "b", ClipKind.AUDIO, 4, 0f, 10f, 0f, 10f, 0))).apply { playhead = 0f }
+        var hidden by androidx.compose.runtime.mutableStateOf(emptySet<Long>())
+        val shownOf = mutableListOf<Pair<Long, Boolean>>()
+        rule.setContent {
+            KlippTheme {
+                var anchor by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf<Int?>(null) }
+                val t = transcriptLayout(all, hidden)
+                Column(Modifier.fillMaxSize().background(K.Bg)) {
+                    TranscriptWords(t, st, anchor?.let { it..it }, onWord = { anchor = it }, onDeselect = { anchor = null },
+                        onDelete = {}, onPauses = {}, onFillers = {}, onRedo = {}, Modifier.height(400.dp),
+                        onSource = { id, shown -> shownOf += id to shown; hidden = if (shown) hidden - id else hidden + id })
+                }
+            }
+        }
+        rule.waitForIdle()
+        // reading order: A1's paragraph, then A2's
+        assertEquals("Goodbye", rule.onNodeWithTag("tx:w2").fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.Text].first().text)
+        rule.onNodeWithTag("tx:w2").performClick(); rule.waitForIdle()
+        rule.onNodeWithText("0,8 s ur A1 · A2 · +1 ord på A1").assertIsDisplayed()
+        rule.onNodeWithTag("tx:sel:summary").performClick(); rule.waitForIdle()
+        rule.onNodeWithText("Andra källors ord i området försvinner också: Hello (A1)").assertIsDisplayed()
+        // A1 left out of the view: its words aren't shown, the chips say so
+        rule.onNodeWithTag("tx:deselect").performClick(); rule.waitForIdle()
+        rule.onNodeWithTag("tx:source:A1").performClick(); rule.waitForIdle()
+        assertEquals(listOf(100L to false), shownOf)
+        assertEquals(0, rule.onAllNodesWithText("Hello").fetchSemanticsNodes().size)
+        rule.onNodeWithText("Goodbye").assertIsDisplayed()
+    }
+
+    /**
+     * A15-F27 review: a picked word on a track the cut doesn't reach (locked, or neither targeted nor sync-locked) stays –
+     * the summary says so, and when none of the picked words would go the delete is not offered (it would cut only the
+     * other tracks). (It said nothing of it and its button promised to delete the words.)
+     */
+    @Test fun pickedWordsOnATrackThatIsNotCutAreSaidToStay() {
+        fun w(text: String, s: Double, e: Double, track: Int, index: Int) =
+            se.gendut.klipp.engine.ProjectController.TxWord(0, text, s, e, clip = track + 1L, index = index, item = track + 1L, track = track, trackId = 100L + track)
+        val all = listOf(w("Hello", 1.0, 1.4, 0, 0), w("Goodbye", 1.0, 1.79, 1, 0), w("there", 2.0, 2.4, 0, 1), w("now", 2.6, 2.9, 1, 1))
+        // A1 (row 3) locked
+        val st = EditorState(listOf(Clip(1, "a", ClipKind.AUDIO, 3, 0f, 10f, 0f, 10f, 0), Clip(2, "b", ClipKind.AUDIO, 4, 0f, 10f, 0f, 10f, 0))).apply {
+            playhead = 0f; trackStates = List(6) { if (it == 3) TrackState(locked = true) else TrackState() }
+        }
+        rule.setContent {
+            KlippTheme {
+                Column(Modifier.fillMaxSize().background(K.Bg)) {
+                    TranscriptPicking(transcriptLayout(all), st, onDelete = {}, onPauses = {}, onFillers = {}, onRedo = {}, Modifier.height(400.dp))
+                }
+            }
+        }
+        rule.waitForIdle()
+        // A1's "Hello": it stays; A2's "Goodbye" in its range goes
+        rule.onNodeWithTag("tx:w0").performClick(); rule.waitForIdle()
+        rule.onNodeWithText("0,4 s ur A2 · +1 ord på A2 · 1 valt blir kvar på A1").assertIsDisplayed()
+        rule.onNodeWithTag("tx:delete").assertIsNotEnabled()
+        // with A2's "Goodbye" picked too, one of the picked words goes: offered, and the summary still says what stays
+        rule.onNodeWithTag("tx:w2").performClick(); rule.waitForIdle()
+        rule.onNodeWithText("1,4 s ur A2 · 2 valda blir kvar på A1").assertIsDisplayed()
+        rule.onNodeWithTag("tx:delete").assertIsEnabled()
+    }
+
+    /**
+     * A15-F27 review (the user's point 4): two microphones that heard the same word at the same time – the view shows it
+     * once, the summary names both: with both tracks cut the other microphone's word goes too ("+1 word on A2"); with
+     * that track locked it stays ("1 picked stays on A2") and the delete is still offered – the picked word goes.
+     */
+    @Test fun theSameWordOnTwoMicrophonesIsShownOnceAndTheSummaryNamesBoth() {
+        fun w(track: Int) = se.gendut.klipp.engine.ProjectController.TxWord(0, "Hello", 1.0, 1.4, clip = track + 1L, index = 0, item = 5, track = track, trackId = 100L + track, stream = track + 1)
+        val all = listOf(w(0), w(1))
+        val st = EditorState(listOf(Clip(1, "a", ClipKind.AUDIO, 3, 0f, 10f, 0f, 10f, 0), Clip(2, "b", ClipKind.AUDIO, 4, 0f, 10f, 0f, 10f, 0))).apply { playhead = 0f }
+        rule.setContent {
+            KlippTheme {
+                Column(Modifier.fillMaxSize().background(K.Bg)) {
+                    TranscriptPicking(transcriptLayout(all), st, onDelete = {}, onPauses = {}, onFillers = {}, onRedo = {}, Modifier.height(400.dp))
+                }
+            }
+        }
+        rule.waitForIdle()
+        assertEquals(1, rule.onAllNodesWithText("Hello").fetchSemanticsNodes().size)
+        rule.onNodeWithTag("tx:w0").performClick(); rule.waitForIdle()
+        rule.onNodeWithText("0,4 s ur A1 · A2 · +1 ord på A2").assertIsDisplayed()
+        rule.onNodeWithTag("tx:delete").assertIsEnabled()
+        // the second microphone's track (A2, row 4) locked
+        rule.runOnIdle { st.trackStates = List(6) { if (it == 4) TrackState(locked = true) else TrackState() } }
+        rule.waitForIdle()
+        rule.onNodeWithText("0,4 s ur A1 · 1 valt blir kvar på A2").assertIsDisplayed()
+        rule.onNodeWithTag("tx:delete").assertIsEnabled()
+    }
+
+    /**
+     * A15-F27 review: the selection belongs to the words it was made in. When they change under it – a Redo takes the
+     * selected words away, a transcription finishes, a track is left out – it is let go at once (it pointed into the old
+     * words by index: with fewer words the view crashed, with as many it said and could delete other words), and a new
+     * selection deletes exactly the words it shows.
+     */
+    @Test fun aSelectionIsLetGoWhenTheWordsChangeUnderIt() {
+        fun words(n: Int, from: Int = 0) = (from until from + n).map { k ->
+            se.gendut.klipp.engine.ProjectController.TxWord(0, "ord$k", k * 0.5, k * 0.5 + 0.4, clip = 1, index = k, item = 1, track = 0, trackId = 100)
+        }
+        val st = EditorState(listOf(Clip(1, "a", ClipKind.AUDIO, 3, 0f, 10f, 0f, 10f, 0))).apply { playhead = 0f }
+        var text by androidx.compose.runtime.mutableStateOf(transcriptLayout(words(6)))
+        val deleted = mutableListOf<List<Pair<Long, Int>>>()
+        rule.setContent {
+            KlippTheme {
+                Column(Modifier.fillMaxSize().background(K.Bg)) {
+                    TranscriptPicking(text, st, onDelete = { ws -> deleted += ws.map { it.key } }, onPauses = {}, onFillers = {}, onRedo = {}, Modifier.height(400.dp))
+                }
+            }
+        }
+        rule.waitForIdle()
+        // the last two words selected, then they are taken away (a Redo of their deletion)
+        rule.onNodeWithTag("tx:w4").performClick(); rule.onNodeWithTag("tx:w5").performClick(); rule.waitForIdle()
+        rule.onNodeWithTag("tx:sel:summary").assertExists()
+        rule.runOnIdle { text = transcriptLayout(words(4)) }
+        rule.waitForIdle()
+        assertEquals(0, rule.onAllNodesWithTag("tx:sel:summary").fetchSemanticsNodes().size)
+        // as many words, but others (the first two gone, two new at the end): the selection goes too
+        rule.onNodeWithTag("tx:w1").performClick(); rule.onNodeWithTag("tx:w2").performClick(); rule.waitForIdle()
+        rule.runOnIdle { text = transcriptLayout(words(4, from = 2)) }
+        rule.waitForIdle()
+        assertEquals(0, rule.onAllNodesWithTag("tx:sel:summary").fetchSemanticsNodes().size)
+        // a selection made now deletes exactly what it shows
+        rule.onNodeWithTag("tx:w1").performClick(); rule.onNodeWithTag("tx:w2").performClick(); rule.waitForIdle()
+        rule.onNodeWithTag("tx:delete").performClick(); rule.waitForIdle()
+        assertEquals(listOf(listOf(1L to 3, 1L to 4)), deleted)
     }
 
     @Test fun theHintGoesOnceAWordIsTappedAndTheBulbBringsItBack() {

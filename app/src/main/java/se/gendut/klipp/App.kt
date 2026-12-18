@@ -228,7 +228,7 @@ private fun KlippAppContent(
         gs.siblings = { id -> state.clips.firstOrNull { it.id == id }?.let { c -> state.groupMembers(c).filter { it.kind == ClipKind.VIDEO }.map { it.id } }.orEmpty() }
         gs.clipInfo = { id ->
             controller?.snapshot?.sequence?.video?.firstNotNullOfOrNull { t -> t.clips.firstOrNull { it.id == id } }
-                ?.let { c -> ColorClip(c.id, c.name, c.start.toFloat(), c.end.toFloat(), controller.uriOf(c.item), c.sourceIn, 0, c.speed, c.hold, c.reverse, item = c.item) }
+                ?.let { c -> ColorClip(c.id, c.name, c.start.toFloat(), c.end.toFloat(), controller.uriOf(c.item), c.sourceIn, 0, c.speed, c.hold, c.reverse, item = c.item, gen = controller.sourceGenOf(c.item)) }
         }
         onDispose { gs.history = null; gs.siblings = null; gs.clipInfo = null }
     }
@@ -247,6 +247,9 @@ private fun KlippAppContent(
     var tool by remember { mutableStateOf(Tool.SELECT) }
     // (the editor's edits read it: Position mode overwrites and leaves gap clips)
     LaunchedEffect(tool, state.magnetic) { state.positionMode = state.magnetic && tool == Tool.POSITION }
+    // face analysis hit a GPU failure and runs again on the CPU (FaceCompute): said briefly, once each time
+    val faceFallbacks = se.gendut.klipp.engine.FaceCompute.fallbacks
+    LaunchedEffect(faceFallbacks) { if (faceFallbacks > 0) toaster.show(Str.t(R.string.face_gpu_fallback)) }
     var fingers by remember { mutableIntStateOf(0) }
     val context = androidx.compose.ui.platform.LocalContext.current
     val playback = remember(controller) { controller?.let { se.gendut.klipp.engine.ProgramPlayback(context) } }
@@ -372,11 +375,11 @@ private fun KlippAppContent(
     // file is whole in Movies
     se.gendut.klipp.engine.ExportGuard.notice?.let { n ->
         val tag = when { n.saved -> "exportSavedLate"; n.failure != null -> "exportFailedLate"; else -> "exportInterrupted" }
-        val close = { se.gendut.klipp.engine.ExportGuard.notice = null }
+        val close = { se.gendut.klipp.engine.ExportGuard.dismiss(context) }
         androidx.compose.material3.AlertDialog(
             onDismissRequest = close,
             title = { Text(stringResource(when { n.saved -> R.string.app_export_saved_late_title; n.failure != null -> R.string.app_export_failed_title; else -> R.string.app_export_interrupted_title })) },
-            text = { androidx.compose.foundation.layout.Column { Text(if (n.failure != null) stringResource(R.string.app_export_failed, n.failure) else if (n.saved) stringResource(R.string.app_export_saved_late, n.name, se.gendut.klipp.engine.ExportPlace.label(context)) else stringResource(R.string.app_export_interrupted, n.name))
+            text = { androidx.compose.foundation.layout.Column { Text(if (n.failure != null) stringResource(R.string.app_export_failed, se.gendut.klipp.engine.Reasons.short(n.failure)) else if (n.saved) stringResource(R.string.app_export_saved_late, n.name, n.place ?: se.gendut.klipp.engine.ExportPlace.label(context)) else stringResource(R.string.app_export_interrupted, n.name))
                 // a message (an action refused, an error) shows in the dialog, not behind it
                 MessageHost(inline = true)
             } },
@@ -489,7 +492,7 @@ private fun KlippAppContent(
         val j = exportJob ?: return@LaunchedEffect
         when (j.phase) {
             se.gendut.klipp.engine.ExportJobs.Phase.SAVED -> {
-                haptics.confirm(); toaster.show(Str.t(R.string.app_export_saved, se.gendut.klipp.engine.ExportPlace.labelOf(context, j.uri)) + (j.message?.let { " · $it" } ?: ""))
+                haptics.confirm(); toaster.show(Str.t(R.string.app_export_saved, j.place ?: se.gendut.klipp.engine.ExportPlace.labelOf(context, j.uri)) + (j.message?.let { " · $it" } ?: ""))
                 // simple mode's Save and share: the phone's share sheet for the file
                 if (shareNext) j.uri?.let { u -> runCatching {
                     context.startActivity(android.content.Intent.createChooser(android.content.Intent(android.content.Intent.ACTION_SEND)
@@ -498,7 +501,7 @@ private fun KlippAppContent(
                 } }
                 shareNext = false
             }
-            se.gendut.klipp.engine.ExportJobs.Phase.FAILED -> toaster.show(Str.t(R.string.app_export_failed, j.message ?: ""))
+            se.gendut.klipp.engine.ExportJobs.Phase.FAILED -> toaster.show(Str.t(R.string.app_export_failed, se.gendut.klipp.engine.Reasons.short(j.message ?: "")))
             se.gendut.klipp.engine.ExportJobs.Phase.CANCELLED -> toaster.show(Str.t(if (j.reason == se.gendut.klipp.engine.ExportJobs.Reason.TIMEOUT) R.string.app_export_time_limit else R.string.app_export_cancelled))
             else -> return@LaunchedEffect
         }
@@ -536,6 +539,7 @@ private fun KlippAppContent(
         val inUse = gradesInUse(controller.snapshot, gs.grades)
         val graded = inUse.any { !it.isNeutral } || !lookOf(grade).isNeutral
         val anyHdr = remember(controller.revision) { se.gendut.klipp.engine.CompositionBuilder.anyHdr(context, controller.snapshot) { controller.uriOf(it) } }
+        val stills = remember(controller.revision) { anyHdr && se.gendut.klipp.engine.CompositionBuilder.anyStills(controller.snapshot) { controller.uriOf(it) } }
         // 10-bit sources (Auto bit depth follows them) – read from the files, off the main thread
         val anyTen by androidx.compose.runtime.produceState<Boolean?>(null, controller.revision) {
             value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
@@ -549,8 +553,14 @@ private fun KlippAppContent(
             defaultName = remember { "Klipp_" + java.text.SimpleDateFormat("yyyyMMdd_HHmm", java.util.Locale.ROOT).format(java.util.Date()) },
             seqW = q?.width ?: 1920, seqH = q?.height ?: 1080, projectFps = controller.snapshot.fps, seconds = q?.duration ?: 0.0,
             hdrPossible = anyHdr && se.gendut.klipp.engine.EncoderCaps.hdrSupported,
-            // grading is done in SDR (8 bits, gamma) – in an HDR signal it would look wrong
-            hdrBlocked = if (graded) stringResource(R.string.app_hdr_blocked) else null,
+            // grading is done in SDR (8 bits, gamma) – in an HDR signal it would look wrong; a freeze frame or picture is an
+            // SDR image (an HDR clip's freeze frame tone-mapped) and is never passed off as HDR (A15-F23)
+            hdrBlocked = when {
+                graded -> stringResource(R.string.app_hdr_blocked)
+                stills -> stringResource(R.string.app_hdr_blocked_stills)
+                else -> null
+            },
+            hdrStills = !graded && stills,
             anyTenBit = anyTen,
             hlgReady = hlgReadyOf(inUse, lookOf(grade)),
             hlgWhyNot = hlgWhyNot(inUse, lookOf(grade)),
@@ -661,7 +671,7 @@ private fun KlippAppContent(
                 clearKf = { i -> c.clearTrackKeyframes(i) },
                 measure = { c.measureLoudness() },
                 measureMix = { master, boost -> c.measureMix(master, boost) },
-                audioKey = { c.projectEpoch to c.snapshot.sequence?.audio },
+                audioKey = { loudnessKey(c.projectEpoch, c.snapshot.sequence, c::uriOf) },
                 voiceOver = voice,
                 duck = { t, db -> c.autoDuck(t, db) },
                 unduck = { t -> c.removeDucking(t) },
@@ -751,7 +761,9 @@ private fun KlippAppContent(
                 se.gendut.klipp.engine.RenderCache.cleared, se.gendut.klipp.engine.RenderCache.halted, se.gendut.klipp.engine.RenderCache.auto,
                 se.gendut.klipp.engine.VideoPipeline.previewShort, se.gendut.klipp.engine.VideoPipeline.renderFull, se.gendut.klipp.engine.FrameSnap.revision, se.gendut.klipp.engine.RenderCache.hold,
                 // a proxy finished (or was made again in another format): the chunks from it have other keys and are rendered again
-                se.gendut.klipp.engine.Proxies.revision)
+                se.gendut.klipp.engine.Proxies.revision,
+                // the look over stacked layers without the screen effect: the stacked parts are needed rendered (A15-F32)
+                se.gendut.klipp.engine.LookOrder.rendersStack(playback?.look))
         }.debounce(1200).collectLatest {
             val snap = controller.snapshot
             val grades = HashMap(gs.grades)
@@ -763,7 +775,10 @@ private fun KlippAppContent(
             // every transition between two clips: playback shows it only pre-rendered (a cut until then, see
             // RenderCache.playPlan) – they come first, the one nearest the playhead first; so do the spans where more video
             // layers overlap than live playback carries (RenderCache.LIVE_UPPER_LAYERS: until rendered, the top ones are left out)
-            val windows = se.gendut.klipp.engine.RenderCache.transitionWindows(snap) + se.gendut.klipp.engine.RenderCache.overloadWindows(snap, controller::uriOf)
+            // and, when the look can't be drawn over the whole stack on the screen (LookPath.RENDERED, A15-F32), every stretch
+            // with an upper layer: shown only from its render (until then without the upper layers, said on the monitor)
+            val windows = se.gendut.klipp.engine.RenderCache.transitionWindows(snap) + se.gendut.klipp.engine.RenderCache.overloadWindows(snap, controller::uriOf) +
+                (if (se.gendut.klipp.engine.LookOrder.rendersStack(playback?.look)) se.gendut.klipp.engine.RenderCache.stackWindows(snap, controller::uriOf) else emptyList())
             val all = se.gendut.klipp.engine.RenderCache.renderAll
             val range = se.gendut.klipp.engine.RenderCache.renderRange
             fun asked(c: se.gendut.klipp.engine.RenderCache.Chunk) = all && (range == null || (c.a < range.endInclusive - 1e-6 && c.b > range.start + 1e-6))
@@ -794,6 +809,7 @@ private fun KlippAppContent(
             }
             // not while playing (rendering takes decoders and power from the picture); scrubbing, zooming and editing go on beside it
             rendering = renderScope.launch {
+                se.gendut.klipp.engine.RenderCache.failure = null
                 val r = se.gendut.klipp.engine.RenderCache.render(context, snap, controller::uriOf, grades, todo, canWork = { !state.playing && !se.gendut.klipp.engine.BackgroundWork.exporting }) {
                     se.gendut.klipp.engine.RenderCache.states = chunks.map { se.gendut.klipp.engine.RenderCache.ChunkState(it.a, it.b, se.gendut.klipp.engine.RenderCache.isReady(it), it.heavy || se.gendut.klipp.engine.RenderCache.isSlow(it)) }
                     // into playback only once it's stopped (a rebuild during playback stutters)
@@ -805,6 +821,7 @@ private fun KlippAppContent(
                     android.util.Log.w("Klipp", "pre-render failed", e)
                     se.gendut.klipp.engine.RenderCache.renderAll = false
                     se.gendut.klipp.engine.RenderCache.renderRange = null
+                    se.gendut.klipp.engine.RenderCache.failure = se.gendut.klipp.engine.RenderCache.reasonOf(e)
                     toaster.show(Str.t(R.string.app_render_failed, e.message ?: e.javaClass.simpleName))
                 }
                 if (r.isSuccess) {
@@ -829,6 +846,9 @@ private fun KlippAppContent(
             se.gendut.klipp.engine.TitleFollow.publish(HashMap(gs.follows), HashMap(gs.grades), controller.snapshot, HashMap(gs.pins))
         }
     }
+    // back in the app: the sources checked again (a file replaced meanwhile – F08): size and time at once, the content
+    // in the background – a file replaced with the same size and time is found too (at most every ten minutes a file)
+    LaunchedEffect(controller, AppLife.starts) { if (AppLife.starts > 1) controller?.validateSources(full = true, minAgeMs = 10 * 60_000L) }
     LaunchedEffect(controller) {
         if (controller == null) return@LaunchedEffect
         se.gendut.klipp.engine.LutStore.init(context)
@@ -838,8 +858,16 @@ private fun KlippAppContent(
             .put("matte", se.gendut.klipp.engine.ProjectMatte.toJson())
             .put("fit", se.gendut.klipp.engine.ProjectFit.toJson())
             .put("magnetic", state.magSide.toJson())
-            .put("duckMarks", DuckMark.toJson(state.duckMarks)) }
+            .put("duckMarks", DuckMark.toJson(state.duckMarks))
+            .put("channelLayouts", se.gendut.klipp.engine.ProjectChannelLayouts.toJson()) }
         // the pieces get the clip's grade as part of the split (undone with it) – no separate color step
+        // a source's content changed under its address (F08): its clips' stabilization, motion blur and window tracks
+        // were made of the old file – dropped (the windows stay where they are, as for another clip)
+        controller.onSourcesChanged = { items ->
+            val clips = controller.snapshot.sequence?.let { q -> (q.video + q.audio).flatMap { it.clips } }.orEmpty().filter { it.item in items || it.layoutItem in items }
+            // (the analyses go, the person's settings stay – and no undo step brings the analyses back)
+            gs.sourceReplaced(clips.map { it.id })
+        }
         controller.onSplit = { old, fresh ->
             gs.grades[old]?.let { g -> gs.setAll(fresh.associateWith { g }, record = false) }
             gs.handOn(old, fresh)
@@ -899,6 +927,8 @@ private fun KlippAppContent(
             gs.load(o.optJSONObject("grades"))
             state.magSide = MagSide.fromJson(o.optJSONObject("magnetic"))
             state.duckMarks = DuckMark.fromJson(o.optJSONObject("duckMarks"))
+            se.gendut.klipp.engine.ProjectChannelLayouts.load(o.optJSONObject("channelLayouts"))
+            controller.applyChannelLayouts()
             se.gendut.klipp.engine.RenderCache.renderAll = false
             se.gendut.klipp.engine.RenderCache.halted = false
             se.gendut.klipp.engine.TransitionLooks.load(o.optJSONObject("transitionBlur"))
@@ -951,6 +981,8 @@ private fun KlippAppContent(
         fun applyMaster() { playback?.master = mixMaster(mix); playback?.masterBoostDb = mix.normBoostDb; playback?.refresh(state.playhead.toDouble()); controller.requestSave() }
         fun restoreMaster(v: MasterValues) { masterMark[0] = v; mix.normDb = v.norm; mix.normBoostDb = v.boost; scope.launch { mix.gains[AudioMix.MASTER].snapTo(v.fader); applyMaster() } }
         masterMark[0] = MasterValues.of(mix)
+        // Mute/Solo: the flags alone (F03)
+        mix.onFlags = { i -> if (i != AudioMix.MASTER) controller.setAudioTrack(i, null, mix.mute[i], mix.solo[i]) }
         mix.onCommit = { i ->
             if (i == AudioMix.MASTER) {
                 applyMaster()
@@ -1488,7 +1520,7 @@ private fun KlippAppContent(
         if (controller != null && sourcePlayback != null) {
             MediaSheet(mediaOpen, remember(controller) { controllerLibrary(controller) }, ::openImport, onOpen = { if (openableSource(it)) { state.playing = false; playback?.player?.pause(); sourceMedia = it; mediaOpen = false; goTo(0) } }, onClose = { mediaOpen = false },
                 onOpenText = { if (openableSource(it)) { state.sourceInText = true; state.playing = false; playback?.player?.pause(); sourceMedia = it; mediaOpen = false; goTo(0) } })
-            ExportOverlay(exportJob?.takeIf { it.active }?.percent, mixing = exportJob?.takeIf { it.active }?.mixing) { se.gendut.klipp.engine.ExportJobs.cancel(se.gendut.klipp.engine.ExportJobs.Reason.USER) }
+            ExportOverlay(exportJob?.takeIf { it.active }?.percent, mixing = exportJob?.takeIf { it.active }?.mixing, checking = exportJob?.takeIf { it.active }?.checking) { se.gendut.klipp.engine.ExportJobs.cancel(se.gendut.klipp.engine.ExportJobs.Reason.USER) }
         }
 
         } // end of the editor (not full screen)
@@ -2021,8 +2053,8 @@ private fun FullViewer(
             when {
                 isSource -> FitPlayerSurface(source.player, Modifier.fillMaxSize())
                 controller != null && playback != null -> {
-                    val wholeLook = rememberWholeLook(controller, playback, state, gs)
-                    ProgramStack(controller, playback, state, gs, usesBlendModes() || wholeLook, wholeLook)
+                    val lookPath = rememberLookPath(controller, playback, state, gs)
+                    ProgramStack(controller, playback, state, gs, usesBlendModes() || lookPath == se.gendut.klipp.engine.LookPath.SCREEN, lookPath)
                     LaunchedEffect(Unit) { playback.onSurfaceAttached(state.playhead.toDouble()) }
                 }
                 else -> Monitor(state, grade, title, Modifier.fillMaxSize())

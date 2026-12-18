@@ -61,6 +61,16 @@ object ProRes {
     val failures = mutableStateMapOf<String, String>()
     /** Messages to the user (start, done, errors) – set by the project controller. */
     @Volatile var onMessage: ((String) -> Unit)? = null
+
+    /**
+     * The message when a conversion is ready: with the audio streams the intermediate couldn't keep counted (another
+     * sample rate than the first PCM stream's, compressed sound beside PCM, a second AAC stream) – their clips play
+     * silent, and only a trail note said so (the alpha.15 review's F17).
+     */
+    internal fun readyMessage(name: String, slots: List<ProResPlan.Slot?>): String {
+        val dropped = slots.count { it == null }
+        return if (dropped == 0) Str.t(R.string.prores_ready, name) else Str.p(R.plurals.prores_ready_streams_dropped, dropped, name, dropped)
+    }
     /** A conversion finished: the project's files changed (the controller refreshes). */
     @Volatile var onChange: (() -> Unit)? = null
 
@@ -95,6 +105,15 @@ object ProRes {
 
     private fun dir(c: Context) = File(c.filesDir, "prores").apply { mkdirs() }
     private fun index(c: Context) = File(dir(c), "index.json")
+
+    /** [uri]'s content changed ([SourceIds], F08): its intermediate is the old file's – gone; it is converted again. */
+    fun sourceChanged(c: Context, uri: Uri) {
+        val k = uri.toString()
+        val e = ready.remove(k) ?: return
+        e.file.delete()
+        save(c.applicationContext)
+        main.post { revision++ }
+    }
 
     fun init(context: Context) {
         if (loaded) return
@@ -150,6 +169,13 @@ object ProRes {
         if (file.scheme != "file") return null
         val path = file.path ?: return null
         return ready.values.firstOrNull { it.file.path == path }?.audio
+    }
+
+    /** The source an intermediate ([file], as [playable] gives it) was made from; null = [file] is no intermediate. */
+    fun originalOf(file: Uri): Uri? {
+        if (file.scheme != "file") return null
+        val path = file.path ?: return null
+        return ready.entries.firstOrNull { it.value.file.path == path }?.key?.let(Uri::parse)
     }
 
     private fun slotsJson(l: List<ProResPlan.Slot?>) = org.json.JSONArray().apply { for (x in l) put(if (x == null) JSONObject.NULL else org.json.JSONArray().put(x.first).put(x.count)) }
@@ -354,7 +380,9 @@ object ProRes {
         val k = uri.toString()
         if (k in cancelled || ready.containsKey(k)) { main.post { progress.remove(k) }; return }
         val name = names[k] ?: uri.lastPathSegment.orEmpty()
-        val key = ProResPlan.key(k, sizes[k] ?: -1L, VERSION)
+        // (with the source's generation, F08: a conversion of an older file is never kept for the new one)
+        val gen = SourceIds.gen(uri)
+        val key = ProResPlan.key(k + "|g$gen", sizes[k] ?: -1L, VERSION)
         val out = File(dir(c), "$key.mov")
         val tmp = File(dir(c), "$key.tmp.mov")
         main.post { if (progress.containsKey(k)) progress[k] = 0; onMessage?.invoke(Str.t(R.string.prores_converting, name)) }
@@ -365,6 +393,7 @@ object ProRes {
             val mark = markOf(c, uri).ifEmpty { marks[k].orEmpty() }
             val (note, slots) = Transcode(c, uri, tmp, { p -> main.post { if (progress.containsKey(k)) progress[k] = p } }, { k in cancelled }).run()
             if (!tmp.renameTo(out)) error("the intermediate file couldn't be saved")
+            if (SourceIds.gen(uri) != gen) { out.delete(); error("the file changed while it was converted") }
             ready[k] = Entry(out, key, note, slots, mark)
             save(c)
             CameraLog.alias(uri, Uri.fromFile(out))
@@ -373,7 +402,7 @@ object ProRes {
             main.post {
                 progress.remove(k)
                 revision++
-                onMessage?.invoke(Str.t(R.string.prores_ready, name))
+                onMessage?.invoke(readyMessage(name, slots))
                 onChange?.invoke()
             }
         } catch (e: Throwable) {

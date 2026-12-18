@@ -79,6 +79,8 @@ class MainActivity : ComponentActivity() {
         // the first start in this process: an export marked as running was cut off with the old process (checked once
         // per process – the activity can come back with saved state after the process was killed)
         se.gendut.klipp.engine.ExportGuard.checkOnce(applicationContext)
+        // an export's source copies left by a job the app's process died under (a running job's stay)
+        applicationContext.let { c -> Thread({ runCatching { se.gendut.klipp.engine.ExportSources.sweep(c) } }, "export-src-sweep").start() }
         CrashReport.note("start ${BuildConfigShim.version}")
         // video pipeline settings (float, 10-bit surface) before the player
         se.gendut.klipp.engine.VideoPipeline.init(applicationContext)
@@ -100,6 +102,7 @@ class MainActivity : ComponentActivity() {
         se.gendut.klipp.engine.CameraLog.xiaomiInput = AppPrefs.xiaomiLog(applicationContext)
         se.gendut.klipp.engine.WindowTracker.followSize = AppPrefs.trackFollowSize(applicationContext)
         se.gendut.klipp.engine.WindowTracker.faces = AppPrefs.trackFaces(applicationContext)
+        se.gendut.klipp.engine.FaceCompute.init(applicationContext)
         se.gendut.klipp.engine.Spektra.init(applicationContext)
         // theme and haptics from settings (before anything is drawn)
         AppPrefs.apply(applicationContext)

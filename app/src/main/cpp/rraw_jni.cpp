@@ -4,8 +4,9 @@
 //   "VFRM": u32 width, height, bits, tileRows, tileCount, u32 tileBytes[tileCount], the tiles' lossless JPEG streams.
 //   "META": f32 black[4] (R, Gr, Gb, B), f32 white, f32 asShotNeutral[3], i32 iso, i64 exposureNs (44 bytes); when
 //     the camera's lens shading map changed (always on the first META that has one) it goes on with u32 cols, u32 rows,
-//     f32 gains[rows][cols][4] (R, G on even rows, G on odd rows, B - Camera2's STATISTICS_LENS_SHADING_MAP). A META of
-//     44 bytes keeps the last map (Klipp Lab, after the Rawr 17U fork's RawVideoWriter.h).
+//     f32 gains[rows][cols][4] (R, G on even rows, G on odd rows, B – Camera2's STATISTICS_LENS_SHADING_MAP). A META of
+//     44 bytes keeps the last map. Files from Rawr builds before the map have none (#22; layout and reader after Klipp
+//     Lab, by utalpt, and the Rawr 17U fork's RawVideoWriter.h).
 //   "AUDI": signed 16-bit interleaved PCM.  "END ": the recording's stats (JSON).
 // Opening reads only the record headers (an index); a frame is read and its tiles decoded when asked for, with the
 // LJ92 decoder Rawr itself uses (third_party/lj92, TinyDNG's, MIT). Everything else (the header's colour, the levels
@@ -16,6 +17,7 @@
 #include <algorithm>
 #include <climits>
 #include <cstdint>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
@@ -145,7 +147,7 @@ Java_se_gendut_klipp_engine_Rraw_nativeMetas(JNIEnv* env, jclass, jlong h) {
     } catch (const std::exception& e) { fail(env, e); return nullptr; }
 }
 
-// Klipp Lab: the timestamps of the META records that carry a lens shading map, in file order.
+// The timestamps of the META records that carry a lens shading map, in file order.
 extern "C" JNIEXPORT jlongArray JNICALL
 Java_se_gendut_klipp_engine_Rraw_nativeShadingTimes(JNIEnv* env, jclass, jlong h) {
     try {
@@ -158,7 +160,7 @@ Java_se_gendut_klipp_engine_Rraw_nativeShadingTimes(JNIEnv* env, jclass, jlong h
     } catch (const std::exception& e) { fail(env, e); return nullptr; }
 }
 
-// Klipp Lab: map [index] (of nativeShadingTimes): cols, rows, then gains[rows][cols][4]; null when it doesn't fit.
+// Map [index] (of nativeShadingTimes): cols, rows, then gains[rows][cols][4]; null when it doesn't fit its record.
 extern "C" JNIEXPORT jfloatArray JNICALL
 Java_se_gendut_klipp_engine_Rraw_nativeShadingMap(JNIEnv* env, jclass, jlong h, jint index) {
     try {
@@ -170,12 +172,14 @@ Java_se_gendut_klipp_engine_Rraw_nativeShadingMap(JNIEnv* env, jclass, jlong h, 
             uint8_t dim[8];
             readAt(s.fd, r.offset + 44, dim, 8);
             const uint32_t cols = le<uint32_t>(dim), rows = le<uint32_t>(dim + 4);
-            if (cols == 0 || rows == 0 || cols > 1024 || rows > 1024) return nullptr;
+            // (Camera2's maps are a few dozen points a side: anything far larger is not a map)
+            if (cols < 2 || rows < 2 || cols > 256 || rows > 256) return nullptr;
             const size_t n = size_t(cols) * rows * 4;
             if (52 + n * 4 > r.bytes) return nullptr;
             std::vector<float> g(n + 2);
             g[0] = float(cols); g[1] = float(rows);
             readAt(s.fd, r.offset + 52, g.data() + 2, n * 4);
+            for (size_t i = 2; i < g.size(); ++i) if (!std::isfinite(g[i]) || g[i] <= 0.f || g[i] > 64.f) return nullptr;
             jfloatArray a = env->NewFloatArray(jsize(g.size()));
             if (a) env->SetFloatArrayRegion(a, 0, jsize(g.size()), g.data());
             return a;
@@ -225,7 +229,23 @@ Java_se_gendut_klipp_engine_Rraw_nativeDecodeTo(JNIEnv* env, jclass, jlong h, ji
     } catch (const std::exception& e) { return env->NewStringUTF(e.what()); }
 }
 
-// All the sound, interleaved 16-bit; [t0] gets the first block's time (ns, the frames' clock).
+// Each AUDI block's time (ns, the frames' clock) and sample count (all channels), in pairs: Kotlin puts the blocks of
+// nativeAudio where their times say (RawSound).
+extern "C" JNIEXPORT jlongArray JNICALL
+Java_se_gendut_klipp_engine_Rraw_nativeAudioBlocks(JNIEnv* env, jclass, jlong h) {
+    try {
+        Handle& s = handle(h);
+        std::vector<jlong> v;
+        v.reserve(s.audio.size() * 2);
+        for (const Rec& r : s.audio) { v.push_back(jlong(r.ts)); v.push_back(jlong((r.bytes & ~1u) / 2)); }
+        jlongArray a = env->NewLongArray(jsize(v.size()));
+        if (a) env->SetLongArrayRegion(a, 0, jsize(v.size()), v.data());
+        return a;
+    } catch (const std::exception& e) { fail(env, e); return nullptr; }
+}
+
+// All the sound, interleaved 16-bit, the blocks end to end (placed by their times in Kotlin, see nativeAudioBlocks);
+// [t0] gets the first block's time (ns, the frames' clock).
 extern "C" JNIEXPORT jshortArray JNICALL
 Java_se_gendut_klipp_engine_Rraw_nativeAudio(JNIEnv* env, jclass, jlong h, jlongArray t0) {
     try {

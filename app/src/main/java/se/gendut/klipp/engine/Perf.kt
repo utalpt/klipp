@@ -14,6 +14,7 @@ import androidx.media3.exoplayer.upstream.DefaultAllocator
 import androidx.media3.common.C
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
+import se.gendut.klipp.engine.QtMeta.setSource
 
 /**
  * Performance for the phone's (Snapdragon) hardware: how the players buffer, when late frames are dropped
@@ -119,7 +120,8 @@ object Perf {
     fun assetLoaderFactory(context: Context): androidx.media3.transformer.AssetLoader.Factory {
         val app = context.applicationContext
         val decoders = androidx.media3.transformer.DefaultDecoderFactory.Builder(app).build()
-        val images = androidx.media3.transformer.DefaultAssetLoaderFactory(app, decoders, androidx.media3.common.util.Clock.DEFAULT, null)
+        // pictures: freeze frames read in floating point, the chain's own values (see HoldDecoders); others as Media3 reads them
+        val images = androidx.media3.transformer.DefaultAssetLoaderFactory(app, HoldDecoders.loader(app))
         return androidx.media3.transformer.AssetLoader.Factory { item, looper, listener, settings ->
             if (item.mediaItem.localConfiguration?.imageDurationMs?.let { it != androidx.media3.common.C.TIME_UNSET } == true) {
                 images.createAssetLoader(item, looper, listener, settings)
@@ -150,6 +152,10 @@ object Perf {
     /** Only what's already probed (null = not yet) – never blocks. */
     fun cachedHdr(uri: Uri): Boolean? = synchronized(hdrCache) { hdrCache[uri.toString()] }
 
+    /** Tests: [uri] as probed [hdr] (null: not probed). */
+    @androidx.annotation.VisibleForTesting
+    internal fun hdrForTest(uri: Uri, hdr: Boolean?) = synchronized(hdrCache) { if (hdr == null) hdrCache.remove(uri.toString()) else hdrCache[uri.toString()] = hdr }
+
     /** Files [prefetchHdr] is reading now. */
     private val hdrPending: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
@@ -179,7 +185,7 @@ object Perf {
         val r = runCatching {
             val ex = MediaExtractor()
             try {
-                ex.setDataSource(context, uri, null)
+                ex.setSource(context, uri)
                 val f = (0 until ex.trackCount).map { ex.getTrackFormat(it) }.firstOrNull { it.getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true }
                     ?: return@runCatching false
                 hdrFormat(f)
@@ -211,7 +217,7 @@ object Perf {
         val r = runCatching {
             val ex = MediaExtractor()
             try {
-                ex.setDataSource(context, uri, null)
+                ex.setSource(context, uri)
                 val f = (0 until ex.trackCount).map { ex.getTrackFormat(it) }.firstOrNull { it.getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true }
                     ?: return@runCatching null
                 val mime = f.getString(MediaFormat.KEY_MIME) ?: ""

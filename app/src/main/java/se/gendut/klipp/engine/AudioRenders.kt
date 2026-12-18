@@ -46,9 +46,11 @@ object AudioRenders {
      * [picks]: the channels of [uri]'s audio the clip plays (AudioChannels: one of a camera's microphone tracks); empty =
      * all of it. The rendered file then holds just those – the clip's own sound.
      */
-    private data class Job(val uri: Uri, val a: Double, val b: Double, val chain: String, val picks: List<Int> = emptyList()) {
-        /** The source as the renditions name it: the file, and the channels when picked. */
-        val src: String get() = sourceOf(uri, picks)
+    private data class Job(val uri: Uri, val a: Double, val b: Double, val chain: String, val picks: List<Int> = emptyList(), val layout: ChannelLayout? = null,
+                           /** The source's generation when asked for ([SourceIds], F08): the file it renders is of that one. */
+                           val gen: Int = SourceIds.gen(uri)) {
+        /** The source as the renditions name it: the file and its generation, the channels when picked, the layout they are folded by. */
+        val src: String get() = sourceOf(uri, picks, layout, gen)
         val key: String by lazy {
             val k = "$src@${"%.1f".format(java.util.Locale.ROOT, a)}-${"%.1f".format(java.util.Locale.ROOT, b)}#$chain"
             MessageDigest.getInstance("SHA-1").digest(k.toByteArray()).joinToString("") { "%02x".format(it) }
@@ -74,12 +76,23 @@ object AudioRenders {
     private val ready = CopyOnWriteArrayList<Rendition>()
     private val queued = ConcurrentHashMap<String, Unit>()
     private val failed = ConcurrentHashMap<String, String>()
+    /**
+     * When each [failed] job failed: the preview tries one again after [RETRY_MS], an export always once more – a failure
+     * can pass (a file offline for a moment, storage full, a busy decoder), and was kept for the whole process (the
+     * alpha.15 review's F33: the export then played the effect live, the weaker way, without a word).
+     */
+    private val failedAt = ConcurrentHashMap<String, Long>()
+    private const val RETRY_MS = 60_000L
+    private fun mayTry(key: String) = failedAt[key]?.let { android.os.SystemClock.elapsedRealtime() - it >= RETRY_MS } ?: true
     /** Item → file (set by [ensure]; [rewrite] only has the clips). */
     private val itemUris = ConcurrentHashMap<Long, String>()
     /** Clip → source, for the clips that play some channels or another stream of their file (see [Job.picks]). */
     private val clipSources = ConcurrentHashMap<Long, String>()
 
-    private fun sourceOf(uri: Uri, picks: List<Int>) = uri.toString() + if (picks.isEmpty()) "" else "#ch" + picks.joinToString(",")
+    private fun sourceOf(uri: Uri, picks: List<Int>, layout: ChannelLayout? = null, gen: Int = SourceIds.gen(uri)) = uri.toString() + "|g$gen" +
+        (if (picks.isEmpty()) "" else "#ch" + picks.joinToString(",")) +
+        // (a stream of more than two channels is folded by its layout: another layout, another file – F15)
+        (if (layout != null && (picks.isEmpty() || picks.size > 2)) "#L" + layout.code else "")
     /** The job keys the timeline wants now (older queued jobs are dropped when their turn comes). */
     @Volatile private var wanted: Set<String> = emptySet()
     private val main = Handler(Looper.getMainLooper())
@@ -91,7 +104,8 @@ object AudioRenders {
         val v = runCatching { Engine.nativeAfxVersion() }.getOrDefault(0)
         // the app's part of the version: the decoded range keeps the source's time ([Reversals.RangePlacer], since 2),
         // and blocks whose times are a few ms off follow straight on (since 3), but not the first one (since 4)
-        val name = "afx-v$v-d4"
+        // (5: the decoded range and the rendered file are 32-bit float, nothing clipped – F14)
+        val name = "afx-v$v-d5"
         // files from an earlier version come out differently: away with them
         c.filesDir.listFiles()?.filter { it.isDirectory && it.name.startsWith("afx-v") && it.name != name }?.forEach { it.deleteRecursively() }
         File(c.filesDir, name).apply { mkdirs() }.also { dir = it; load(it) }
@@ -146,8 +160,9 @@ object AudioRenders {
     fun rewrite(c: ClipSnap, track: TrackSnap? = null): ClipSnap {
         if (c.reverse || c.hold != null || c.text != null) return c
         val sp = split(c.afx, track?.afx.orEmpty()) ?: return c
-        val picked = clipSources[c.id]
-        val uri = picked ?: itemUris[c.item] ?: return c
+        // (a source of an older generation – the file changed since – is no source: F08)
+        val picked = clipSources[c.id]?.takeIf { src -> src.substringBefore("|g").let { u -> src.startsWith("$u|g${SourceIds.gen(Uri.parse(u))}") } }
+        val uri = picked ?: itemUris[c.item]?.let { sourceOf(Uri.parse(it), emptyList()) } ?: return c
         val (s0, s1) = rangeOf(c)
         val r = covering(uri, AfxSnap.chainJson(sp.pre), s0, s1) ?: return c
         // a file of picked channels is the clip's own sound: nothing more to pick from it
@@ -187,15 +202,15 @@ object AudioRenders {
             // the clip's own stream and channels (a camera's microphone track): rendered from just those
             val pick = AudioChannels.resolve(file, uriOf(c.layoutItem ?: c.item) ?: file, c.audioStream, c.sourceChannels) ?: continue
             val uri = pick.uri
-            if (pick.picks.isEmpty() && uri == file) { itemUris[c.item] = uri.toString(); clipSources.remove(c0.id) }
-            else clipSources[c0.id] = sourceOf(uri, pick.picks)
+            if (pick.picks.isEmpty() && uri == file && pick.layout == null) { itemUris[c.item] = uri.toString(); clipSources.remove(c0.id) }
+            else clipSources[c0.id] = sourceOf(uri, pick.picks, pick.layout)
             val chain = AfxSnap.chainJson(pre)
             val (s0, s1) = rangeOf(c)
-            if (covering(sourceOf(uri, pick.picks), chain, s0, s1) != null) { out += c0.id to null; continue }
+            if (covering(sourceOf(uri, pick.picks, pick.layout), chain, s0, s1) != null) { out += c0.id to null; continue }
             val len = MediaProbe.probe(context, uri)?.duration?.takeIf { it > 0 }
             val a = (Math.floor((s0 - MARGIN) * 10) / 10).coerceAtLeast(0.0)
             val b = (Math.ceil((s1 + MARGIN) * 10) / 10).let { if (len != null) it.coerceAtMost(len) else it }
-            out += c0.id to Job(uri, a, maxOf(b, s1), chain, pick.picks)
+            out += c0.id to Job(uri, a, maxOf(b, s1), chain, pick.picks, pick.layout)
         }
         return out
     }
@@ -213,7 +228,7 @@ object AudioRenders {
             val jobs = runCatching { jobsOf(app, s, uriOf) }.getOrDefault(emptyList())
             wanted = jobs.mapNotNull { it.second?.key }.toSet()
             val keys = jobs.associate { (clip, j) -> clip to (j?.key ?: READY) }
-            val fresh = jobs.mapNotNull { it.second }.distinctBy { it.key }.filter { !failed.containsKey(it.key) && queued.putIfAbsent(it.key, Unit) == null }
+            val fresh = jobs.mapNotNull { it.second }.distinctBy { it.key }.filter { mayTry(it.key) && queued.putIfAbsent(it.key, Unit) == null }
             main.post {
                 clipJobs.keys.retainAll(keys.keys)
                 clipJobs.putAll(keys)
@@ -243,7 +258,7 @@ object AudioRenders {
                     dir(app)
                     for (j in jobsOf(app, s, uriOf).mapNotNull { it.second }.distinctBy { it.key }) {
                         if (stop.get()) break
-                        if (failed.containsKey(j.key)) continue
+                        // a failed one is tried once more (the export would otherwise play the effect live)
                         queued[j.key] = Unit
                         run(app, j, force = true)
                     }
@@ -265,14 +280,22 @@ object AudioRenders {
         try {
             if (!force && j.key !in wanted) { main.post { progress.remove(j.key) }; return }
             if (covering(j.src, j.chain, j.a, j.b) != null) return
+            attempts.incrementAndGet()
+            failed.remove(j.key)
             se.gendut.klipp.CrashReport.note("afx render: ${j.uri.lastPathSegment} ${"%.1f".format(j.a)}–${"%.1f".format(j.b)} s")
             main.post { progress[j.key] = 0.02f }
             if (!out.exists()) {
-                val (rate, all) = Reversals.decodePcmRange(c, j.uri, j.a, j.b, raw)
+                // (the bridge must take float input: one older than its version 4 would read it as 16 bits)
+                if (runCatching { Engine.nativeAfxVersion() }.getOrDefault(0) < 4) error("the engine bridge is older than the app's rendered effects")
+                val d = Reversals.decodePcmRange(c, j.uri, j.a, j.b, raw, float32 = true)
+                val rate = d.rate; val all = d.channels
                 // just the clip's channels (the renderer takes mono or stereo; a whole stream of more channels folded down)
                 val channels = when {
-                    j.picks.isNotEmpty() -> { pickChannels(raw, all, j.picks); j.picks.size }
-                    all > 2 -> { Downmix.rawToStereo(raw, all); 2 }
+                    // (more than two picked: that stream of several, folded down – F04)
+                    j.picks.size > 2 -> { pickChannels(raw, all, j.picks, 4); Downmix.rawToStereo(raw, j.layout?.takeIf { it.count == j.picks.size } ?: ChannelLayouts.assumed(j.picks.size)); 2 }
+                    j.picks.isNotEmpty() -> { pickChannels(raw, all, j.picks, 4); j.picks.size }
+                    // (by where the channels play: the user's layout, the decoder's mask, else the file's or the usual – F15)
+                    all > 2 -> { Downmix.rawToStereo(raw, ChannelLayouts.resolve(all, d.mask, j.layout)); 2 }
                     else -> all
                 }
                 // decoding is the first fifth
@@ -288,10 +311,12 @@ object AudioRenders {
             MediaProbe.probe(c, Uri.fromFile(out))
             trim(d)
             save(d)
+            failedAt.remove(j.key)
             main.post { progress.remove(j.key); revision++ }
         } catch (e: Throwable) {
             val m = e.message ?: e.javaClass.simpleName
             failed[j.key] = m
+            failedAt[j.key] = android.os.SystemClock.elapsedRealtime()
             out.delete()
             se.gendut.klipp.CrashReport.note("afx render error: $m")
             main.post { progress[j.key] = FAILED }
@@ -302,12 +327,12 @@ object AudioRenders {
         }
     }
 
-    /** Keeps only [picks] of raw 16-bit PCM with [channels] channels, in place (the file is rewritten). */
-    internal fun pickChannels(raw: File, channels: Int, picks: List<Int>) {
+    /** Keeps only [picks] of raw PCM ([sampleBytes] a sample: 2 = 16-bit, 4 = float) with [channels] channels, in place. */
+    internal fun pickChannels(raw: File, channels: Int, picks: List<Int>, sampleBytes: Int = 2) {
         val tmp = File(raw.path + ".pick")
-        val inFrame = 2 * channels
-        val outFrame = 2 * picks.size
-        val at = picks.map { it.coerceIn(0, channels - 1) * 2 }
+        val inFrame = sampleBytes * channels
+        val outFrame = sampleBytes * picks.size
+        val at = picks.map { it.coerceIn(0, channels - 1) * sampleBytes }
         raw.inputStream().buffered(1 shl 16).use { ins ->
             tmp.outputStream().buffered(1 shl 16).use { os ->
                 val f = ByteArray(inFrame)
@@ -316,7 +341,7 @@ object AudioRenders {
                     var n = 0
                     while (n < inFrame) { val r = ins.read(f, n, inFrame - n); if (r < 0) break; n += r }
                     if (n < inFrame) break
-                    for ((k, b) in at.withIndex()) { o[2 * k] = f[b]; o[2 * k + 1] = f[b + 1] }
+                    for ((k, b) in at.withIndex()) System.arraycopy(f, b, o, sampleBytes * k, sampleBytes)
                     os.write(o)
                 }
             }
@@ -376,9 +401,12 @@ object AudioRenders {
     internal fun putForTest(item: Long, uri: String, a: Double, b: Double, chain: String, file: File): Long {
         itemUris[item] = uri
         val id = idOf(MessageDigest.getInstance("SHA-1").digest("$uri$a$b$chain".toByteArray()).joinToString("") { "%02x".format(it) })
-        add(Rendition(uri, a, b, chain, file, id))
+        add(Rendition(sourceOf(Uri.parse(uri), emptyList()), a, b, chain, file, id))
         return id
     }
+
+    /** Renders started (for tests). */
+    internal val attempts = java.util.concurrent.atomic.AtomicInteger()
 
     internal fun clearForTest() { synchronized(ready) { ready.clear() }; itemUris.clear(); clipSources.clear() }
 

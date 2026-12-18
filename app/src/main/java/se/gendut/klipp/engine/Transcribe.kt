@@ -187,7 +187,8 @@ object SpeechAudio {
      * [from]–[to] seconds in the file. The decoder is the hardware/system one; mixed down to mono (the channels [picks]
      * of the file's first audio stream – a clip's own, AudioChannels.Pick; empty: all) and resampled to [target] Hz.
      */
-    suspend fun decode(context: Context, uri: Uri, from: Double, to: Double, target: Int = RATE, picks: List<Int> = emptyList()): FloatArray = withContext(Dispatchers.Default) {
+    suspend fun decode(context: Context, uri: Uri, from: Double, to: Double, target: Int = RATE, picks: List<Int> = emptyList(),
+                       layout: ChannelLayout? = null): FloatArray = withContext(Dispatchers.Default) {
         val ex = MediaExtractorCompat(androidx.media3.extractor.DefaultExtractorsFactory(), androidx.media3.datasource.DefaultDataSource.Factory(context))
         try {
             ex.setDataSource(uri, 0)
@@ -206,6 +207,7 @@ object SpeechAudio {
                 ex.seekTo((from * 1e6).toLong().coerceAtLeast(0), MediaExtractorCompat.SEEK_TO_PREVIOUS_SYNC)
                 var rate = runCatching { fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) }.getOrDefault(48_000)
                 var channels = runCatching { fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) }.getOrDefault(2)
+                var mask = runCatching { fmt.getInteger(MediaFormat.KEY_CHANNEL_MASK) }.getOrDefault(0)
                 // (the decoder's output encoding: 16-bit unless it says otherwise – F103: 24- and 32-bit were read as 16)
                 var encoding = runCatching { fmt.getInteger(MediaFormat.KEY_PCM_ENCODING) }.getOrNull() ?: android.media.AudioFormat.ENCODING_PCM_16BIT
                 if (PcmSamples.bytesPer(encoding) == null) encoding = android.media.AudioFormat.ENCODING_PCM_16BIT
@@ -238,6 +240,7 @@ object SpeechAudio {
                         val f = codec.outputFormat
                         rate = runCatching { f.getInteger(MediaFormat.KEY_SAMPLE_RATE) }.getOrDefault(rate)
                         channels = runCatching { f.getInteger(MediaFormat.KEY_CHANNEL_COUNT) }.getOrDefault(channels)
+                        mask = runCatching { f.getInteger(MediaFormat.KEY_CHANNEL_MASK) }.getOrDefault(0)
                         encoding = runCatching { f.getInteger(MediaFormat.KEY_PCM_ENCODING) }.getOrNull() ?: android.media.AudioFormat.ENCODING_PCM_16BIT
                     } else if (o >= 0) {
                         val eos = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
@@ -246,7 +249,9 @@ object SpeechAudio {
                             b.position(info.offset); b.limit(info.offset + info.size)
                             val per = PcmSamples.bytesPer(encoding) ?: throw java.io.IOException("PCM encoding $encoding isn't supported")
                             val usable = info.size / (channels * per) * channels * per
-                            val mono = PcmSamples.mono(PcmSamples.floats(b, usable, encoding), channels, picks)
+                            // (more than two channels: folded by where they play – the user's layout, the decoder's mask, the file's)
+                            val lay = when { picks.size > 2 -> layout; picks.isEmpty() && channels > 2 -> ChannelLayouts.resolve(channels, mask, layout); else -> null }
+                            val mono = PcmSamples.mono(PcmSamples.floats(b, usable, encoding), channels, picks, lay)
                             placer.block(info.presentationTimeUs / 1e6, rate, mono) { v -> rs.push(v, rate, out) }
                         }
                         codec.releaseOutputBuffer(o, false)
@@ -336,6 +341,18 @@ object SpeechAudio {
 
 /** One line in the result: timeline seconds and the text. */
 data class SpeechLine(val start: Double, val end: Double, val text: String)
+
+/**
+ * A sound of a media item that a transcript is made of and stored for: the item, the audio [stream] and the [channels]
+ * of it that a clip plays (empty = the stream as clips play it by default) – as the engine tells transcripts apart
+ * (A15-F27): two clips of one camera file that play its two microphones speak their own words.
+ */
+data class SpeechSource(val item: Long, val stream: Int = 0, val channels: List<Int> = emptyList()) {
+    companion object {
+        /** The sound clip [c] plays. */
+        fun of(c: ClipSnap) = SpeechSource(c.item, c.audioStream, c.sourceChannels)
+    }
+}
 
 /** From whisper to captions (pure logic, testable). */
 object SpeechText {
@@ -660,17 +677,19 @@ object AutoCaptions {
     fun start(context: Context, controller: ProjectController, model: SpeechModel, language: String, track: Int) {
         if (running) return
         val q = controller.snapshot.sequence ?: run { message = Str.t(R.string.transcribe_no_sequence); return }
-        val clips = q.audio.getOrNull(track)?.clips.orEmpty().filter { it.duration > 0.2 && it.item > 0 }.sortedBy { it.start }
+        val trackId = q.audio.getOrNull(track)?.id
+        val clips = captionable(q.audio.getOrNull(track)?.clips.orEmpty())
         if (clips.isEmpty()) { message = Str.t(R.string.transcribe_no_audio, track + 1); return }
         // (the project load the clips are of: the captions and transcripts are stored only in it)
         val epoch = controller.projectEpoch
         captions(context, clips, object : CaptionProject {
             override fun sameLoad() = controller.projectEpoch == epoch
-            override suspend fun words(item: Long) = controller.mediaWords(item)
+            override fun clips() = controller.snapshot.sequence?.audio?.firstOrNull { it.id == trackId }?.clips.orEmpty()
+            override suspend fun words(sound: SpeechSource) = controller.mediaWords(sound.item, sound)
             override suspend fun import(srt: File) = controller.importCaptionFile(srt, Str.t(R.string.transcribe_track_name), epoch)
-            override suspend fun transcribe(run: Run, items: List<Long>, then: suspend () -> String): String {
+            override suspend fun transcribe(run: Run, sounds: List<SpeechSource>, then: suspend () -> String): String {
                 if (!Whisper.available) return Str.t(R.string.transcribe_unavailable)
-                val sources = sourcesOf(controller, items)
+                val sources = sourcesFor(controller, sounds, trackId)
                 return run.speech(context, model, language, words = true) { recognize ->
                     transcribeWords(context, controller, model, language, sources, epoch, recognize)
                     then()
@@ -683,12 +702,14 @@ object AutoCaptions {
     internal interface CaptionProject {
         /** Still the project load the clips are of (another project opened: nothing read or made is kept). */
         fun sameLoad(): Boolean
-        /** A media item's stored word transcript (empty: none yet). */
-        suspend fun words(item: Long): List<SpeechLine>
+        /** The track's clips as they are now (null: as asked). */
+        fun clips(): List<ClipSnap>? = null
+        /** A sound's stored word transcript – what a clip playing it reads (empty: none yet). */
+        suspend fun words(sound: SpeechSource): List<SpeechLine>
         /** The captions file imported as the auto captions track; false = not kept (another project load). */
         suspend fun import(srt: File): Boolean
-        /** Transcribes [items] (stored in the project), then [then] (the captions) – inside the caller's job; its message. */
-        suspend fun transcribe(run: Run, items: List<Long>, then: suspend () -> String): String
+        /** Transcribes [sounds] (stored in the project), then [then] (the captions) – inside the caller's job; its message. */
+        suspend fun transcribe(run: Run, sounds: List<SpeechSource>, then: suspend () -> String): String
     }
 
     /**
@@ -701,32 +722,89 @@ object AutoCaptions {
     internal fun captions(context: Context, clips: List<ClipSnap>, project: CaptionProject) {
         if (running) return
         message = null
+        val asked = captionable(clips)
         launchRun {
-            val known = clips.map { it.item }.distinct().associateWith { project.words(it) }
+            // (by sound: two clips of one camera file playing its two microphones have their own words)
+            val known = asked.map { SpeechSource.of(it) }.distinct().associateWith { project.words(it) }
             // (another project was opened while they were read: what was read is that project's)
             if (!project.sameLoad()) throw NotKept()
             val missing = known.filterValues { it.isEmpty() }.keys.toList()
-            if (missing.isEmpty()) captionsFrom(context, clips, known, this, project::import)
-            else project.transcribe(this, missing) { captionsFrom(context, clips, known + missing.associateWith { project.words(it) }, this, project::import) }
+            // the words are placed by the clips as they are when the captions are made – one moved, trimmed, sped up or
+            // turned off while it was listened to gets them where it plays now (the alpha.15 review's F09: the clips as
+            // they were at the tap; recognition can take minutes, and editing goes on meanwhile)
+            fun now() = project.clips()?.let { captionable(it) } ?: asked
+            if (missing.isEmpty()) captionsFrom(context, now(), known, this, project::import)
+            else project.transcribe(this, missing) { captionsFrom(context, now(), known + missing.associateWith { project.words(it) }, this, project::import) }
         }
     }
 
-    /** A media item to transcribe as it was when the job was asked for: its file and length. */
-    private class Source(val item: Long, val uri: android.net.Uri?, val duration: Double)
+    /**
+     * The clips whose speech is captioned: on, long enough, of a media item – in timeline order. (A turned-off clip's
+     * speech was captioned and exported; the transcript's own choice already left it out – the alpha.15 review's F26.)
+     */
+    private fun captionable(clips: List<ClipSnap>) = clips.filter { it.enabled && it.duration > 0.2 && it.item > 0 }.sortedBy { it.start }
 
     /**
-     * The items' files and lengths, read when the job is asked for (not as each is reached: by then another project
-     * could be open, whose items have the same numbers).
+     * A sound of a media item to transcribe as it was when the job was asked for: its file and length, and what its clips
+     * play – the stream and channels ([layout]: the file whose streams the clip counts, if not [uri]). Its transcript is
+     * stored for that sound ([sound]): each clip reads the transcript of the sound it plays.
      */
-    private fun sourcesOf(controller: ProjectController, items: List<Long>): List<Source> =
-        items.map { id -> Source(id, controller.uriOf(id), controller.snapshot.media.firstOrNull { it.id == id }?.duration ?: 0.0) }
+    private class Source(val item: Long, val uri: android.net.Uri?, val duration: Double,
+                         val layout: android.net.Uri? = null, val stream: Int = 0, val channels: List<Int> = emptyList()) {
+        val sound get() = SpeechSource(item, stream, channels)
+    }
+
+    /**
+     * The sounds an item's transcripts are made of: what its clips play – the clips on [track] (auto captions of that
+     * track), else those that are on, else any; one per sound (stream, channels). A camera file whose two microphones
+     * are on A1 and A2 gets two transcripts (the alpha.15 review's F05: the file's first stream was listened to, all of
+     * it; F27: the clips of one file shared one transcript, whatever they played). No clip: the item as the source view
+     * plays it.
+     */
+    internal fun speechSoundsOf(q: SequenceSnap?, item: Long, track: Long? = null): List<SpeechSource> {
+        val all = q?.audio.orEmpty().flatMap { t -> t.clips.filter { it.item == item }.map { t.id to it } }
+        val picked = all.filter { it.first == track && it.second.enabled }.ifEmpty { all.filter { it.second.enabled } }.ifEmpty { all }
+        return picked.map { SpeechSource.of(it.second) }.distinct().ifEmpty { listOf(SpeechSource(item)) }
+    }
+
+    /** The items' sounds to transcribe ([speechSoundsOf]). */
+    private fun sourcesOf(controller: ProjectController, items: List<Long>, track: Long? = null): List<Source> =
+        sourcesFor(controller, items.flatMap { speechSoundsOf(controller.snapshot.sequence, it, track) }, track)
+
+    /**
+     * The sounds' files, lengths and layouts, read when the job is asked for (not as each is reached: by then another
+     * project could be open, whose items have the same numbers).
+     */
+    private fun sourcesFor(controller: ProjectController, sounds: List<SpeechSource>, track: Long? = null): List<Source> {
+        val q = controller.snapshot.sequence
+        return sounds.distinct().map { s ->
+            // (a clip that plays it, for the file whose streams it counts)
+            val c = q?.audio.orEmpty().sortedBy { if (it.id == track) 0 else 1 }.flatMap { it.clips }.firstOrNull { it.item == s.item && SpeechSource.of(it) == s }
+            Source(s.item, controller.uriOf(s.item), controller.snapshot.media.firstOrNull { it.id == s.item }?.duration ?: 0.0,
+                c?.layoutItem?.let { controller.uriOf(it) }, s.stream, s.channels)
+        }
+    }
+
+    /**
+     * What [src]'s clip plays ([AudioChannels.played]); a stream's stand-in still being made is asked for and waited on
+     * (at most five minutes). null: not to be had.
+     */
+    private suspend fun pickOf(context: Context, src: Source, s: Snapshot, uriOf: (Long) -> android.net.Uri?): AudioChannels.Pick? {
+        val file = src.uri ?: return null
+        fun now() = AudioChannels.played(file, src.layout ?: file, src.stream, src.channels)
+        now()?.let { return it }
+        AudioStreams.ensure(context, s, uriOf)
+        repeat(600) { kotlinx.coroutines.delay(500); now()?.let { return it } }
+        se.gendut.klipp.CrashReport.note("transcribe: no sound for item ${src.item} stream ${src.stream}")
+        return null
+    }
 
     /** A result could not be stored: the project or the item changed while the job ran (see [se.gendut.klipp.AnalysisGuard]). */
     private class NotKept : Exception()
 
     /** The clips' words on the timeline, grouped into lines, imported as the auto captions track (replacing the last one). */
-    private suspend fun captionsFrom(context: Context, clips: List<ClipSnap>, words: Map<Long, List<SpeechLine>>, run: Run, import: suspend (File) -> Boolean): String {
-        val onTimeline = clips.flatMap { c -> SpeechText.onTimeline(words[c.item].orEmpty(), c.start, c.sourceIn, c.duration, c.speed, c.reverse) }
+    private suspend fun captionsFrom(context: Context, clips: List<ClipSnap>, words: Map<SpeechSource, List<SpeechLine>>, run: Run, import: suspend (File) -> Boolean): String {
+        val onTimeline = clips.flatMap { c -> SpeechText.onTimeline(words[SpeechSource.of(c)].orEmpty(), c.start, c.sourceIn, c.duration, c.speed, c.reverse) }
         val lines = SpeechText.tidy(SpeechText.group(SpeechText.clean(onTimeline)))
         if (lines.isEmpty()) return Str.t(R.string.transcribe_no_speech)
         val f = File(File(context.cacheDir, "captions").apply { mkdirs() }, "auto_${System.currentTimeMillis()}.srt")
@@ -751,21 +829,25 @@ object AutoCaptions {
      */
     fun transcript(context: Context, controller: ProjectController, model: SpeechModel, language: String) {
         if (running) return
-        val items = controller.speechItems()
-        if (items.isEmpty()) { message = Str.t(R.string.transcribe_no_speech_clips); return }
-        transcriptOf(context, controller, model, language, items)
+        // every sound the clips play: a file's two microphones on two tracks get a transcript each
+        val sounds = controller.speechSounds()
+        if (sounds.isEmpty()) { message = Str.t(R.string.transcribe_no_speech_clips); return }
+        transcriptOf(context, controller, model, language, sounds.map { it.item }.distinct(), sounds)
     }
 
     /** The media item being transcribed by [transcriptOf] (the source monitor shows the progress for its clip). */
     var item by mutableStateOf<Long?>(null)
         private set
 
-    /** A word-level transcript of the given media items (the source monitor: one clip from the media library). */
-    fun transcriptOf(context: Context, controller: ProjectController, model: SpeechModel, language: String, items: List<Long>) {
+    /**
+     * A word-level transcript of the given media items (the source monitor: one clip from the media library) – of each
+     * sound their clips play ([sounds]; null: [speechSoundsOf] each item).
+     */
+    fun transcriptOf(context: Context, controller: ProjectController, model: SpeechModel, language: String, items: List<Long>, sounds: List<SpeechSource>? = null) {
         if (running || items.isEmpty()) return
         item = items.singleOrNull()
         val epoch = controller.projectEpoch
-        val sources = sourcesOf(controller, items)
+        val sources = if (sounds != null) sourcesFor(controller, sounds) else sourcesOf(controller, items)
         launchJob(context, model, language, words = true) { recognize ->
             val count = transcribeWords(context, controller, model, language, sources, epoch, recognize)
             if (count == 0) Str.t(R.string.transcribe_no_speech) else Str.p(R.plurals.transcribe_words_done, count, count, seconds())
@@ -787,9 +869,15 @@ object AutoCaptions {
         val align = lang == WordAligner.LANGUAGE && WordAligner.enabled(context) && WordAligner.ready(context)
         var aligner: WordAligner.Session? = null
         try {
+        // (the snapshot and files the job was asked for, to make a stream's stand-in)
+        val asked = controller.snapshot
+        val askedUris = items.associate { it.item to it.uri }
+        // (and the generation of each file's content: words heard in a file replaced meanwhile aren't stored – F08)
+        val askedGens = items.associate { it.item to controller.sourceGenOf(it.item) }
         for ((i, src) in items.withIndex()) {
             val item = src.item
             val uri = src.uri ?: continue
+            val pick = pickOf(context, src, asked) { askedUris[it] ?: controller.uriOf(it) } ?: continue
             val len = src.duration
             val words = ArrayList<SpeechLine>()
             var a = 0.0
@@ -797,7 +885,7 @@ object AutoCaptions {
                 currentCoroutineContext().ensureActive()
                 val b = minOf(len, a + 300.0)
                 phase = Str.t(R.string.transcribe_listening, i + 1, items.size)
-                val pcm = SpeechAudio.decode(context, uri, a, b)
+                val pcm = SpeechAudio.decode(context, pick.uri, a, b, picks = pick.picks, layout = pick.layout)
                 if (pcm.size > SpeechAudio.RATE / 4) {
                     val base = done
                     val part = b - a
@@ -820,8 +908,9 @@ object AutoCaptions {
                 a = b
             }
             // no speech found: an earlier transcript of the item (another language, model) must not stay behind
-            val stored = if (words.isNotEmpty()) controller.setTranscript(item, SpeechChoice.whisperLanguage(model, language).takeIf { it != "auto" } ?: "", words, epoch, uri)
-                else controller.deleteTranscript(item, epoch, uri)
+            // (stored for the sound it was heard in: the clips that play it read it)
+            val stored = if (words.isNotEmpty()) controller.setTranscript(item, SpeechChoice.whisperLanguage(model, language).takeIf { it != "auto" } ?: "", words, epoch, uri, src.sound, askedGens[item])
+                else controller.deleteTranscript(item, epoch, uri, src.sound, askedGens[item])
             if (!stored) throw NotKept()
             count += words.size
         }

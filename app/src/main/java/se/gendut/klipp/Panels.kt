@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
@@ -57,6 +58,11 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
+import androidx.compose.ui.semantics.stateDescription
 import androidx.annotation.StringRes
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.TextRange
@@ -107,6 +113,11 @@ class AudioMix {
     var role by mutableIntStateOf(0)
     /** Called when a strip has finished changing (fader released, mute/solo) – index 0 = A1, 1 = A2 …, [MASTER] = mix. */
     var onCommit: (Int) -> Unit = {}
+    /**
+     * Called when a track's Mute or Solo changed: the flags alone – the level isn't written with them (the alpha.15
+     * review's F03: a track above the fader's top, +2.5 dB, was lowered to it by pressing Mute).
+     */
+    var onFlags: (Int) -> Unit = {}
     /**
      * Mix normalization (dB), set by the loudness measurement; applied on top of the master fader. The raise that keeps
      * the mix's true peaks under −1 dBTP – what every sound path plays.
@@ -436,6 +447,15 @@ internal suspend fun reachWithLimiter(target: Double, missing: Double, measure: 
     return last?.let { boost to it }
 }
 
+/**
+ * What a loudness reading was taken of: the project load, the tracks and clips, and what the measurement depends on beyond
+ * them – Mono, the sample rate and the files the clips play (a file relinked or back online, a ProRes intermediate ready).
+ * The alpha.15 review's F11: only the load and the tracks were in it.
+ */
+internal fun loudnessKey(epoch: Long, q: se.gendut.klipp.engine.SequenceSnap?, uriOf: (Long) -> android.net.Uri?): Any? =
+    listOf(epoch, q?.audio, q?.mix, q?.sampleRate,
+        q?.audio.orEmpty().flatMap { t -> t.clips.map { it.item } }.distinct().sorted().map { it to uriOf(it)?.toString() })
+
 /** Targets for loudness normalization. */
 private val LOUDNESS_TARGETS = listOf(-14.0 to R.string.panels_target_youtube, -16.0 to R.string.panels_target_podcast, -23.0 to R.string.panels_target_tv)
 
@@ -577,26 +597,33 @@ fun AudioPanel(mix: AudioMix, state: EditorState, tools: AudioTools? = null, doc
                             val now = Triple(mix.gains[AudioMix.MASTER].targetValue, mix.normDb, mix.normBoostDb)
                             // with the limiter: what was measured through it (the raise alone would count the peaks it holds)
                             val h = heard?.takeIf { it.second == now && mix.normBoostDb > 0.05f && !stale }?.first
-                            val withMaster = h?.first ?: m?.let { it.first + mix.db(AudioMix.MASTER) + mix.normDb + mix.normBoostDb }
+                            // (with the limiter on and no reading through it at these values, the raw reading plus the raise isn't
+                            // what plays – the limiter takes some of it: nothing shown, "measure again" – the alpha.15 review's F12)
+                            val raw = m?.takeIf { mix.normBoostDb <= 0.05f }
+                            val withMaster = h?.first ?: raw?.let { it.first + mix.db(AudioMix.MASTER) + mix.normDb }
                             Text(
                                 when { measuring -> stringResource(R.string.panels_measuring_value); withMaster == null -> "– LUFS"; else -> "%.1f LUFS".format(withMaster).replace('-', '−') },
                                 color = if (withMaster != null && abs(withMaster - target) <= 1.0) Color(0xFF5BC27A) else K.OnSurface,
                                 fontSize = 24.sp, fontWeight = FontWeight.ExtraBold, fontFamily = FontFamily.Monospace,
                                 modifier = Modifier.testTag("lufs"),
                             )
-                            val peak = h?.second ?: m?.let { (it.second + mix.db(AudioMix.MASTER) + mix.normDb + mix.normBoostDb).let { p -> if (mix.normBoostDb > 0.05f) minOf(p, -1.0) else p } }
-                            if (m != null || h != null) Text(stringResource(R.string.panels_peak_lra, peak ?: 0.0, (h ?: m)!!.third).replace('-', '−'), color = K.OnSurfaceVar, fontSize = 11.sp)
-                            if (stale) Text(stringResource(R.string.panels_measure_stale), color = K.OnSurfaceVar, fontSize = 11.sp, modifier = Modifier.testTag("lufs:stale"))
+                            val peak = h?.second ?: raw?.let { it.second + mix.db(AudioMix.MASTER) + mix.normDb }
+                            if (peak != null) Text(stringResource(R.string.panels_peak_lra, peak, (h ?: raw)!!.third).replace('-', '−'), color = K.OnSurfaceVar, fontSize = 11.sp)
+                            if (stale || (m != null && h == null && mix.normBoostDb > 0.05f)) Text(stringResource(R.string.panels_measure_stale), color = K.OnSurfaceVar, fontSize = 11.sp, modifier = Modifier.testTag("lufs:stale"))
                         }
                         if (tools != null) SpringChip(stringResource(if (measuring) R.string.panels_measuring else R.string.panels_measure), false, {
                             if (measuring) return@SpringChip
                             measuring = true; message = null
                             scope.launch {
                                 val key = tools.audioKey?.invoke()
+                                // the master's values the reading is taken at, read once: it is labelled with them (the values
+                                // after the wait labelled an older reading as the mix now – the alpha.15 review's F30)
+                                val at = Triple(mix.gains[AudioMix.MASTER].targetValue, mix.normDb, mix.normBoostDb)
+                                val master = mixMaster(mix)
                                 tools.measure().onSuccess { measured = it; measuredKey = key; haptics.confirm() }.onFailure { message = it.message; reveal() }
                                 // with the limiter on: what it lets through, measured as it plays
-                                if (mix.normBoostDb > 0.05f) tools.measureMix?.invoke(mixMaster(mix), mix.normBoostDb)?.onSuccess {
-                                    heard = it to Triple(mix.gains[AudioMix.MASTER].targetValue, mix.normDb, mix.normBoostDb)
+                                if (at.third > 0.05f) tools.measureMix?.invoke(master, at.third)?.onSuccess {
+                                    if (tools.audioKey?.invoke() == key) heard = it to at
                                 }
                                 measuring = false
                             }
@@ -617,6 +644,7 @@ fun AudioPanel(mix: AudioMix, state: EditorState, tools: AudioTools? = null, doc
                             measuring = true; message = null
                             scope.launch {
                                 val key = tools.audioKey?.invoke()
+                                val masterAt = mix.gains[AudioMix.MASTER].targetValue
                                 tools.measure().onSuccess { m ->
                                     measured = m
                                     measuredKey = key
@@ -627,6 +655,13 @@ fun AudioPanel(mix: AudioMix, state: EditorState, tools: AudioTools? = null, doc
                                     val withLimiter = if (missing > 0.05) tools.measureMix?.let { mm ->
                                         reachWithLimiter(target, missing) { boost -> mm(mixMaster(mix, n.toFloat()), boost.toFloat()).getOrNull() }
                                     } else null
+                                    // the sound or the master changed while it was measured (an edit, another project opened): the
+                                    // raise belongs to the sound that was measured – nothing is written (the alpha.15 review's F07:
+                                    // it was written, and saved, into whatever was open then)
+                                    if (tools.audioKey?.invoke() != key || mix.gains[AudioMix.MASTER].targetValue != masterAt) {
+                                        message = Str.t(R.string.panels_normalize_changed)
+                                        return@onSuccess
+                                    }
                                     mix.normDb = n.toFloat()
                                     mix.normBoostDb = withLimiter?.first?.toFloat() ?: 0f
                                     mix.onCommit(AudioMix.MASTER)
@@ -636,7 +671,9 @@ fun AudioPanel(mix: AudioMix, state: EditorState, tools: AudioTools? = null, doc
                                         heard = h to Triple(mix.gains[AudioMix.MASTER].targetValue, mix.normDb, mix.normBoostDb)
                                         // how far over the ceiling the highest peak would have gone: what the limiter takes off it
                                         val held = (m.second + fader + n + boost - se.gendut.klipp.engine.mix.ContinuousPlanner.LIMIT_CEILING_DB).coerceAtLeast(0.0)
-                                        Str.t(R.string.panels_normalize_limiter, h.first, held).replace('-', '−')
+                                        // short of the target (the limiter kept taking what was raised): said (the alpha.15 review's F13)
+                                        if (abs(h.first - target) > 0.5) Str.t(R.string.panels_normalize_short, h.first, target, held).replace('-', '−')
+                                        else Str.t(R.string.panels_normalize_limiter, h.first, held).replace('-', '−')
                                     } else {
                                         heard = null
                                         val final = m.first + fader + n
@@ -755,8 +792,17 @@ private fun ChannelStrip(name: String, i: Int, mix: AudioMix, scope: CoroutineSc
         Text(name, color = K.OnSurface, fontSize = 12.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
         Text(if (auto > 0) "AUTO" else " ", color = K.Primary, fontSize = 9.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(4.dp))
+        val dbText = if (isMix) gainToDb(g.value, squared = true) else gainToDb(g.value)
+        // for a screen reader: the strip's name, its level as a range and in dB, and set without dragging – saved as a
+        // drag is (the fader was a drawing with a gesture only, A15-F36)
+        val faderSemantics = Modifier.semantics {
+            contentDescription = name
+            stateDescription = dbText
+            progressBarRangeInfo = androidx.compose.ui.semantics.ProgressBarRangeInfo(g.value, 0f..1f)
+            setProgress { v -> scope.launch { g.snapTo(v.coerceIn(0f, 1f)); mix.onCommit(i) }; true }
+        }
         Box(
-            Modifier.weight(1f).width(56.dp).testTag("fader:$name").pointerInput(Unit) {
+            Modifier.weight(1f).width(56.dp).testTag("fader:$name").then(faderSemantics).pointerInput(Unit) {
                 awaitEachGesture {
                     val down = awaitFirstDown()
                     val startY = down.position.y
@@ -825,12 +871,12 @@ private fun ChannelStrip(name: String, i: Int, mix: AudioMix, scope: CoroutineSc
             }
         }
         Spacer(Modifier.height(6.dp))
-        Text(if (isMix) gainToDb(g.value, squared = true) else gainToDb(g.value), color = K.OnSurfaceVar, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+        Text(dbText, color = K.OnSurfaceVar, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
         Spacer(Modifier.height(6.dp))
         if (!isMix) {
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                ToggleSquare("M", mix.mute[i]) { mix.mute[i] = !mix.mute[i]; mix.onCommit(i) }
-                ToggleSquare("S", mix.solo[i]) { mix.solo[i] = !mix.solo[i]; mix.onCommit(i) }
+                ToggleSquare("M", mix.mute[i]) { mix.mute[i] = !mix.mute[i]; mix.onFlags(i) }
+                ToggleSquare("S", mix.solo[i]) { mix.solo[i] = !mix.solo[i]; mix.onFlags(i) }
             }
         } else Box(Modifier.height(28.dp), contentAlignment = Alignment.Center) {
             // the normalization on top of the fader (set and removed under Loudness)
@@ -848,7 +894,8 @@ private fun ToggleSquare(label: String, on: Boolean, width: Dp = 28.dp, onClick:
     Box(
         Modifier.pressPop(src, 0.8f)
             .size(width, 28.dp).clip(RoundedCornerShape(radius)).background(bg)
-            .clickable(interactionSource = src, indication = null) {
+            // (a switch, on or off, for a screen reader – A15-F36)
+            .toggleable(value = on, interactionSource = src, indication = null, role = androidx.compose.ui.semantics.Role.Switch) {
                 haptics.tick()
                 onClick()
             },

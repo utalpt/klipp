@@ -62,6 +62,19 @@
     <string name="settings_tonemap_codec">Telefonens avkodare</string>
     <string name="settings_tonemap_codec_hint">telefonens egen tonmappning (Android 13+)</string>
     <string name="settings_ten_bit_note">10-bitarsmaterial (HEVC Main10, AVC High10, VP9/AV1 10 bitar, APV, ProRes, HDR) känns igen automatiskt: proxyfilerna och exporten (Auto) blir då också 10 bitar.</string>
+    <string name="settings_face_compute">Ansiktsanalys</string>
+    <string name="settings_face_auto">Automatiskt – GPU först</string>
+    <string name="settings_face_auto_hint">snabbare; CPU:n tar över om GPU:n fallerar</string>
+    <string name="settings_face_cpu">CPU – kompatibilitet</string>
+    <string name="settings_face_cpu_hint">för telefoner där GPU:n krånglar</string>
+    <string name="settings_face_note">Följ ansikte, och fönster, masker och titlar som följer ett ansikte. Följ person körs alltid på CPU:n.</string>
+    <string name="settings_face_last">Senaste ansiktsanalys: %1$s, %2$d bildrutor, %3$d ms per bildruta</string>
+    <string name="settings_face_path_gpu">GPU</string>
+    <string name="settings_face_path_cpu">CPU</string>
+    <string name="settings_face_path_cpu_fallback">CPU (GPU:n fallerade)</string>
+    <string name="settings_face_path_yunet">YuNet (MediaPipe går inte på den här telefonen)</string>
+    <string name="settings_face_gpu_off">GPU:n fallerade här (%1$s) – ansiktsanalysen använder CPU:n tills Klipp eller Android uppdateras.</string>
+    <string name="settings_face_retry">Prova GPU:n igen</string>
     <string name="settings_group_playback">Uppspelning</string>
     <string name="settings17u_storage">Lagring</string>
     <string name="settings17u_xiaomi_log">Xiaomi LOG-klipp</string>
@@ -512,6 +525,7 @@
     <string name="exportplan_dv_none">Telefonen har ingen Dolby Vision-kodare – exporterar HEVC.</string>
     <string name="playback_copy_not_whole">Den sparade filen blev inte hel (%1$d av %2$d byte) – den togs bort</string>
     <string name="playback_copy_unreadable">Den sparade filen går inte att läsa som video – den togs bort</string>
+    <string name="playback_sync_failed">Filen kunde inte skrivas säkert till lagringen (%1$s) – inget sparades</string>
     <string name="scope_float_desc">Scope: dra för att flytta, dra i hörnet för storleken, dubbeltryck för att lägga tillbaka</string>
     <string name="scope_act_back">Lägg tillbaka scopet över bilden</string>
     <string name="scope_act_larger">Större</string>
@@ -520,4 +534,9 @@
     <string name="scope_act_down">Flytta ner</string>
     <string name="scope_act_left">Flytta vänster</string>
     <string name="scope_act_right">Flytta höger</string>
+    <string name="realmode_export_checking">Kontrollerar källfilerna … %1$d %%</string>
+    <string name="exportui_sources">Källorna</string>
+    <string name="exportui_sources_copy">Kopiera</string>
+    <string name="exportui_sources_direct">På plats</string>
+    <string name="exportui_sources_direct_note">På plats: en källa som ändras medan filen görs upptäcks på storlek, tid och innehåll – inte en som läggs tillbaka med sin gamla tid. Kopiera är säkert.</string>
 </resources>

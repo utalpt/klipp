@@ -43,8 +43,8 @@ object McrawStore {
         val base = name.substringBeforeLast('.').replace(Regex("[^A-Za-z0-9_.-]"), "_").take(60)
         // (a quick develop is the same whatever the quality: only the full one is made at High)
         val hq = high && !draft
-        // Klipp Lab: a white balance other than as shot is part of the develop too
-        val key = src.toString() + "|ei" + ei + (if (out != DEFAULT_OUT) "|$out" else "") + (if (wb.isNotEmpty()) "|wb$wb" else "") + (if (draft) "|draft" else "") + (if (hq) "|high" else "")
+        // Klipp Lab: a white balance other than as shot is part of the develop too; (and the RAW file's generation, F08: a replaced file is developed anew)
+        val key = src.toString() + "|" + SourceIds.tag(src) + "|ei" + ei + (if (out != DEFAULT_OUT) "|$out" else "") + (if (wb.isNotEmpty()) "|wb$wb" else "") + (if (draft) "|draft" else "") + (if (hq) "|high" else "")
         val h = hash(key)
         return File(dir(c), "${base}_ei${ei}${if (out != DEFAULT_OUT) "_$out" else ""}${if (wb.isNotEmpty()) "_wb" else ""}${if (hq) "_hq" else ""}${if (draft) DRAFT else ""}_$h.mp4")
     }
@@ -88,38 +88,59 @@ object McrawStore {
     fun develop(c: Context, src: Uri, name: String, ei0: Int, out: String = DEFAULT_OUT,
                 camWb: FloatArray? = null, liveWb: Pair<String, FloatArray>? = null, draft: Boolean = false,
                 auto: Boolean = ei0 <= 0, high: Boolean = false, progress: (Float) -> Unit): McrawConvert.Result {
-        val ei = if (ei0 <= 0) McrawConvert.autoEi(c, src) ?: 800 else ei0
+        // (Auto's measure reads the file natively, on a thread of its own: storage that hangs leaves it stuck, not this)
+        val ei = if (ei0 > 0) ei0 else {
+            if (RawJobs.refusal() != null) return McrawConvert.stuckResult(null)
+            when (val a = McrawConvert.autoEiJob(c, src)) {
+                is RawJobs.Ended.Done -> a.value ?: 800
+                is RawJobs.Ended.Stuck -> return McrawConvert.stuckResult(a.what)
+            }
+        }
         val f = fileFor(c, src, name, ei, out, wbKey(camWb, liveWb), draft, high)
         if (f.exists() && f.length() > 0) {
             // another source's develop under this name is never handed out, nor written over (its clips use it)
             if (!reusable(c, f, src)) return McrawConvert.Result(null, se.gendut.klipp.Str.t(se.gendut.klipp.R.string.mcraw_name_taken, f.name), "")
             if (infoOfFile(c, f) == null) record(c, f, src, name, ei, out, auto, camWb, high)
             CameraLog.remember(Uri.fromFile(f), OpenDrt.Input.of(out))
-            return McrawConvert.Result(Uri.fromFile(f), "Reused ${f.name}", "")
+            // (one made without its source's sound says so again – the import tells it, as when it was made)
+            return McrawConvert.Result(Uri.fromFile(f), "Reused ${f.name}", "", soundLost = infoOfFile(c, f)?.soundLost)
         }
         // a develop made under the old name is used only when the index says it is this source's (one without a note
         // is developed again: it may be another source's)
         val old = legacyFileFor(c, src, name, ei, out, wbKey(camWb, liveWb), draft, high)
         if (old.exists() && old.length() > 0 && infoOfFile(c, old)?.source == src) {
             CameraLog.remember(Uri.fromFile(old), OpenDrt.Input.of(out))
-            return McrawConvert.Result(Uri.fromFile(old), "Reused ${old.name}", "")
+            return McrawConvert.Result(Uri.fromFile(old), "Reused ${old.name}", "", soundLost = infoOfFile(c, old)?.soundLost)
         }
         val r = McrawConvert.convert(c, src, f, ei, out, draft, high && !draft, camWb = camWb, liveWb = liveWb, progress = progress)
         if (r.uri != null) {
-            record(c, f, src, name, ei, out, auto, r.camWb, high); revision++
+            record(c, f, src, name, ei, out, auto, r.camWb, high, r.soundLost); revision++
             CameraLog.remember(r.uri, OpenDrt.Input.of(out))
         }
         return r
     }
 
-    @Synchronized private fun record(c: Context, f: File, src: Uri, name: String, ei: Int, out: String, auto: Boolean, camWb: FloatArray? = null, high: Boolean = false) {
+    /**
+     * Notes what [f] was made from in the index – and [soundLost], why it is without its source's sound (kept with the
+     * develop for as long as a project uses it: the RAW settings say it, see [Info.soundLost]).
+     */
+    @Synchronized internal fun record(c: Context, f: File, src: Uri, name: String, ei: Int, out: String, auto: Boolean, camWb: FloatArray? = null,
+                                      high: Boolean = false, soundLost: McrawConvert.SoundLoss? = null) {
         val o = runCatching { JSONObject(index(c).readText()) }.getOrDefault(JSONObject())
         val e = JSONObject().put("source", src.toString()).put("name", name).put("ei", ei).put("auto", auto).put("out", out)
             .put("high", high).put("made", System.currentTimeMillis())
         // Klipp Lab: the camera white balance baked into the develop
         camWb?.takeIf { v -> v.any { kotlin.math.abs(it - 1f) > 1e-4f } }?.let { e.put("wb", org.json.JSONArray(it.map { x -> x.toDouble() })) }
+        if (soundLost != null) { e.put("soundLost", soundLost.reason); soundLost.detail?.let { e.put("soundWhy", it) } }
         o.put(f.name, e)
         runCatching { index(c).writeText(o.toString()) }
+    }
+
+    /** Why a develop is without its source's sound, in the user's words ([McrawConvert.SoundLoss.reason]). */
+    fun soundLostText(l: McrawConvert.SoundLoss): String = when (l.reason) {
+        McrawConvert.SoundLoss.SLOW -> se.gendut.klipp.Str.t(se.gendut.klipp.R.string.mcraw_sound_slow, McrawConvert.SOUND_WAIT_S.toInt())
+        McrawConvert.SoundLoss.LATE -> se.gendut.klipp.Str.t(se.gendut.klipp.R.string.mcraw_sound_late)
+        else -> se.gendut.klipp.Str.t(se.gendut.klipp.R.string.mcraw_sound_failed, l.detail ?: "?")
     }
 
     /** What a develop was made from. */
@@ -148,7 +169,7 @@ object McrawStore {
 
     /** [high]: the full develop at High quality (see [McrawConvert.convert]). Klipp Lab: [camWb] the camera white balance over as shot baked in (null = as shot). */
     data class Info(val source: Uri, val name: String, val ei: Int, val out: String, val auto: Boolean = false, val high: Boolean = false,
-                    val camWb: List<Float>? = null)
+                    val camWb: List<Float>? = null, val soundLost: McrawConvert.SoundLoss? = null)
 
     /** The develop behind [uri] (a clip's file), or null when it is not one. Reads a small file: off the main thread. */
     fun infoOf(c: Context, uri: Uri?): Info? {
@@ -162,7 +183,8 @@ object McrawStore {
         val o = runCatching { JSONObject(index(c).readText()).optJSONObject(f.name) }.getOrNull() ?: return null
         val src = o.optString("source").takeIf { it.isNotEmpty() } ?: return null
         val wb = o.optJSONArray("wb")?.takeIf { it.length() == 3 }?.let { a -> List(3) { a.getDouble(it).toFloat() } }
-        return Info(Uri.parse(src), o.optString("name", f.name), o.optInt("ei", 800), o.optString("out", DEFAULT_OUT), o.optBoolean("auto", false), o.optBoolean("high", false), wb)
+        val lost = o.optString("soundLost").takeIf { it.isNotEmpty() }?.let { McrawConvert.SoundLoss(it, o.optString("soundWhy").takeIf { w -> w.isNotEmpty() }) }
+        return Info(Uri.parse(src), o.optString("name", f.name), o.optInt("ei", 800), o.optString("out", DEFAULT_OUT), o.optBoolean("auto", false), o.optBoolean("high", false), wb, lost)
     }
 
     /**
@@ -208,10 +230,11 @@ object McrawStore {
      * Develops [info]'s source again at [ei] into [out] in the background and, when done, puts it in the place of
      * [old] in the project – while it is still the project it was asked in ([stillHere], asked on the main thread when
      * done; F120: another project opened meanwhile got the relink and, by its clip numbers, the grade change); [done]
-     * (on the main thread) gets the new file, or null and the reason, and whether it was put in place.
+     * (on the main thread) gets the develop (its file, or null and the reason; whether it is without its source's sound)
+     * and whether it was put in place.
      */
     fun redevelop(c: Context, old: Uri, info: Info, ei: Int, out: String, liveWb: Pair<String, FloatArray>? = null, high: Boolean = info.high,
-                  stillHere: () -> Boolean = { true }, done: (Uri?, String, Boolean) -> Unit) {
+                  stillHere: () -> Boolean = { true }, done: (McrawConvert.Result, Boolean) -> Unit) {
         if (working != null) return
         val app = c.applicationContext
         working = "${info.name}: 0 %"
@@ -223,7 +246,7 @@ object McrawStore {
                 working = null
                 val here = stillHere()
                 if (here && r.uri != null && r.uri != old) relink?.invoke(old, r.uri)
-                done(r.uri, r.summary, here)
+                done(r, here)
             }
         }
     }
@@ -301,7 +324,9 @@ object McrawStore {
                         if (r?.uri != null) relink?.invoke(u, r.uri)
                         // a placeholder that can't become a clip: its RAW video unreadable (or its note gone), or the
                         // last try failed too – out of the project, said (a quick develop stays: it plays)
-                        else if (left && (info == null || r?.unreadable == true || (tries[u.toString()] ?: 0) >= 2))
+                        // (not for a develop stuck in the phone's codec, or refused for one: the file is not at fault –
+                        // the placeholder stays, and is developed after a restart)
+                        else if (left && r?.codecStuck != true && (info == null || r?.unreadable == true || (tries[u.toString()] ?: 0) >= 2))
                             giveUp(u, info?.name ?: Placeholder.clipName(u) ?: "RAW", r?.summary?.lineSequence()?.firstOrNull().orEmpty())
                         if (drafts == 0 && !importing) Proxies.hold(false)
                     }

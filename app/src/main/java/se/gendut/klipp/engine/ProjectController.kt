@@ -35,6 +35,7 @@ import se.gendut.klipp.trackRows
 import se.gendut.klipp.v1Row
 import se.gendut.klipp.videoRow
 import kotlin.math.abs
+import se.gendut.klipp.engine.QtMeta.setSource
 
 /**
  * Connects the UI to the FilmCraft engine. The engine owns the project; the UI gets snapshots and
@@ -187,6 +188,19 @@ class ProjectController(
     private val mcrawRelink: (Uri, Uri) -> Unit = { old, new -> relinkMcraw17u(old, new) }
     private val mcrawHas: (Uri) -> Boolean = { u -> uris.containsValue(u) }
     private val mcrawRemove: (Uri, String) -> Unit = { u, why -> removePlaceholder(u, why) }
+    /**
+     * Neither the file nor its decoder said where a stream's channels play: when a clip on the timeline plays all of that
+     * stream (and no order was chosen), it is said once which order is assumed and where to change it (F15).
+     */
+    private val unknownLayout: (Uri, Int, Int) -> Unit = { uri, stream, n ->
+        val items = uris.filterValues { it == uri }.keys
+        val clip = snapshot.sequence?.audio?.flatMap { it.clips }?.firstOrNull { c ->
+            (c.layoutItem ?: c.item) in items && c.audioStream == stream && c.sourceChannels.isEmpty()
+        }
+        if (clip != null && ChannelLayouts.of(uri, stream, n)?.source == ChannelLayout.Source.ASSUMED)
+            onMessage(Str.t(R.string.channel_layout_assumed, clip.name, ChannelLayouts.assumed(n).label))
+    }
+
     // (an import done: what it left as placeholders is developed now, not at the project's next change)
     private val mcrawKick: () -> Unit = { runCatching { McrawStore.finishDrafts(context, uris.values.toList()) } }
 
@@ -197,7 +211,10 @@ class ProjectController(
         McrawStore.has = mcrawHas
         McrawStore.remove = mcrawRemove
         McrawStore.kick = mcrawKick
+        ChannelLayouts.onUnknown = unknownLayout
+        SourceIds.onProjectSource = { u -> sourceChanged(u, told = true) }
     }
+
 
     /**
      * Klipp Lab: a MotionCam clip developed again (RAW settings): every media item using [old] now uses [new]
@@ -288,7 +305,12 @@ class ProjectController(
      * keeps the item's number but changes this; a RAW clip's develop replaced by another of the same source (a quick
      * develop by its full one, a develop at other RAW settings) does not ([sameFrames]).
      */
-    fun sourceFileOf(item: Long): Uri? = if (item < 0) uriOf(item) else sameFrames.identity(uris[item])
+    fun sourceFileOf(item: Long): Uri? = (if (item < 0) uriOf(item) else sameFrames.identity(uris[item]))
+        // (with the content's generation, F08: a file replaced at the same address is another file to the analyses)
+        ?.let { f -> uris[item]?.let { o -> se.gendut.klipp.AnalysisGuard.stamped(f, SourceIds.gen(o)) } ?: f }
+
+    /** The generation of the content behind media item [item] ([SourceIds]); −1 when the item has no file. */
+    fun sourceGenOf(item: Long): Int = uris[item]?.let { SourceIds.gen(it) } ?: -1
 
     /** A ProRes source's conversion state for the media panel; null = not ProRes. */
     fun proResStatus(item: Long): ProRes.Status? = uris[item]?.let { ProRes.statusOf(it) }
@@ -407,7 +429,7 @@ class ProjectController(
         val p = JSONObject().put("item", item).put("path", FdPath.of(pfd.fd, displayName(doc), context.contentResolver.getType(doc)))
             .put("force", !checked).put("relinkOthers", false).put("match", JSONObject().put("fileName", false).put("extension", false))
         val ok = engine.tryExec("media.relink", p).isSuccess
-        if (ok) { fds += pfd; uris[item] = doc; offline.remove(item); MediaProbe.forget(doc) } else runCatching { pfd.close() }
+        if (ok) { fds += pfd; uris[item] = doc; offline.remove(item); MediaProbe.forget(doc); validateSources(full = true, only = listOf(doc)) } else runCatching { pfd.close() }
         return ok
     }
 
@@ -567,6 +589,8 @@ class ProjectController(
                     errors += r.optJSONArray("errors")?.length() ?: 0
                     // ProRes? (before anything is built from the new files: a ProRes original has no decoder)
                     probeProRes(used.map { opened[it].uri })
+                    // (what each new source holds: recorded now, hashed in the background – F08)
+                    validateSources(full = true, only = used.map { opened[it].uri })
                     val snap = engine.snapshot()
                     if (snap.sequence == null) {
                         // (the first video's size and rate – not a picture's: a phone photo is 3:4 and has no frame rate)
@@ -692,7 +716,7 @@ class ProjectController(
             runCatching {
                 val x = android.media.MediaExtractor()
                 try {
-                    x.setDataSource(context, u, null)
+                    x.setSource(context, u)
                     (0 until x.trackCount).map { x.getTrackFormat(it) }
                         .firstOrNull { it.getString(android.media.MediaFormat.KEY_MIME)?.startsWith("video/") == true && it.containsKey(android.media.MediaFormat.KEY_FRAME_RATE) }
                         ?.let { f -> runCatching { f.getInteger(android.media.MediaFormat.KEY_FRAME_RATE).toDouble() }.getOrElse { f.getFloat(android.media.MediaFormat.KEY_FRAME_RATE).toDouble() } }
@@ -1886,6 +1910,8 @@ class ProjectController(
     private val pendingTails = HashMap<Long, Long>()
 
     suspend fun refresh(force: Boolean = false) {
+        // (the chosen channel layouts follow the items' files: a relink changes the address they are kept by)
+        applyChannelLayouts()
         val snap = try {
             engine.snapshot()
         } catch (e: CancellationException) {
@@ -2101,6 +2127,8 @@ class ProjectController(
         for ((item, u) in offline + links) {
             val link = JSONObject().put("item", item).put("uri", u.toString())
             crawSources[item]?.let { link.put("craw", it.toJson()) }
+            // (the content generation this project's transcript and analyses of the item were made of – F08)
+            link.put("gen", analysedGen(item, u))
             arr.put(link)
         }
         val q = snap.sequence
@@ -2214,7 +2242,7 @@ class ProjectController(
         val made = runCatching {
             val r = android.media.MediaMetadataRetriever()
             try {
-                r.setDataSource(context, uri)
+                r.setSource(context, uri)
                 val us = ((c.sourceIn + 0.5) * 1_000_000).toLong()
                 val b = (if (android.os.Build.VERSION.SDK_INT >= 27) r.getScaledFrameAtTime(us, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 480, 480)
                 else r.getFrameAtTime(us)) ?: return@runCatching false
@@ -2222,6 +2250,72 @@ class ProjectController(
             } finally { r.release() }
         }.getOrDefault(false)
         thumbFailed = if (made) null else key
+    }
+
+    /**
+     * Checks what the project's sources hold ([SourceIds], F08): the cheap signals now, with [full] the whole content
+     * hashed in the background – on opening, import and relink (with [only] those); [full] false on return to the app.
+     */
+    fun validateSources(full: Boolean, only: Collection<Uri>? = null, minAgeMs: Long = 0) {
+        val list = (only ?: uris.values).toList()
+        if (list.isEmpty()) return
+        val c = context.applicationContext
+        val whole = only == null
+        java.util.concurrent.Executors.newSingleThreadExecutor().let { ex -> ex.execute {
+            // (the whole project: first, sources whose content moved on since this project's data was made of them –
+            // found while another project was open, or before the app died with this one unsaved)
+            if (whole) runCatching { SourceIds.ensureLoaded(c); scope.launch { staleSinceSaved() } }
+            runCatching { SourceIds.validate(c, list, full, minAgeMs) }
+            ex.shutdown()
+        } }
+    }
+
+    /**
+     * Per media item: the address and content generation ([SourceIds]) its transcript and analyses in this project were
+     * made of – saved with the links ("gen"), set again when a change has been dealt with ([sourceChanged]). Without
+     * it, a change found while another project was open, or one found just before the app died with this project
+     * unsaved, left the old file's words and analyses in the project for good.
+     */
+    private val analysedGens = HashMap<Long, Pair<String, Int>>()
+
+    private fun analysedGen(item: Long, u: Uri): Int = analysedGens[item]?.takeIf { it.first == u.toString() }?.second ?: SourceIds.gen(u)
+
+    /** The sources whose content is another generation than this project's data was made of: handled as changed. */
+    private fun staleSinceSaved() {
+        for (u in SourceStamps.stale(uris.toMap(), analysedGens) { SourceIds.record(it)?.gen }) sourceChanged(u)
+    }
+
+    /**
+     * Told when sources' content changed: the media items using them (the app drops their clips' stabilization, motion
+     * blur and window tracks – analyses of the old file).
+     */
+    var onSourcesChanged: ((Set<Long>) -> Unit)? = null
+
+    /**
+     * A source's content changed under its address ([SourceIds]): its transcript and analyses were of the old file – gone,
+     * said; the playback is planned again (the caches key by the generation and make the rest anew).
+     */
+    private fun sourceChanged(u: Uri, told: Boolean = false) {
+        // ([told]: by SourceIds, which an export asks whether the change has been dealt with – also when this is cancelled)
+        scope.launch {
+            val items = uris.filterValues { it == u }.keys
+            if (items.isEmpty()) return@launch
+            val epoch = projectEpoch
+            // (out of the project and every undo and redo step – an Undo never brings back the old file's words)
+            editLock.withLock {
+                if (epoch == projectEpoch) {
+                    engine.tryExec("transcript.forget", JSONObject().put("items", JSONArray().apply { items.forEach { put(it) } }))
+                        .onFailure { se.gendut.klipp.CrashReport.note("source changed: forget words: ${it.message}") }
+                    transcriptRevision++
+                }
+            }
+            if (epoch != projectEpoch) return@launch
+            onSourcesChanged?.invoke(items)
+            for (i in items) analysedGens[i] = u.toString() to SourceIds.gen(u)
+            val name = snapshot.media.firstOrNull { it.id in items }?.name ?: u.lastPathSegment.orEmpty()
+            onMessage(Str.t(R.string.source_changed, name))
+            refresh(force = true)
+        }.invokeOnCompletion { if (told) SourceIds.handled(u) }
     }
 
     /** Opens the most recently saved project and relinks media to new file handles. */
@@ -2232,6 +2326,7 @@ class ProjectController(
         restoring = true
         try {
             editLock.withLock { restoreNow() }
+            validateSources(full = true)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -2264,8 +2359,10 @@ class ProjectController(
         currentName = side.optJSONObject("meta")?.optString("name").orEmpty().ifBlank { if (currentId == "aktuellt") Str.t(R.string.projectcontroller_my_project) else defaultName() }
         val m = side.optJSONArray("media") ?: JSONArray()
         crawSources.clear()
+        analysedGens.clear()
         for (i in 0 until m.length()) {
             val entry = m.optJSONObject(i) ?: continue
+            if (entry.has("gen") && entry.has("uri")) analysedGens[entry.optLong("item", -1)] = entry.optString("uri") to entry.optInt("gen")
             val source = entry.optJSONObject("craw")?.let(CrawSource::fromJson) ?: continue
             val item = entry.optLong("item", -1)
             if (item >= 0) crawSources[item] = source
@@ -2466,6 +2563,7 @@ class ProjectController(
             clearFor(id)
             try {
                 restoreNow()
+                validateSources(full = true)
                 saveBlocked = false
             } catch (e: CancellationException) {
                 throw e
@@ -2473,7 +2571,7 @@ class ProjectController(
                 // don't stay in an empty project under the new id – the next change would overwrite it
                 clearFor(prev)
                 try {
-                    if (projectFile.exists()) restoreNow() else refresh()
+                    if (projectFile.exists()) { restoreNow(); validateSources(full = true) } else refresh()
                     saveBlocked = false
                     onMessage(Str.t(R.string.projectcontroller_open_failed, e.message.orEmpty()))
                 } catch (e2: CancellationException) {
@@ -3234,7 +3332,7 @@ class ProjectController(
         val video = runCatching {
             val m = android.media.MediaMetadataRetriever()
             try {
-                m.setDataSource(context, u)
+                m.setSource(context, u)
                 val w = m.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull()
                 val h = m.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull()
                 val rot = m.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
@@ -3417,7 +3515,7 @@ class ProjectController(
         // the beat network over the part of the file the clip uses (the level-rise finder if it can't run – it reads
         // the file's first stream: only for a clip that plays that)
         val a = c.sourceIn; val b = c.sourceIn + c.duration * speed
-        val net = runCatching { BeatNet.detect(context, SpeechAudio.decode(context, pick.uri, a, b, BeatNet.RATE, pick.picks)) }
+        val net = runCatching { BeatNet.detect(context, SpeechAudio.decode(context, pick.uri, a, b, BeatNet.RATE, pick.picks, pick.layout)) }
             .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrNull()
         val found = net?.beats?.map { it + a } ?: if (pick.uri == file && pick.picks.isEmpty()) run {
             val peaks = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { Peaks.load(context, file) }
@@ -3547,18 +3645,22 @@ class ProjectController(
         val ids = q.audio.getOrNull(track)?.clips?.filter { it.enabled && it.id !in own }?.map { it.id }.orEmpty()
         if (ids.isEmpty() && own.isNotEmpty()) return Result.success(0)
         if (ids.isEmpty()) return Result.failure(IllegalStateException(Str.t(R.string.projectcontroller_no_music, track + 1)))
-        if (q.audio.withIndex().none { (i, t) -> i != track && t.clips.any { it.enabled } })
+        // the tracks beside the music that are heard: a muted track, or one left out by another's solo, speaks no words
+        // the music should make room for (the alpha.15 review's F27)
+        val anySolo = q.audio.any { it.solo }
+        val beside = q.audio.withIndex().filter { (i, t) -> i != track && CompositionBuilder.trackPlays(t, anySolo, 1f) }.map { it.value }
+        if (beside.none { t -> t.clips.any { it.enabled } })
             return Result.failure(IllegalStateException(Str.t(R.string.projectcontroller_no_speech)))
-        // with a transcript: lowered under the words (SpeechDuck), not under every sound on the other tracks
-        val others = q.audio.withIndex().filter { (i, _) -> i != track }.flatMap { (_, t) -> t.clips.filter { it.enabled }.map { it.start to it.start + it.duration } }
-        val heard = engine.tryExec("transcript.inspect").getOrNull()?.optJSONArray("words")?.let { a -> (0 until a.length()).map { a.getJSONObject(it) } }.orEmpty()
-        val words = heard.map { it.optLong("start") / TICKS_PER_SECOND.toDouble() to it.optLong("end") / TICKS_PER_SECOND.toDouble() }
-        val spoken = SpeechDuck.speechOnly(words, others)
+        // with a transcript: lowered under the words (SpeechDuck), not under every sound on the other tracks. Every source
+        // keeps its words (A15-F27), each with the track and clip it is heard in: the words of the tracks beside the music
+        // that play, in clips that are on – never the music track's own (a lyric transcript), and not by time overlap
+        val heard = engine.tryExec("transcript.inspect").getOrNull()?.optJSONArray("words")?.let { a -> (0 until a.length()).map { txWordOf(a.getJSONObject(it), it) } }.orEmpty()
+        val spoken = SpeechDuck.duckWords(heard.map { SpeechDuck.HeardWord(it.start, it.end, it.track, it.clip, it.reversed) }, q, track)
         if (spoken.size >= 3) {
             // and the voices made in the app that have no transcript: a text read aloud, a recorded voice-over
             val voices = SpeechDuck.voices(
-                q.audio.withIndex().filter { (i, _) -> i != track }.flatMap { (_, t) -> t.clips.filter { it.enabled }.map { Triple(it.item, it.start, it.start + it.duration) } },
-                heard.mapTo(HashSet()) { it.optLong("item") },
+                beside.flatMap { t -> t.clips.filter { it.enabled }.map { Triple(it.item, it.start, it.start + it.duration) } },
+                heard.mapTo(HashSet()) { it.item },
             ) { item -> uris[item]?.path?.let { p -> p.contains("/files/speech/") || p.contains("/files/voiceover/") } == true }
             val regions = SpeechDuck.regions(spoken + voices)
             var n = 0
@@ -3855,8 +3957,32 @@ class ProjectController(
             kf = c0.kf.mapValues { (_, l) -> l.map { se.gendut.klipp.UiKf(it.t.toFloat(), it.mt, it.interp, it.v, it.inInf, it.outInf) } },
             clipStart = c0.start.toFloat(), clipEnd = c0.end.toFloat(),
             afx = c0.afx, reverse = c0.reverse,
+            layout = if (audio) layoutChoice(c0) else null,
         )
     }
+
+    /**
+     * The clip's stream of more than two channels, when it plays all of them: its layout as known now (the user's, the
+     * file's, else assumed – [ChannelLayouts.revision] makes the panel follow) and the orders to choose from.
+     */
+    private fun layoutChoice(c: ClipSnap): se.gendut.klipp.LayoutChoice? {
+        if (c.sourceChannels.isNotEmpty()) return null
+        val item = c.layoutItem ?: c.item
+        val file = uris[item] ?: return null
+        val n = AudioStreams.cached(file)?.getOrNull(c.audioStream)?.takeIf { it > 2 } ?: return null
+        @Suppress("UNUSED_VARIABLE") val r = ChannelLayouts.revision
+        val now = ChannelLayouts.of(file, c.audioStream, n) ?: return null
+        return se.gendut.klipp.LayoutChoice(item, c.audioStream, now, ChannelLayouts.choices(n))
+    }
+
+    override fun setChannelLayout(item: Long, stream: Int, layout: ChannelLayout?) {
+        ProjectChannelLayouts.set(item, stream, layout)
+        ProjectChannelLayouts.apply { uris[it] }
+        requestSave()
+    }
+
+    /** The project's chosen channel layouts handed on by the items' current files (after a load, a relink). */
+    fun applyChannelLayouts() = ProjectChannelLayouts.apply { uris[it] }
 
     override fun addAudioFx(id: Long, effect: String) = run("effects.apply", JSONObject().put("clips", JSONArray().put(id)).put("effect", effect)).let { }
     override fun removeAudioFx(id: Long, index: Int) = run("effects.remove", JSONObject().put("clip", id).put("index", index)).let { }
@@ -4700,35 +4826,11 @@ class ProjectController(
     private val pendingSrt get() = File(context.filesDir, "pending_srt.json")
 
     /**
-     * The place picked for the waiting SRT ([uri], null: none): written there whole – read back for its length – or the
-     * document just made for it removed, and said (R08: a write that failed left an empty or half file).
+     * The place picked for the waiting SRT ([uri], null: none): written there whole or the document just made for it
+     * removed, and said – see [SrtSave.picked] (a cancel in the write keeps the SRT waiting).
      */
     fun srtPicked(uri: Uri?) = scope.launch {
-        val f = pendingSrt
-        if (!f.exists()) return@launch
-        try {
-            if (uri == null) return@launch
-            val o = runCatching { JSONObject(f.readText()) }.getOrNull() ?: return@launch
-            val bytes = o.optString("text").toByteArray(Charsets.UTF_8)
-            val n = o.optInt("n")
-            try {
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    context.contentResolver.openOutputStream(uri, "wt")!!.use { it.write(bytes) }
-                    val len = runCatching { context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } }.getOrNull() ?: -1L
-                    // (a provider that can't tell the length (-1) is taken at its word)
-                    check(len < 0 || len == bytes.size.toLong()) { "the file is $len bytes, not ${bytes.size}" }
-                }
-                onMessage(Str.p(R.plurals.projectcontroller_captions_srt_saved, n, n))
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                // (the document is the one the picker just made for this file: nothing else is in it)
-                runCatching { android.provider.DocumentsContract.deleteDocument(context.contentResolver, uri) }
-                onMessage(Str.t(R.string.projectcontroller_captions_srt_failed, e.message.orEmpty()))
-            }
-        } finally {
-            f.delete()
-        }
+        SrtSave.picked(pendingSrt, uri, SrtSave.Resolver(context))?.let { onMessage(it) }
     }
 
     /** Reads SRT/VTT: copied to the app's cache (the engine reads the file by path). */
@@ -4757,72 +4859,115 @@ class ProjectController(
     suspend fun importCaptionFile(f: java.io.File, name: String, epoch: Long? = null): Boolean = editLock.withLock {
         // (made in another project load – auto captions finished after another project was opened: not imported there)
         if (!se.gendut.klipp.AnalysisGuard.sameLoad(epoch, projectEpoch)) return@withLock false
-        group(Str.t(R.string.projectcontroller_undo_auto_captions)) {
-            if (snapshot.sequence == null) engine.exec("file.newSequence", newSeqParams())
-            // the previous run's track is replaced: its lines and the track itself go (an emptied track was left behind
-            // before, one more "Auto captions" per run) – its style, Klipp's settings and visibility carry over
-            val prev = snapshot.sequence?.captionTracks.orEmpty().filter { CaptionStyle.shownName(it.name) == name }
-            val old = prev.flatMap { it.captionIds }
-            if (old.isNotEmpty()) engine.exec("captions.delete", JSONObject().put("captions", JSONArray().apply { old.forEach { put(it) } }))
-            for (t in prev) engine.exec("captions.deleteTrack", JSONObject().put("track", t.id))
-            val r = engine.exec("captions.import", JSONObject().put("path", f.absolutePath).put("name", name))
-            prev.firstOrNull()?.let { was ->
-                val id = r.optLong("track")
-                val st = was.style
-                engine.exec("captions.setStyle", JSONObject().put("track", id).put("font", st.font).put("size", st.size.toDouble())
-                    .put("color", CaptionStyle.hex(st.color)).put("background", st.background).put("backgroundColor", CaptionStyle.hex(st.backgroundColor))
-                    .put("align", st.align).put("anchor", st.anchor).put("margin", st.margin.toDouble()).put("lineSpacing", st.lineSpacing.toDouble())
-                    .put("outline", st.outline.toDouble()).put("outlineColor", CaptionStyle.hex(st.outlineColor)))
-                engine.exec("captions.setTrack", JSONObject().put("track", id).put("name", was.name).put("enabled", was.enabled))
+        // (the snapshot read again however it ends: a failed step left it stale)
+        try {
+            group(Str.t(R.string.projectcontroller_undo_auto_captions)) {
+                if (snapshot.sequence == null) engine.exec("file.newSequence", newSeqParams())
+                CaptionReplace.run(snapshot.sequence?.captionTracks.orEmpty().filter { CaptionStyle.shownName(it.name) == name }, f.absolutePath, name) { id, p -> engine.exec(id, p) }
             }
+        } finally {
+            refresh()
         }
-        refresh()
         true
     }
 
     // ------------------------------------------------------------------ text-based editing (the engine's transcript.*)
 
-    /** A word of the sequence transcript: its index (what transcript.extract takes), text and timeline seconds. */
-    data class TxWord(val i: Int, val text: String, val start: Double, val end: Double)
+    /**
+     * A word of the sequence transcript: its index in the list (what transcript.extract's from/to take), text and timeline
+     * seconds – and where it is heard (A15-F27: every source keeps its words where clips on several tracks play at once):
+     * its [clip] and its [index] in the transcript that clip reads (together the word's identity – what a cut names), the
+     * media [item], the audio [track] (engine index, 0 = A1) and its [trackId], the [stream] and [channels] the clip plays,
+     * and whether the clip plays backwards ([reversed]).
+     */
+    data class TxWord(
+        val i: Int, val text: String, val start: Double, val end: Double,
+        val clip: Long = 0, val index: Int = i, val item: Long = 0, val track: Int = 0, val trackId: Long = 0,
+        val stream: Int = 0, val channels: List<Int> = emptyList(), val reversed: Boolean = false,
+    ) {
+        val mid get() = (start + end) / 2
+        /** The word picked: its clip and its index there (unique in a sequence). */
+        val key get() = clip to index
+        /** The source it is heard from: one track's clips of one sound of one media item. */
+        val source get() = SourceKey(trackId, item, stream, channels)
+        /** The same word heard through another clip at the same time (one file on two tracks, streams reading one transcript). */
+        val twinKey get() = TwinKey(item, index, start, end, text)
+
+        companion object {
+            /** A word of transcript.inspect's list ([k]: its place there). */
+            fun of(o: JSONObject, k: Int) = TxWord(
+                o.optInt("i", k), o.optString("text"), o.optLong("start") / TICKS_PER_SECOND.toDouble(), o.optLong("end") / TICKS_PER_SECOND.toDouble(),
+                clip = o.optLong("clip"), index = o.optInt("index", k), item = o.optLong("item"), track = o.optInt("track"), trackId = o.optLong("trackId"),
+                stream = o.optInt("stream"), channels = o.optJSONArray("channels")?.let { a -> List(a.length()) { a.optInt(it) } }.orEmpty(),
+                reversed = o.optBoolean("reversed"),
+            )
+        }
+    }
+
+    data class SourceKey(val trackId: Long, val item: Long, val stream: Int, val channels: List<Int>)
+    data class TwinKey(val item: Long, val index: Int, val start: Double, val end: Double, val text: String)
 
     /** Increases when a transcript changed (the transcript view re-reads the words). */
     var transcriptRevision by mutableIntStateOf(0)
         private set
 
-    /** The media items the audio tracks' (enabled) clips use – what a transcript is made for. */
-    fun speechItems(): List<Long> = snapshot.sequence?.audio.orEmpty().flatMap { t -> t.clips.filter { it.enabled && it.item > 0 } }.map { it.item }.distinct()
+    /**
+     * The sounds the audio tracks' (enabled) clips play – each gets a transcript of its own (a camera file's two
+     * microphones on A1 and A2 speak different words).
+     */
+    fun speechSounds(): List<SpeechSource> = snapshot.sequence?.audio.orEmpty().flatMap { t -> t.clips.filter { it.enabled && it.item > 0 } }.map { SpeechSource.of(it) }.distinct()
 
-    /** The sequence transcript: words in timeline order and paragraphs (word index ranges split at pauses). */
-    data class TxText(val words: List<TxWord>, val paragraphs: List<IntRange>)
+    /**
+     * The sequence transcript as the view shows it: the shown sources' words in reading order (each source's paragraphs,
+     * by time), the paragraphs (index ranges into [words]), and [all] the words of every source – what a cut can take.
+     */
+    data class TxText(val words: List<TxWord>, val paragraphs: List<IntRange>, val all: List<TxWord> = words, val sources: List<TxSource> = emptyList())
 
-    /** The words of the sequence transcript (empty without transcripts). */
-    suspend fun transcriptWords(): TxText = editLock.withLock {
-        val r = engine.tryExec("transcript.inspect").getOrNull() ?: return@withLock TxText(emptyList(), emptyList())
+    /** An audio track that has words in the transcript: shown in the view or not (the view's choice, not the project's). */
+    data class TxSource(val trackId: Long, val track: Int, val words: Int, val shown: Boolean)
+
+    /** The words of the sequence transcript, every source's (empty without transcripts). */
+    suspend fun transcriptWords(): List<TxWord> = editLock.withLock {
+        val r = engine.tryExec("transcript.inspect").getOrNull() ?: return@withLock emptyList()
         val a = r.optJSONArray("words") ?: JSONArray()
-        val words = (0 until a.length()).map { k ->
-            val o = a.getJSONObject(k)
-            TxWord(o.optInt("i", k), o.optString("text"), o.optLong("start") / TICKS_PER_SECOND.toDouble(), o.optLong("end") / TICKS_PER_SECOND.toDouble())
-        }
-        val p = r.optJSONArray("paragraphs") ?: JSONArray()
-        val paras = (0 until p.length()).map { k -> p.getJSONObject(k).let { it.optInt("from")..it.optInt("to") } }.filter { !it.isEmpty() && it.last < words.size }
-        TxText(words, paras.ifEmpty { if (words.isEmpty()) emptyList() else listOf(words.indices) })
+        (0 until a.length()).map { k -> txWordOf(a.getJSONObject(k), k) }
+    }
+
+    /** A word of transcript.inspect's list ([k]: its place there). */
+    private fun txWordOf(o: JSONObject, k: Int) = TxWord.of(o, k)
+
+    /** The audio tracks (ids) whose words the transcript view leaves out, for this project load. */
+    private var hiddenTx by mutableStateOf(0L to emptySet<Long>())
+    val hiddenTranscriptTracks: Set<Long> get() = hiddenTx.takeIf { it.first == projectEpoch }?.second.orEmpty()
+
+    /** Show or leave out the words of audio track [trackId] in the transcript view (the words stay stored). */
+    fun showTranscriptTrack(trackId: Long, shown: Boolean) {
+        val now = hiddenTranscriptTracks
+        hiddenTx = projectEpoch to (if (shown) now - trackId else now + trackId)
     }
 
     /**
-     * Store a media item's transcript: words as (text, media start s, media end s). Replaces an earlier one. [epoch] and
-     * [file]: the project load and the item's file the words were heard in – stored only if the item is still that
-     * ([mayStoreTranscript]). False = not stored.
+     * Store a transcript of media item [item]'s sound [sound] (its audio stream and channels – what a clip plays; null:
+     * the item's one transcript for every clip): words as (text, media start s, media end s). Replaces an earlier one of
+     * that sound. [epoch] and [file]: the project load and the item's file the words were heard in – stored only if the
+     * item is still that ([mayStoreTranscript]). False = not stored.
      */
-    suspend fun setTranscript(item: Long, language: String, words: List<SpeechLine>, epoch: Long? = null, file: Uri? = null): Boolean = editLock.withLock {
-        if (!mayStoreTranscript(item, epoch, file)) return@withLock false
+    suspend fun setTranscript(item: Long, language: String, words: List<SpeechLine>, epoch: Long? = null, file: Uri? = null, sound: SpeechSource? = null, gen: Int? = null): Boolean = editLock.withLock {
+        if (!mayStoreTranscript(item, epoch, file, gen)) return@withLock false
         val arr = JSONArray()
         for (w in words) arr.put(JSONObject().put("text", w.text).put("start", secToTicks(w.start)).put("end", secToTicks(maxOf(w.end, w.start))))
         val tr = JSONObject().put("language", language).put("source", "whisper").put("speakers", JSONArray()).put("words", arr)
-        se.gendut.klipp.CrashReport.note("text edit: transcript for item $item, ${words.size} words")
-        engine.tryExec("transcript.set", JSONObject().put("item", item).put("transcript", tr)).onFailure { onMessage(friendly(it.message)) }
+        se.gendut.klipp.CrashReport.note("text edit: transcript for item $item stream ${sound?.stream}, ${words.size} words")
+        engine.tryExec("transcript.set", soundParams(JSONObject().put("item", item).put("transcript", tr), sound)).onFailure { onMessage(friendly(it.message)) }
         refresh()
         transcriptRevision++
         true
+    }
+
+    /** [p] with the sound's stream and channels (as transcript.set / delete / klipp.transcriptOf take them). */
+    private fun soundParams(p: JSONObject, sound: SpeechSource?): JSONObject {
+        if (sound != null) p.put("stream", sound.stream).put("channels", JSONArray(sound.channels))
+        return p
     }
 
     /**
@@ -4830,30 +4975,46 @@ class ProjectController(
      * numbers start from 1 in every project) and the same file ([file], null = no check; a number reused after an Undo
      * plays another). The caller holds [editLock] – the switch to another project holds it too.
      */
-    private fun mayStoreTranscript(item: Long, epoch: Long?, file: Uri?): Boolean =
-        se.gendut.klipp.AnalysisGuard.sameLoad(epoch, projectEpoch) && (file == null || se.gendut.klipp.AnalysisGuard.sameFile(file, uriOf(item)))
+    private fun mayStoreTranscript(item: Long, epoch: Long?, file: Uri?, gen: Int? = null): Boolean =
+        se.gendut.klipp.AnalysisGuard.sameLoad(epoch, projectEpoch) && (file == null || se.gendut.klipp.AnalysisGuard.sameFile(file, uriOf(item))) &&
+            // (the file's content replaced while it was heard – the same address, another generation: the old file's words, F08)
+            se.gendut.klipp.AnalysisGuard.sameContent(gen, sourceGenOf(item))
 
-    /** One media item's transcript: words with media seconds (empty without a transcript). */
-    suspend fun mediaWords(item: Long): List<SpeechLine> = editLock.withLock {
-        val a = engine.tryExec("klipp.transcriptOf", JSONObject().put("item", item)).getOrNull()?.optJSONArray("words") ?: return@withLock emptyList()
+    /**
+     * One media item's transcript: words with media seconds (empty without a transcript) – of the sound [sound] (a clip's
+     * stream and channels, as that clip reads it); null: the one the source view shows (the first stream's, else the
+     * item's main transcript).
+     */
+    suspend fun mediaWords(item: Long, sound: SpeechSource? = null): List<SpeechLine> = editLock.withLock {
+        val a = engine.tryExec("klipp.transcriptOf", soundParams(JSONObject().put("item", item), sound)).getOrNull()?.optJSONArray("words") ?: return@withLock emptyList()
         (0 until a.length()).map { k ->
             val o = a.getJSONObject(k)
             SpeechLine(o.optLong("start") / TICKS_PER_SECOND.toDouble(), o.optLong("end") / TICKS_PER_SECOND.toDouble(), o.optString("text"))
         }
     }
 
-    /** Remove a media item's transcript (a new run found no speech in it). [epoch], [file]: as [setTranscript]. */
-    suspend fun deleteTranscript(item: Long, epoch: Long? = null, file: Uri? = null): Boolean = editLock.withLock {
-        if (!mayStoreTranscript(item, epoch, file)) return@withLock false
-        if (engine.tryExec("transcript.delete", JSONObject().put("items", JSONArray().put(item))).isSuccess) { refresh(); transcriptRevision++ }
+    /**
+     * Remove a media item's transcript of [sound] (a new run found no speech in it; null: all of the item's).
+     * [epoch], [file]: as [setTranscript].
+     */
+    suspend fun deleteTranscript(item: Long, epoch: Long? = null, file: Uri? = null, sound: SpeechSource? = null, gen: Int? = null): Boolean = editLock.withLock {
+        if (!mayStoreTranscript(item, epoch, file, gen)) return@withLock false
+        if (engine.tryExec("transcript.delete", soundParams(JSONObject().put("items", JSONArray().put(item)), sound)).isSuccess) { refresh(); transcriptRevision++ }
         true
     }
 
-    /** Remove words [from]..[to] (indices) from the timeline and close the gap on all synced tracks – one undo step. */
-    fun extractWords(from: Int, to: Int) = scope.launch { editLock.withLock {
-        se.gendut.klipp.CrashReport.note("text edit: extract words $from..$to")
+    /**
+     * Remove the picked [words] from the timeline and close the gap – one undo step. The words are named by identity
+     * (clip + index), so of several sources speaking at once the one picked sets the range; the range (their earliest
+     * start to their latest end, widened to frames) is cut on every unlocked track that is targeted or sync-locked, so
+     * every word there whose middle lies in it goes too – what the transcript view's summary says ([se.gendut.klipp.transcriptCut]).
+     */
+    fun extractWords(words: List<TxWord>) = scope.launch { editLock.withLock {
+        if (words.isEmpty()) return@withLock
+        se.gendut.klipp.CrashReport.note("text edit: extract ${words.size} words")
+        val picked = JSONArray().apply { for (w in words) put(JSONObject().put("clip", w.clip).put("index", w.index)) }
         group(Str.t(R.string.projectcontroller_undo_delete_text)) {
-            engine.tryExec("transcript.extract", JSONObject().put("from", from).put("to", to)).onFailure { onMessage(friendly(it.message)) }
+            engine.tryExec("transcript.extract", JSONObject().put("words", picked)).onFailure { onMessage(friendly(it.message)) }
             sweepSlivers()
         }
         refresh()
@@ -4864,12 +5025,23 @@ class ProjectController(
     /**
      * Remove the pauses between words (longer than [minSec], keeping [keepSec] on each side) – within a take: between
      * words of one clip, or of pieces of the same file lying end to end (the bridge's own command; the engine's takes
-     * every stretch without words, and removed the pictures between two interviews with it).
+     * every stretch without words, and removed the pictures between two interviews with it). [tracks]: the audio tracks
+     * (ids) whose takes are looked through (null: all); a pause goes only where no other track's words are spoken.
      */
-    fun removePauses(minSec: Double, keepSec: Double) = transcriptCut("klipp.removePauses", JSONObject().put("minSeconds", minSec).put("keepSeconds", keepSec), R.string.projectcontroller_undo_remove_pauses)
+    fun removePauses(minSec: Double, keepSec: Double, tracks: Collection<Long>? = null) =
+        transcriptCut("klipp.removePauses", withTracks(JSONObject().put("minSeconds", minSec).put("keepSeconds", keepSec), tracks), R.string.projectcontroller_undo_remove_pauses)
 
-    /** Remove filler words ("eh", "öh", "um" …). */
-    fun removeFillers() = transcriptCut("transcript.removeFillers", JSONObject().put("fillers", JSONArray(FILLERS)), R.string.projectcontroller_undo_remove_fillers)
+    /**
+     * Remove filler words ("eh", "öh", "um" …) of [tracks] (ids; null: all) – never one another track's words are
+     * spoken over (the engine leaves it).
+     */
+    fun removeFillers(tracks: Collection<Long>? = null) =
+        transcriptCut("transcript.removeFillers", withTracks(JSONObject().put("fillers", JSONArray(FILLERS)), tracks), R.string.projectcontroller_undo_remove_fillers)
+
+    private fun withTracks(p: JSONObject, tracks: Collection<Long>?): JSONObject {
+        if (tracks != null) p.put("tracks", JSONArray(tracks.toList()))
+        return p
+    }
 
     private fun transcriptCut(cmd: String, p: JSONObject, label: Int) = scope.launch { editLock.withLock {
         var removed = 0
@@ -4950,8 +5122,8 @@ class ProjectController(
         if (McrawStore.has === mcrawHas) McrawStore.has = null
         if (McrawStore.remove === mcrawRemove) McrawStore.remove = null
         if (McrawStore.kick === mcrawKick) McrawStore.kick = null
-        // a pending save happens before the engine is released – now when the edit lock is free, else once the edit
-        // holding it lets go (never waited for here, on the main thread: R01, see ControllerClose)
+        // a pending save happens before the engine is released – off the main thread, once the edit lock is free (never
+        // waited for here: R01, F02 – see ControllerClose)
         val pending = saveJob?.isActive == true
         saveJob?.cancel()
         ControllerClose.close(editLock, if (pending) ({ saveLocked(); Unit }) else null, {

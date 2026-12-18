@@ -62,6 +62,19 @@
     <string name="settings_tonemap_codec">Phone decoder</string>
     <string name="settings_tonemap_codec_hint">the phone\'s own tone mapping (Android 13+)</string>
     <string name="settings_ten_bit_note">10-bit media (HEVC Main10, AVC High10, VP9/AV1 10-bit, APV, ProRes, HDR) is detected automatically: proxy files and export (Auto) then become 10-bit too.</string>
+    <string name="settings_face_compute">Face analysis</string>
+    <string name="settings_face_auto">Automatic – GPU first</string>
+    <string name="settings_face_auto_hint">faster; the CPU takes over if the GPU fails</string>
+    <string name="settings_face_cpu">CPU – compatibility</string>
+    <string name="settings_face_cpu_hint">for phones where the GPU gives trouble</string>
+    <string name="settings_face_note">Follow face, and windows, masks and titles that follow a face. Follow person always runs on the CPU.</string>
+    <string name="settings_face_last">Last face analysis: %1$s, %2$d frames, %3$d ms a frame</string>
+    <string name="settings_face_path_gpu">GPU</string>
+    <string name="settings_face_path_cpu">CPU</string>
+    <string name="settings_face_path_cpu_fallback">CPU (the GPU failed)</string>
+    <string name="settings_face_path_yunet">YuNet (MediaPipe doesn\'t run on this phone)</string>
+    <string name="settings_face_gpu_off">The GPU failed here (%1$s) – face analysis uses the CPU until Klipp or Android is updated.</string>
+    <string name="settings_face_retry">Try the GPU again</string>
     <string name="settings_group_playback">Playback</string>
     <string name="settings17u_storage">Storage</string>
     <string name="settings17u_xiaomi_log">Xiaomi LOG clips</string>
@@ -512,6 +525,7 @@
     <string name="exportplan_dv_none">This phone has no Dolby Vision encoder – exporting HEVC.</string>
     <string name="playback_copy_not_whole">The saved file isn\'t whole (%1$d of %2$d bytes) – it was removed</string>
     <string name="playback_copy_unreadable">The saved file can\'t be read as a video – it was removed</string>
+    <string name="playback_sync_failed">The file couldn\'t be written safely to storage (%1$s) – nothing was saved</string>
     <string name="scope_float_desc">Scope: drag to move, drag its corner to size it, double tap to put it back</string>
     <string name="scope_act_back">Put the scope back over the picture</string>
     <string name="scope_act_larger">Larger</string>
@@ -520,4 +534,9 @@
     <string name="scope_act_down">Move down</string>
     <string name="scope_act_left">Move left</string>
     <string name="scope_act_right">Move right</string>
+    <string name="realmode_export_checking">Checking the source files … %1$d %%</string>
+    <string name="exportui_sources">Sources</string>
+    <string name="exportui_sources_copy">Copy first</string>
+    <string name="exportui_sources_direct">In place</string>
+    <string name="exportui_sources_direct_note">In place: a source changed while the file is made is found by its size, time and content – one put back with its old time is not. Copy first is safe.</string>
 </resources>

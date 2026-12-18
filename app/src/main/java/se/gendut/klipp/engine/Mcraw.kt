@@ -28,6 +28,7 @@ object Mcraw {
     @JvmStatic private external fun nativeLoadAudio(h: Long): Long
     @JvmStatic private external fun nativeAudioStart(h: Long): Long
     @JvmStatic private external fun nativeAudioCopy(h: Long, out: ShortArray)
+    @JvmStatic private external fun nativeAudioBlocks(h: Long): LongArray?
 
     /** All the file's sound, interleaved 16-bit, and the time (ns, the frames' clock) of its first sample; null when none. */
     internal fun audio(h: Long): Pair<ShortArray, Long>? {
@@ -35,7 +36,13 @@ object Mcraw {
         if (n <= 0 || n > Int.MAX_VALUE) return null
         val out = ShortArray(n.toInt())
         nativeAudioCopy(h, out)
-        return out to nativeAudioStart(h)
+        // the chunks where their times put them (a chunk the recorder dropped leaves its silence, A15-F18)
+        val placed = runCatching {
+            val blocks = nativeAudioBlocks(h) ?: return@runCatching out
+            val info = JSONObject(nativeInfo(h))
+            RawSound.place(out, blocks, info.optInt("audioRate"), info.optInt("audioChannels"))
+        }.getOrDefault(out)
+        return placed to nativeAudioStart(h)
     }
 
     // for McrawConvert

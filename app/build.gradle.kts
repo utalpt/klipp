@@ -19,6 +19,8 @@ val releaseKey: Properties? = run {
  * changes the commit doesn't have (such a build's source is not exactly the linked one).
  */
 // the instrumented audio tests against the test package (see testBuildType)
+/** Klipp's MediaPipe build (tools/mediapipe/build.sh), relative to the repository root. */
+val MEDIAPIPE_AAR = "third_party/mediapipe/out/mediapipe-tasks-klipp.aar"
 val instrumentDesignTest = providers.gradleProperty("klipp.instrument").orNull == "designTest"
 val gitCommit: String = run {
     fun git(vararg a: String) = runCatching {
@@ -47,8 +49,8 @@ android {
         applicationId = "se.gendut.klipp"
         minSdk = 29
         targetSdk = 36
-        versionCode = 124
-        versionName = "0.23.0-alpha.15"
+        versionCode = 125
+        versionName = "0.23.0-alpha.16"
         ndk { abiFilters += "arm64-v8a" }
         // speech recognition is always built optimized (the debug build's -O0 would be tens of times slower)
         externalNativeBuild { cmake { arguments += listOf("-DCMAKE_BUILD_TYPE=Release", "-DANDROID_STL=c++_shared") } }
@@ -108,7 +110,7 @@ android {
         create("designTest") {
             initWith(getByName("release"))
             applicationIdSuffix = ".designtest"
-            versionNameSuffix = "-designtest.434"
+            versionNameSuffix = "-designtest.445"
             // the export's test points (the copy's latch, a refused foreground start, the time limit): this build only
             buildConfigField("boolean", "TEST_HOOKS", "true")
             manifestPlaceholders["appLabel"] = "Klipp test"
@@ -117,14 +119,14 @@ android {
             if (instrumentDesignTest) {
                 isMinifyEnabled = false
                 isShrinkResources = false
-                versionNameSuffix = "-designtest.434-instrumented"
+                versionNameSuffix = "-designtest.445-instrumented"
             }
         }
     }
     // Klipp Lab (fork utalpt/klipp, branch xiaomi-17u): its own app id and name, installed beside Klipp. The version is
     // Klipp's plus the fork's release number N: versionName <Klipp's>-17u.N, versionCode <Klipp's> * 100 + N (as in Rawr
     // 17U). Kept in this one block so Klipp's own lines merge unchanged.
-    val klipp17u = 2
+    val klipp17u = 1
     // Which app the build is (as Rawr 17U's): the release (a v*-17u.N tag) is Klipp Lab; the public debug build (each push
     // to xiaomi-17u, -Pklipp17uKind=debug) is Klipp Lab Debug; a private test build (-Pklipp17uKind=test) is Klipp Lab
     // Test - each with its own id, installed side by side, its projects its own
@@ -161,6 +163,28 @@ android {
         unitTests.all {
             it.systemProperty("robolectric.dependency.repo.url", "https://maven-central.storage-download.googleapis.com/maven2")
             it.maxHeapSize = "3g"
+            // The generated ProRes test media (tools/ffmpeg/make_test_media.sh; the names in tools/ffmpeg/test-media.txt):
+            // the folder's files and whether they are required are inputs of the test task, so a run without them is never
+            // taken for a run with them. Required (KLIPP_REQUIRE_TEST_MEDIA=1: CI, tools/release/verify.sh), a missing
+            // folder or file stops the task before a test runs – the tests themselves fail too (TestMedia).
+            val media = providers.environmentVariable("KLIPP_PRORES_MEDIA").orNull
+            val required = providers.environmentVariable("KLIPP_REQUIRE_TEST_MEDIA").orNull == "1"
+            it.inputs.property("klippTestMediaRequired", required)
+            if (media != null && file(media).isDirectory) {
+                it.inputs.dir(media).withPropertyName("klippProResMedia").withPathSensitivity(PathSensitivity.RELATIVE)
+            } else {
+                it.inputs.property("klippProResMedia", "none")
+            }
+            if (required) {
+                val names = rootProject.file("tools/ffmpeg/test-media.txt").readLines().map { l -> l.trim() }
+                    .filter { l -> l.isNotEmpty() && !l.startsWith("#") }
+                val missing = if (media == null) names else names.filter { n -> !File(media, n).let { f -> f.isFile && f.length() > 0 } }
+                it.doFirst {
+                    if (missing.isNotEmpty()) throw GradleException(
+                        "KLIPP_REQUIRE_TEST_MEDIA=1 but test media missing (KLIPP_PRORES_MEDIA=$media): ${missing.joinToString()}" +
+                            " – tools/ffmpeg/build.sh --host, then tools/ffmpeg/make_test_media.sh")
+                }
+            }
         }
     }
 }
@@ -188,9 +212,17 @@ dependencies {
     implementation("androidx.media3:media3-inspector:$media3")
     // on-device models (exact word edges): ONNX Runtime, MIT
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
-    // face following: MediaPipe Face Landmarker (Apache-2.0). Without Google's usage logging: its transport libraries
-    // are left out, and the task runner's stats logger is replaced by MediaPipe's own no-op one (NoTaskStats below)
-    implementation("com.google.mediapipe:tasks-vision:1.2.3") { exclude(group = "com.google.android.datatransport") }
+    // face following and follow person: MediaPipe Tasks (Face Landmarker, Object Detector; Apache-2.0), built by Klipp
+    // from MediaPipe's public source (tools/mediapipe/build.sh → third_party/mediapipe/out/, not in the repository): its
+    // classes and its JNI library, CPU inference, without MediaPipe's usage logging (the public build's default). Its
+    // Java dependencies at the versions MediaPipe's build uses; protobuf's runtime matches the protoc its messages were
+    // generated with (protobuf 31.1 → protobuf-javalite 4.31.1)
+    implementation(files(rootProject.file(MEDIAPIPE_AAR)))
+    implementation("com.google.flogger:flogger:0.6")
+    implementation("com.google.flogger:flogger-system-backend:0.6")
+    implementation("com.google.guava:guava:27.0.1-android")
+    implementation("androidx.annotation:annotation:1.1.0")
+    implementation("com.google.protobuf:protobuf-javalite:4.31.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
 
     testImplementation(bom)
@@ -270,31 +302,61 @@ val checkNativeLibs = tasks.register<CheckNativeLibs>("checkNativeLibs") {
 tasks.matching { it.name == "preReleaseBuild" }.configureEach { dependsOn(checkNativeLibs) }
 
 /**
- * MediaPipe Tasks sends usage statistics (the app's id and version, the task, its running times) to Google through the
- * Firebase transport libraries, from TasksStatsLoggerFactory.create. Klipp sends nothing: that call is rewritten in the
- * bytecode to MediaPipe's own TasksStatsDummyLogger.create (same arguments; every method a no-op), and the transport
- * libraries are not in the app at all (excluded in the dependencies above).
+ * MediaPipe, built by Klipp from public source (tools/mediapipe/build.sh): every variant compiles against it, so every
+ * build stops here when it is missing, and a release when it is older than the script, its patches or Klipp's targets.
  */
-abstract class NoTaskStats : com.android.build.api.instrumentation.AsmClassVisitorFactory<com.android.build.api.instrumentation.InstrumentationParameters.None> {
-    override fun isInstrumentable(classData: com.android.build.api.instrumentation.ClassData) =
-        classData.className == "com.google.mediapipe.tasks.core.logging.TasksStatsLoggerFactory"
-    override fun createClassVisitor(classContext: com.android.build.api.instrumentation.ClassContext, nextClassVisitor: org.objectweb.asm.ClassVisitor) =
-        object : org.objectweb.asm.ClassVisitor(org.objectweb.asm.Opcodes.ASM9, nextClassVisitor) {
-            override fun visitMethod(access: Int, name: String?, descriptor: String?, signature: String?, exceptions: Array<out String>?): org.objectweb.asm.MethodVisitor =
-                object : org.objectweb.asm.MethodVisitor(org.objectweb.asm.Opcodes.ASM9, super.visitMethod(access, name, descriptor, signature, exceptions)) {
-                    override fun visitMethodInsn(opcode: Int, owner: String?, name: String?, descriptor: String?, isInterface: Boolean) {
-                        val pkg = "com/google/mediapipe/tasks/core/logging/"
-                        if (opcode == org.objectweb.asm.Opcodes.INVOKESTATIC && owner == pkg + "TasksStatsProtoLogger" && name == "create")
-                            super.visitMethodInsn(opcode, pkg + "TasksStatsDummyLogger", name, descriptor!!.replace("TasksStatsProtoLogger;", "TasksStatsDummyLogger;"), isInterface)
-                        else super.visitMethodInsn(opcode, owner, name, descriptor, isInterface)
-                    }
-                }
+abstract class CheckMediaPipe : DefaultTask() {
+    @get:Internal abstract val aar: RegularFileProperty
+    @get:Internal abstract val sources: ConfigurableFileCollection
+    @get:Input abstract val release: Property<Boolean>
+    @TaskAction fun check() {
+        val f = aar.get().asFile
+        if (!f.isFile) throw GradleException("Missing ${f.name} – build it first: tools/mediapipe/build.sh (see tools/mediapipe/README.md)")
+        if (release.get()) {
+            val newer = sources.asFileTree.files.filter { it.isFile && it.lastModified() > f.lastModified() }
+            if (newer.isNotEmpty()) throw GradleException("${f.name} is older than ${newer.first().name} – run tools/mediapipe/build.sh again before a release")
         }
+    }
+}
+for (release in listOf(false, true)) {
+    val check = tasks.register<CheckMediaPipe>(if (release) "checkMediaPipeRelease" else "checkMediaPipe") {
+        aar.set(rootProject.layout.projectDirectory.file(MEDIAPIPE_AAR))
+        // what the build is made from (the script, its patches, the module lock, the packager) – not its README
+        sources.from(rootProject.layout.projectDirectory.dir("tools/mediapipe").asFileTree.matching { exclude("**/*.md") })
+        this.release.set(release)
+    }
+    tasks.matching { it.name == (if (release) "preReleaseBuild" else "preBuild") }.configureEach { dependsOn(check) }
+}
+
+/**
+ * Type checks against Android classes newer than the app's minimum, in code Klipp's own functions run
+ * (tools/api-casts/scan.py): Android 10 looks the class up before the value, and a value of an Android 13 class held as
+ * null crashed the app (test 436). Run on R8's output of every minified variant before it is packaged – a finding
+ * stops the APK and the bundle alike. (Not for an unshrunk build: no mapping, no R8 helpers.)
+ */
+fun apiCastScan(variant: String) = tasks.register<Exec>("apiCastScan$variant") {
+    group = "verification"
+    description = "Type checks against classes newer than API 29 reached from Klipp's code ($variant)"
+    dependsOn("minify${variant}WithR8")
+    val v = variant.replaceFirstChar { it.lowercase() }
+    // R8's own output of this run: the dex and the mapping it wrote with it. (Not build/outputs/mapping/: that copy is made
+    // after packaging – during a build it is the previous build's, and in a clean build it isn't there; the scan read
+    // it, reported two callers that weren't, and was skipped where it was missing. The scan now also stops when the
+    // mapping's map id isn't the dex's.)
+    val dex = layout.buildDirectory.dir("intermediates/dex/$v/minify${variant}WithR8").get().asFile
+    val map = layout.buildDirectory.file("intermediates/mapping/$v/minify${variant}WithR8/mapping.txt").get().asFile
+    val scan = rootProject.layout.projectDirectory.file("tools/api-casts/scan.py").asFile
+    inputs.dir(dex); inputs.file(map); inputs.file(scan)
+    inputs.file(rootProject.layout.projectDirectory.file("tools/api-casts/reviewed.txt"))
+    commandLine("python3", scan.path, dex.path, map.path, "--min", "29")
+}
+for (variant in listOf("DesignTest", "Release")) {
+    val scan = apiCastScan(variant)
+    tasks.matching { it.name == "package$variant" || it.name == "package${variant}Bundle" }.configureEach { dependsOn(scan) }
 }
 
 androidComponents {
     onVariants { variant ->
         variant.sources.assets?.addGeneratedSourceDirectory(licenseAssets, LicenseAssets::output)
-        variant.instrumentation.transformClassesWith(NoTaskStats::class.java, com.android.build.api.instrumentation.InstrumentationScope.ALL) {}
     }
 }

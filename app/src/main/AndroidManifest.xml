@@ -19,8 +19,20 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
+    <!-- the text-to-speech engines on the phone (a third-party one installed from a store is otherwise hidden from the
+         app on Android 11+, and the phone seems to have no voice) -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+    </queries>
+
+    <!-- no automatic backup or device transfer of Klipp's data (projects, transcripts, recordings, settings): the user's
+         own backups and project packages move projects (the alpha.15 review's F10) -->
     <application
-        android:allowBackup="true"
+        android:allowBackup="false"
+        android:fullBackupContent="@xml/backup_rules"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:largeHeap="true"
         android:label="${appLabel}"
         android:icon="@drawable/ic_launcher"

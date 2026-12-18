@@ -137,12 +137,31 @@ class ExportService : Service() {
 object ExportGuard {
     /**
      * What the editor says about an export that ended while no screen watched: its name, and whether its file was saved
-     * ([failure]: it failed, with this error, rather than being stopped).
+     * ([failure]: it failed, with this error, rather than being stopped); [place]: where a saved file went, as the
+     * folder is named (ExportPlace.labelOf) – null: not known.
      */
-    data class Notice(val name: String, val saved: Boolean, val failure: String? = null)
+    data class Notice(val name: String, val saved: Boolean, val failure: String? = null, val place: String? = null)
 
     /** Set when the last export ended unseen (cut off with the process, ended with no screen); shown once by the editor. */
     var notice by androidx.compose.runtime.mutableStateOf<Notice?>(null)
+
+    /**
+     * An export that ended with no screen watching: [notice], and in the preferences too, so that the next start says
+     * it if the process goes before a screen has ([interrupted] reads it back once). It was in memory only: a failure
+     * at the end of an export left unattended was lost with the process (A15-F34).
+     */
+    fun keep(c: Context, n: Notice) {
+        notice = n
+        prefs(c).edit().putString("notice", n.name).putBoolean("noticeSaved", n.saved).putString("noticeInstall", installId(c))
+            .apply { if (n.failure != null) putString("noticeFailure", n.failure) else remove("noticeFailure") }
+            .apply { if (n.place != null) putString("noticePlace", n.place) else remove("noticePlace") }.commit()
+    }
+
+    /** The notice has been read: gone, from the preferences too. */
+    fun dismiss(c: Context) {
+        notice = null
+        prefs(c).edit().remove("notice").remove("noticeSaved").remove("noticeFailure").remove("noticePlace").remove("noticeInstall").commit()
+    }
 
     /** The export's entries in Movies (MediaStore; tests put in their own). */
     interface Entries {
@@ -156,6 +175,27 @@ object ExportGuard {
     internal var entries: Entries = MediaStoreEntries
 
     private fun prefs(c: Context) = c.getSharedPreferences("export_guard", Context.MODE_PRIVATE)
+
+    /**
+     * This installation's own id, kept where no backup or transfer reaches ([Context.getNoBackupFilesDir]): an export's
+     * marks carry it, and marks of another installation (a backup an older Klipp let the system restore, a copy tool)
+     * are never taken for this one's job – nor is an entry they name deleted (the alpha.15 review's F10).
+     */
+    internal fun installId(c: Context): String = synchronized(this) {
+        val f = java.io.File(c.noBackupFilesDir, "install_id")
+        f.takeIf { it.length() > 0 }?.readText()?.trim()?.takeIf { it.isNotEmpty() }
+            ?: java.util.UUID.randomUUID().toString().also { id -> runCatching { f.parentFile?.mkdirs(); f.writeText(id) } }
+    }
+
+    /**
+     * Whether marks stamped [install] (null: made before marks were stamped) and begun at [since] (ms) are this
+     * installation's: its own id, or unstamped and not older than the app's install.
+     */
+    private fun ours(c: Context, install: String?, since: Long?): Boolean {
+        if (install != null) return install == installId(c)
+        val installed = runCatching { c.packageManager.getPackageInfo(c.packageName, 0).firstInstallTime }.getOrDefault(0L)
+        return since == null || since >= installed
+    }
 
     private var checked = false
 
@@ -181,7 +221,7 @@ object ExportGuard {
     /** The job has begun (in the foreground): marked before any work. */
     fun begin(c: Context, name: String) {
         marked = name
-        prefs(c).edit().putString("running", name).putLong("since", System.currentTimeMillis()).remove("file").remove("published").commit()
+        prefs(c).edit().putString("running", name).putLong("since", System.currentTimeMillis()).putString("install", installId(c)).remove("file").remove("published").commit()
     }
 
     /** The export's entry in Movies was made (pending, nothing written yet): recorded first, so a death leaves no trace. */
@@ -197,21 +237,28 @@ object ExportGuard {
     /** Whether this export's file has been published (whole, in Movies). */
     fun isPublished(c: Context) = prefs(c).getBoolean("published", false)
 
+    /** The export's file (its entry in Movies or its document in the chosen folder), once it is being written. */
+    fun file(c: Context): Uri? = prefs(c).getString("file", null)?.let(Uri::parse)
+
     /** The job has ended (its end decided): the marks go. */
     fun end(c: Context) {
         marked = null
-        prefs(c).edit().remove("running").remove("since").remove("file").remove("published").commit()
+        prefs(c).edit().remove("running").remove("since").remove("install").remove("file").remove("published").commit()
     }
 
     /**
      * At start (a new process: nothing can be running): the export that ended with the old process, or null. Saved if
      * its file was published (also when the process died right after publishing, before it was noted); otherwise
-     * interrupted, and its pending entry removed. Clears the marks and removes the temporary files an export or a
-     * package leaves in the cache.
+     * interrupted, and its pending entry removed. Else the notice of one that ended unseen and was never shown ([keep]),
+     * once. Clears the marks and removes the temporary files an export or a package leaves in the cache.
      */
     fun interrupted(c: Context): Notice? {
         val p = prefs(c)
-        val name = p.getString("running", null)
+        val kept = p.getString("notice", null)?.takeIf { ours(c, p.getString("noticeInstall", null), null) }
+            ?.let { Notice(it, p.getBoolean("noticeSaved", false), p.getString("noticeFailure", null), p.getString("noticePlace", null)) }
+        p.edit().remove("notice").remove("noticeSaved").remove("noticeFailure").remove("noticePlace").remove("noticeInstall").apply()
+        // (another installation's marks: dropped, nothing they name touched)
+        val name = p.getString("running", null)?.takeIf { ours(c, p.getString("install", null), if (p.contains("since")) p.getLong("since", 0L) else null) }
         val file = p.getString("file", null)?.let { Uri.parse(it) }
         var saved = p.getBoolean("published", false)
         if (name != null && !saved && file != null) {
@@ -221,10 +268,11 @@ object ExportGuard {
                 null -> Unit
             }
         }
-        p.edit().remove("running").remove("since").remove("file").remove("published").apply()
+        p.edit().remove("running").remove("since").remove("install").remove("file").remove("published").apply()
         c.cacheDir.listFiles { f -> (f.name.startsWith("export_") && f.name.endsWith(".mp4")) || (f.name.startsWith("package_") && f.name.endsWith(".klipp")) }
             ?.forEach { runCatching { it.delete() } }
-        return name?.let { Notice(it, saved) }
+        // (where a saved file went, from its own address: the place chosen may have changed since)
+        return name?.let { Notice(it, saved, place = if (saved) ExportPlace.labelOf(c, file) else null) } ?: kept
     }
 
     /**

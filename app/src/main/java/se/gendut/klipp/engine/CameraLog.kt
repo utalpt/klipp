@@ -48,6 +48,19 @@ object CameraLog {
         meta.entries.firstOrNull { it.key.lowercase().endsWith("customgamma") }?.value?.lowercase()?.let { v ->
             if ("apple" in v && "log" in v) return if ("wide-gamut" in v) OpenDrt.Input.APPLE2 else OpenDrt.Input.APPLE
         }
+        // Klipp Lab: Rawr's video names its log in its own QuickTime keys - com.rawr.transfer and com.rawr.color-gamut,
+        // with Rawr's labels ("Sony S-Log3" / "Sony S-Gamut3.Cine", "ARRI LogC3 · EI 800" / "ARRI Wide Gamut 3",
+        // "Panasonic V-Log", "DaVinci Intermediate" / "DaVinci Wide Gamut"). FUJIFILM F-Log2 C (F-Gamut C) has no matching
+        // input here and stays untagged; HLG / PQ are tagged as HDR, not log.
+        meta.entries.firstOrNull { it.key.lowercase() == "com.rawr.transfer" }?.value?.lowercase()?.let { t ->
+            val g = meta.entries.firstOrNull { it.key.lowercase() == "com.rawr.color-gamut" }?.value?.lowercase().orEmpty()
+            when {
+                "s-log3" in t -> return if ("gamut3.cine" in g || g.isEmpty()) OpenDrt.Input.SLOG3 else if ("gamut3" in g) OpenDrt.Input.SLOG3SG else null
+                "logc3" in t -> return OpenDrt.Input.LOGC3
+                "v-log" in t -> return OpenDrt.Input.VLOG
+                "davinci intermediate" in t -> return OpenDrt.Input.DI
+            }
+        }
         meta.entries.firstOrNull { it.key.lowercase().endsWith("colorgammasxs") }?.let { e ->
             when (norm(e.value)) {
                 "dlog" -> return OpenDrt.Input.DLOG

@@ -3,7 +3,11 @@ package se.gendut.klipp
 import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.annotation.OptIn
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.padding
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
@@ -63,8 +67,16 @@ fun UpperLayers(
     gradesKey: Any? = null,
     /** Titles and captions too (false: drawn by [ProgramTitles], outside the look drawn over the whole picture). */
     titles: Boolean = true,
+    /** The edit point layer's look: the bottom layer's next clip, so the main player's (see LookOrder.handoffLook). */
+    handoffLook: se.gendut.klipp.engine.Look = look,
+    /**
+     * Upper layers only from their pre-rendered composite (LookPath.RENDERED, A15-F32): where one isn't rendered yet the
+     * upper layers are left out and the monitor says so.
+     */
+    stackOnlyRendered: Boolean = false,
 ) {
-    val plan = rememberPreviewPlan(controller, state, gradeOf, gradesKey) ?: return
+    val planned = rememberPreviewPlanAndWait(controller, state, gradeOf, gradesKey, stackOnlyRendered)
+    val plan = planned.first ?: return
     // diagnostics (CutTrace): the main player's reported position at every display frame while playing
     if (TRACE.on && main != null) LaunchedEffect(main) {
         while (true) {
@@ -102,13 +114,39 @@ fun UpperLayers(
             }
         }
         // (diagnostics mode 1: the main player alone, see CutTrace)
-        if (handoff != null && se.gendut.klipp.engine.CutTrace.mode != 1) key("klippbyten") { LayerVideo(handoff, plan, controller, state, main, gradeOf, look, handoff = true) }
+        if (handoff != null && se.gendut.klipp.engine.CutTrace.mode != 1) key("klippbyten") { LayerVideo(handoff, plan, controller, state, main, gradeOf, handoffLook, handoff = true) }
         // back-to-back segments (a dissolve's two halves, clips next to each other in an upper track): two players
         // taking turns, see Alternate
         for (layer in uppers) for (part in Alternate.split(layer)) key(part.name) { LayerVideo(part, plan, controller, state, main, gradeOf, look, planName = layer.name) }
         // the project's matte over the pictures, under the titles and captions (as the export draws it)
         if (titles) MatteOverlay(state)
         if (titles && (plan.overlays.isNotEmpty() || PictureOverlays.any(controller, plan))) OverlayText(plan, state, controller)
+        if (stackOnlyRendered && planned.second.isNotEmpty()) StackWaitNote(planned.second, state)
+    }
+}
+
+/**
+ * Said on the monitor while the playhead is in a stretch whose upper layers wait for their render (LookPath.RENDERED):
+ * the picture there is the bottom layer alone until then – the look goes over the composed layers, as in the export,
+ * and is never put on each layer instead.
+ */
+@Composable
+internal fun StackWaitNote(waiting: List<ClosedFloatingPointRange<Double>>, state: EditorState) {
+    val show by remember(waiting) {
+        androidx.compose.runtime.derivedStateOf { val t = state.playhead.toDouble(); waiting.any { t >= it.start - 1e-6 && t < it.endInclusive - 1e-6 } }
+    }
+    if (!show) return
+    // (the render failed: said – the layers won't show here until something changes and it is tried again)
+    val failed = se.gendut.klipp.engine.RenderCache.failure
+    Box(Modifier.fillMaxSize().testTag(if (failed != null) "stackFailed" else "stackWait"), contentAlignment = Alignment.TopCenter) {
+        androidx.compose.material3.Text(
+            if (failed != null) androidx.compose.ui.res.stringResource(R.string.upperlayers_render_failed, failed)
+            else androidx.compose.ui.res.stringResource(R.string.upperlayers_wait_render),
+            color = androidx.compose.ui.graphics.Color.White, fontSize = 11.sp,
+            modifier = Modifier.padding(6.dp)
+                .background(androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.65f), androidx.compose.foundation.shape.RoundedCornerShape(8.dp))
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+        )
     }
 }
 
@@ -119,7 +157,17 @@ fun UpperLayers(
  * swapped in as in the main player (there the layers draw nothing – the file already has it all).
  */
 @Composable
-fun rememberPreviewPlan(controller: ProjectController, state: EditorState, gradeOf: (Long) -> se.gendut.klipp.engine.ClipGrade?, gradesKey: Any?): LayerPlan? {
+fun rememberPreviewPlan(controller: ProjectController, state: EditorState, gradeOf: (Long) -> se.gendut.klipp.engine.ClipGrade?, gradesKey: Any?): LayerPlan? =
+    rememberPreviewPlanAndWait(controller, state, gradeOf, gradesKey, false).first
+
+/**
+ * [rememberPreviewPlan], with [stackOnlyRendered] (LookPath.RENDERED, A15-F32) its upper layers only from their render;
+ * second: the stretches whose upper layers still wait for it.
+ */
+@Composable
+fun rememberPreviewPlanAndWait(
+    controller: ProjectController, state: EditorState, gradeOf: (Long) -> se.gendut.klipp.engine.ClipGrade?, gradesKey: Any?, stackOnlyRendered: Boolean,
+): Pair<LayerPlan?, List<ClosedFloatingPointRange<Double>>> {
     val snap = controller.snapshot
     // a finished proxy gives the chunks rendered from it other keys: taken in once playback has stopped, when the main
     // player takes it in too (RealMode refreshes on the proxies only while paused) – during playback the two would
@@ -128,13 +176,17 @@ fun rememberPreviewPlan(controller: ProjectController, state: EditorState, grade
     LaunchedEffect(Unit) {
         snapshotFlow { se.gendut.klipp.engine.Proxies.revision to state.playing }.collect { (r, playing) -> if (!playing) proxyRev = r }
     }
-    return remember(controller.revision, snap, se.gendut.klipp.engine.Reversals.revision, se.gendut.klipp.engine.RenderCache.revision, se.gendut.klipp.engine.FrameSnap.revision, proxyRev, gradesKey) {
+    return remember(controller.revision, snap, se.gendut.klipp.engine.Reversals.revision, se.gendut.klipp.engine.RenderCache.revision, se.gendut.klipp.engine.FrameSnap.revision, proxyRev, gradesKey, stackOnlyRendered) {
         runCatching {
             se.gendut.klipp.engine.CompositionBuilder.previewPlan(snap, controller::uriOf)?.let { p ->
                 val chunks = se.gendut.klipp.engine.RenderCache.chunks(p, gradeOf, controller::uriOf, snap.fps, se.gendut.klipp.engine.VideoPipeline.renderShortFor(p.width, p.height))
-                se.gendut.klipp.engine.CompositionBuilder.playPlan(snap, controller::uriOf, chunks)
+                // (as CompositionBuilder.playPlan: the timeline with its transitions as cuts, the ready chunks in their place)
+                val cuts = se.gendut.klipp.engine.CompositionBuilder.previewPlan(snap, controller::uriOf, transitions = false) ?: return@let null
+                val windows = se.gendut.klipp.engine.RenderCache.transitionWindows(snap)
+                se.gendut.klipp.engine.RenderCache.playPlan(cuts, chunks, windows, snap.fps, stackOnlyRendered = stackOnlyRendered) to
+                    (if (stackOnlyRendered) se.gendut.klipp.engine.RenderCache.waitingStacks(cuts, chunks, windows, snap.fps) else emptyList())
             }
-        }.getOrNull()
+        }.getOrNull() ?: (null to emptyList())
     }
 }
 
@@ -754,7 +806,9 @@ private fun LayerVideo(
         repaintLayer()
     }
     val density = LocalDensity.current
-    val blurShader = remember { if (android.os.Build.VERSION.SDK_INT >= 33) android.graphics.RuntimeShader(TRANSITION_BLUR) else null }
+    // (held as Any: a value typed RuntimeShader – an Android 13 class – was type-checked even when null, and Android 10
+    // looks the class up before the null check: the layer crashed the app as soon as two video tracks overlapped)
+    val blurShader: Any? = remember { if (android.os.Build.VERSION.SDK_INT >= 33) TransitionBlurApi33.shader() else null }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val boxW = constraints.maxWidth.toFloat()
         val boxH = constraints.maxHeight.toFloat()
@@ -793,7 +847,7 @@ private fun LayerVideo(
                         val m = g.mask
                         if (m != null) { shape = TransitionMaskShape(m, boxW, boxH); clip = true } else clip = false
                         if ((shaded || g.blurX > 0f || g.blurZoom > 0f) && blurShader != null && android.os.Build.VERSION.SDK_INT >= 33)
-                            renderEffect = transitionBlur(blurShader, size.width, size.height, g.blurX, g.blurZoom, if (shaded) g.dx else 0f, g.mirror, g.soft)
+                            renderEffect = transitionBlur(blurShader as android.graphics.RuntimeShader, size.width, size.height, g.blurX, g.blurZoom, if (shaded) g.dx else 0f, g.mirror, g.soft)
                     } else clip = false
                 }
         ) {
@@ -1498,6 +1552,12 @@ half4 main(float2 p0) {
   return sum;
 }
 """
+
+/** The transition blur's shader, made only on Android 13 and later (no RuntimeShader in code older phones run). */
+@androidx.annotation.RequiresApi(33)
+private object TransitionBlurApi33 {
+    fun shader(): Any = android.graphics.RuntimeShader(TRANSITION_BLUR)
+}
 
 @androidx.annotation.RequiresApi(33)
 private fun transitionBlur(shader: android.graphics.RuntimeShader, w: Float, h: Float, blurX: Float, blurZoom: Float, dx: Float, mirror: Boolean, soft: Float): androidx.compose.ui.graphics.RenderEffect {

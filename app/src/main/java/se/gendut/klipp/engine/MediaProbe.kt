@@ -5,6 +5,7 @@ import android.media.MediaFormat
 import android.net.Uri
 import androidx.media3.inspector.MediaExtractorCompat
 import java.util.concurrent.ConcurrentHashMap
+import se.gendut.klipp.engine.QtMeta.setSource
 
 /**
  * File durations and start times according to Media3 – the same file reader that playback and export use.
@@ -54,14 +55,19 @@ object MediaProbe {
         synchronized(locks.computeIfAbsent(key) { Any() }) {
             cache[key]?.let { return it }
             if (failed[key]?.let { android.os.SystemClock.elapsedRealtime() - it < RETRY_MS } == true) return null
+            // (the source's generation when the read began: a read of a file replaced meanwhile isn't kept – F08)
+            val gen = SourceIds.gen(uri)
             val info = runCatching { reader(context, uri) }.getOrNull()
-            if (info != null) { cache[key] = info; failed.remove(key) } else failed[key] = android.os.SystemClock.elapsedRealtime()
+            if (info != null && SourceIds.gen(uri) == gen) { cache[key] = info; failed.remove(key) } else if (info == null) failed[key] = android.os.SystemClock.elapsedRealtime()
             return info
         }
     }
 
     /** The file is linked anew (relinked, found again, imported): a read that failed before is tried again at once. */
     fun forget(uri: Uri) { failed.remove(uri.toString()) }
+
+    /** [uri]'s content changed ([SourceIds], F08): what was probed of it is the old file's. */
+    fun sourceChanged(uri: Uri) { cache.remove(uri.toString()); failed.remove(uri.toString()) }
 
     /**
      * The files of [media] that need a probe and that no probe is reading yet: the file or its proxy not probed, and
@@ -123,7 +129,7 @@ object MediaProbe {
     private fun measuredRate(context: Context, uri: Uri): Double? = runCatching {
         val ex = android.media.MediaExtractor()
         try {
-            ex.setDataSource(context, uri, null)
+            ex.setSource(context, uri)
             val track = (0 until ex.trackCount).firstOrNull { ex.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true } ?: return@runCatching null
             ex.selectTrack(track)
             val times = ArrayList<Long>()

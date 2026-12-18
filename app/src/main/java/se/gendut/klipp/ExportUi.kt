@@ -81,10 +81,12 @@ fun ExportOptions(
      * project"), so Mono shows as chosen and Stereo can't be picked. The settings themselves are left as they are.
      */
     projectMono: Boolean = false,
+    /** [hdrBlocked] is because the timeline has a freeze frame or a picture (not a grade, see ExportPlan.Kind.HDR_STILLS). */
+    hdrStills: Boolean = false,
     onChange: (ExportSettings) -> Unit,
 ) {
     // the same plan the export itself follows: what is made, what is refused, what to know
-    fun planOf(x: ExportSettings) = se.gendut.klipp.engine.ExportPlan.resolve(x, seqW, seqH, projectFps, hdrPossible, anyTenBit, hdrBlocked != null, caps, hlgReady)
+    fun planOf(x: ExportSettings) = se.gendut.klipp.engine.ExportPlan.resolve(x, seqW, seqH, projectFps, hdrPossible, anyTenBit, hdrBlocked != null && !hdrStills, caps, hlgReady, stills = hdrStills)
     val plan = planOf(s)
     val (ow, oh) = s.outputSize(seqW, seqH)
     val outFps = s.outputFps(projectFps)
@@ -277,15 +279,8 @@ fun ExportOptions(
         Note("Clips whose grade ends in a LUT (log → Rec.709) or another SDR look go into the HLG / Dolby Vision file converted after BT.2408: SDR white at 203 cd/m² (75 % HLG). The file is HDR and mixes with OpenDRT clips, but those clips keep SDR highlights – for real HDR highlights, end the grade in OpenDRT.")
     }
     if (plan.hlg && hlgSdrNote != null) Note(hlgSdrNote)
-    // either HDR file as Dolby Vision 8.4, on phones with a Dolby Vision encoder (the same HLG underneath)
-    if ((plan.hdr || plan.hlg) && se.gendut.klipp.engine.EncoderCaps.dolbyVisionSupported) {
-        SectionLabel(stringResource(R.string.exportui_hdr_format))
-        Chips {
-            Choice(stringResource(R.string.exportui_hdr_format_hevc), !plan.effective.dolby, true, "exp:hevcHdr") { onChange(s.copy(dolby = false)) }
-            Choice(stringResource(R.string.exportui_hdr_format_dv), plan.effective.dolby, true, "exp:dv") { onChange(s.copy(dolby = true)) }
-        }
-        if (plan.effective.dolby) Note(stringResource(R.string.exportui_note_dv))
-    }
+    // Klipp Lab: no "HDR format: HEVC / Dolby Vision 8.4" row (Klipp's, since 0.23.0-alpha.15, after Klipp Lab's Dolby
+    // Vision) - the same choice is made above with Dolby Vision · keep HDR and Dolby Vision · OpenDRT, each with its note
 
         }
         else -> {
@@ -333,6 +328,8 @@ fun ExportDialog(
     hlgSdrNote: String? = null,
     /** The project is Mono (see [ExportOptions]). */
     projectMono: Boolean = false,
+    /** HDR is blocked by a freeze frame or a picture (see [ExportOptions]). */
+    hdrStills: Boolean = false,
     onDismiss: () -> Unit,
     /** Simple mode's *Save and share*: the same export, then the phone's share sheet for the file (null: not offered). */
     onShare: ((ExportSettings, String) -> Unit)? = null,
@@ -342,7 +339,7 @@ fun ExportDialog(
     var s by remember { mutableStateOf(initial) }
     var name by remember { mutableStateOf(defaultName) }
     val hlgNow = hlgReady || (s.sdrHlg && hlgSdrOk)
-    val plan = se.gendut.klipp.engine.ExportPlan.resolve(s, seqW, seqH, projectFps, hdrPossible, anyTenBit, hdrBlocked != null, caps, hlgNow)
+    val plan = se.gendut.klipp.engine.ExportPlan.resolve(s, seqW, seqH, projectFps, hdrPossible, anyTenBit, hdrBlocked != null && !hdrStills, caps, hlgNow, stills = hdrStills)
     val ow = plan.width
     val oh = plan.height
     // the estimate and the summary are for what is actually made (the codec may have been swapped)
@@ -372,7 +369,18 @@ fun ExportDialog(
                             if (s.exportDate) 1 else 0, { s = s.copy(exportDate = it == 1) },
                             Modifier.weight(1f), height = 40.dp, tag = { if (it == 0) "exp:dateFirst" else "exp:dateNow" })
                     }
-                    ExportOptions(s, seqW, seqH, projectFps, hdrPossible, hdrBlocked, anyTenBit, caps, seconds, hlgNow, if (hlgNow) null else hlgWhyNot, sdrHlgChoice = !hlgReady && hlgSdrOk, hlgSdrNote = hlgSdrNote, projectMono = projectMono) { s = it }
+                    // the sources: copied and verified first (a file changed while the export runs can't reach it), or
+                    // read in place (no room for copies – said what that can't see)
+                    if (!simple) Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                        Text(stringResource(R.string.exportui_sources), color = K.OnSurfaceVar, fontSize = 13.sp)
+                        ConnectedToggleGroup(listOf(stringResource(R.string.exportui_sources_copy), stringResource(R.string.exportui_sources_direct)),
+                            if (s.copySources) 0 else 1, { s = s.copy(copySources = it == 0) },
+                            Modifier.weight(1f), height = 40.dp, tag = { if (it == 0) "exp:srcCopy" else "exp:srcDirect" })
+                    }
+                    if (!simple && !s.copySources) Text(stringResource(R.string.exportui_sources_direct_note), color = K.OnSurfaceVar, fontSize = 12.sp,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp).testTag("exp:srcDirectNote"))
+                    ExportOptions(s, seqW, seqH, projectFps, hdrPossible, hdrBlocked, anyTenBit, caps, seconds, hlgNow, if (hlgNow) null else hlgWhyNot, sdrHlgChoice = !hlgReady && hlgSdrOk, hlgSdrNote = hlgSdrNote, projectMono = projectMono, hdrStills = hdrStills) { s = it }
                 }
                 Text(
                     "${ow}×$oh · ${stringResource(R.string.exportui_fps_value, fpsLabel(plan.fps))} · ${codecName(plan.effective.codec)}" +
@@ -430,6 +438,7 @@ fun exportIssueText(i: se.gendut.klipp.engine.ExportPlan.Issue, plan: se.gendut.
         se.gendut.klipp.engine.ExportPlan.Kind.TEN_BIT_NONE -> Str.t(R.string.exportplan_ten_none)
         se.gendut.klipp.engine.ExportPlan.Kind.HDR_TO_SDR -> Str.t(R.string.exportplan_hdr_sdr)
         se.gendut.klipp.engine.ExportPlan.Kind.HDR_GRADED -> Str.t(R.string.app_hdr_blocked)
+        se.gendut.klipp.engine.ExportPlan.Kind.HDR_STILLS -> Str.t(R.string.app_hdr_blocked_stills)
         se.gendut.klipp.engine.ExportPlan.Kind.HLG_NOT_READY -> Str.t(R.string.exportplan_hlg_not_ready)
         se.gendut.klipp.engine.ExportPlan.Kind.DV_NONE -> Str.t(R.string.exportplan_dv_none)
     }

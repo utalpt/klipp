@@ -292,4 +292,5 @@
     <string name="craw_quality_high">High – bigger files</string>
     <string name="colortools_film_input_differs">The clip is recorded in %1$s: the film should read it the same way (Input color space), or it comes out flat and pale.</string>
     <string name="film_card_preview">Preview</string>
+    <string name="colortools_analysis_source_replaced">The clip\'s file was replaced, so its analysis was removed. Your settings are kept – analyse the clip again to use them.</string>
 </resources>

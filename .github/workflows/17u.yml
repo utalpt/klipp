@@ -99,6 +99,42 @@ jobs:
         run: |
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865"
           tools/ffmpeg/build.sh
+      # Klipp's MediaPipe (face following, Follow person: third_party/mediapipe/out/mediapipe-tasks-klipp.aar, not in the
+      # repository; since Klipp 0.23.0-alpha.16), as Klipp's own build.yml makes it: built from MediaPipe's public tag by
+      # tools/mediapipe/build.sh (Bazel, NDK r28c; ~25-60 min the first time). Built again only when tools/mediapipe
+      # changes - cached on GitHub's runners; on the self-hosted runner the AAR stays in the kept checkout, with the hash
+      # of what it was built from beside it
+      - uses: actions/cache@v4
+        id: mediapipe
+        if: vars.RUNNER != 'self-hosted'
+        with:
+          path: third_party/mediapipe/out
+          key: mediapipe-out-${{ runner.os }}-${{ hashFiles('tools/mediapipe/**', '!tools/mediapipe/**/*.md') }}
+      - uses: actions/cache@v4
+        if: vars.RUNNER != 'self-hosted' && steps.mediapipe.outputs.cache-hit != 'true'
+        with:
+          path: third_party/mediapipe/work/repocache
+          key: mediapipe-repocache-${{ hashFiles('tools/mediapipe/build.sh', 'tools/mediapipe/patches/**', 'tools/mediapipe/MODULE.bazel.lock') }}
+      - name: Build MediaPipe
+        if: steps.mediapipe.outputs.cache-hit != 'true'
+        env:
+          MP_HASH: ${{ hashFiles('tools/mediapipe/**', '!tools/mediapipe/**/*.md') }}
+        run: |
+          AAR=third_party/mediapipe/out/mediapipe-tasks-klipp.aar
+          if [ -f "$AAR" ] && [ "$(cat third_party/mediapipe/out/.built-from 2>/dev/null)" = "$MP_HASH" ]; then
+            echo "MediaPipe AAR up to date"; touch "$AAR"; exit 0
+          fi
+          sdkmanager --install "ndk;28.2.13676358" "platforms;android-36" "build-tools;37.0.0"
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+          # (the module lock was made on macOS: module extensions may resolve differently on Linux)
+          KLIPP_MP_LOCKFILE=update KLIPP_MP_JOBS=$(nproc) tools/mediapipe/build.sh
+          echo "$MP_HASH" > third_party/mediapipe/out/.built-from
+          # (GitHub's runners: the work folder goes - Bazel leaves its files read-only; the self-hosted runner keeps it for
+          # the next build)
+          if [ "$RUNNER_ENVIRONMENT" = "github-hosted" ]; then
+            chmod -R u+w third_party/mediapipe/work/bazel third_party/mediapipe/work/src 2>/dev/null || true
+            rm -rf third_party/mediapipe/work/bazel third_party/mediapipe/work/src
+          fi
       # Gradle's dependencies, wrapper and build cache are kept between runs - written by every branch's runs, test
       # branches included (by default only the default branch writes, so each test build started from an old cache)
       - uses: gradle/actions/setup-gradle@v5

@@ -1607,6 +1607,8 @@ fn offline_run(chain: Value, x: &[f32]) -> Vec<f32> {
 /// At another rate than the model's (44.1 kHz) the rendered noise reduction uses Klipp's own cleaning.
 fn offline_run_at(chain: Value, x: &[f32], rate: u32) -> Vec<f32> {
     let mut fx = offline::Offline::new(&chain, rate, 2).unwrap();
+    // (as render_raw: the range's peak first)
+    fx.headroom(x.iter().fold(0f32, |m, v| m.max(v.abs())));
     for b in x.chunks(5000 * 2) {
         fx.learn(b);
     }
@@ -1658,15 +1660,68 @@ fn rendered_file_is_a_wav_of_the_same_length() {
     std::fs::create_dir_all(&dir).unwrap();
     let raw = dir.join("in.raw");
     let x = hiss(48_000, 0.1, 9);
-    std::fs::write(&raw, x.iter().flat_map(|v| ((v * 32767.0) as i16).to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    std::fs::write(&raw, x.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
     let out = dir.join("out.wav");
     let chain = json!([{"i": 0, "id": "speech_enhance", "on": true, "p": {}}]);
     offline::render_raw(&chain, raw.to_str().unwrap(), 48_000, 2, out.to_str().unwrap(), 7).unwrap();
     let w = std::fs::read(&out).unwrap();
     assert_eq!(&w[0..4], b"RIFF");
-    assert_eq!(w.len() - 44, x.len() * 2);
+    // a float WAV: 32-bit samples, format 3
+    assert_eq!(u16::from_le_bytes([w[20], w[21]]), 3);
+    assert_eq!(w.len() - 44, x.len() * 4);
     assert_eq!(offline::progress_of(7), 1.0);
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Reads a float WAV `render_raw` wrote (44-byte header, f32 samples).
+fn read_float_wav(p: &std::path::Path) -> Vec<f32> {
+    let w = std::fs::read(p).unwrap();
+    assert_eq!(u16::from_le_bytes([w[20], w[21]]), 3, "a float WAV");
+    w[44..].chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
+}
+
+/// The alpha.15 review's F14: the rendered effects keep the sound's headroom – a 5.1 fold's correlated channels go past
+/// full scale (a row of 1 + 0.71 + 0.71), and the raw input, the effects and the file kept 16 bits: clipped before any
+/// later volume could lower it. Read as float, written as float: a later −8 dB gives the waveform back undistorted.
+#[test]
+fn rendered_effects_keep_values_past_full_scale() {
+    let dir = std::env::temp_dir().join(format!("klipp_afx_hr_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let raw = dir.join("in.raw");
+    // a 440 Hz tone at 2.2 (past full scale), both channels
+    let x: Vec<f32> = (0..48_000 * 2).map(|i| 2.2 * ((i / 2) as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin()).collect();
+    std::fs::write(&raw, x.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    let out = dir.join("out.wav");
+    // an effect that leaves the level as it is (a flat EQ)
+    let chain = json!([{"i": 0, "id": "parametric_eq", "on": true, "p": {}}]);
+    offline::render_raw(&chain, raw.to_str().unwrap(), 48_000, 2, out.to_str().unwrap(), 8).unwrap();
+    let y = read_float_wav(&out);
+    assert_eq!(y.len(), x.len());
+    let peak = y[4800..].iter().fold(0f32, |m, v| m.max(v.abs()));
+    assert!(peak > 2.0, "the peak past full scale is kept: {peak}");
+    // turned down by 8 dB afterwards: no flat tops – the tone's own shape (its peak and rms ratio ≈ √2)
+    let low: Vec<f32> = y[4800..].iter().map(|v| v * 0.398).collect();
+    let crest = low.iter().fold(0f32, |m, v| m.max(v.abs())) / 10f32.powf(rms_db(&low) / 20.0);
+    assert!((crest - std::f32::consts::SQRT_2).abs() < 0.05, "a sine's crest factor, not a clipped one: {crest}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// F14: the noise reduction's model gets its input within full scale – a range whose peak is past it is scaled down by
+/// its peak going in and up by it coming out, exactly (the model is never fed sound it wasn't made for, and nothing is
+/// clipped).
+#[test]
+fn noise_reduction_takes_loud_input_scaled_and_gives_it_back() {
+    let chain = json!([{"i": 0, "id": "denoise", "on": true, "p": {"amount": 40.0}}]);
+    // hiss and a tone, peak 1.8
+    let x: Vec<f32> = hiss(48_000, 0.3, 11).iter().enumerate()
+        .map(|(i, h)| h + 1.5 * ((i / 2) as f32 * 300.0 * std::f32::consts::TAU / 48_000.0).sin()).collect();
+    let peak = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+    assert!(peak > 1.5);
+    let loud = offline_run(chain.clone(), &x);
+    let within: Vec<f32> = x.iter().map(|v| v * (1.0 / peak)).collect();
+    let scaled = offline_run(chain, &within);
+    let worst = loud.iter().zip(&scaled).map(|(a, b)| (a - b * peak).abs()).fold(0f32, f32::max);
+    assert!(worst < 1e-4, "loud = peak × (loud / peak): off by {worst}");
 }
 
 /// Scale-invariant SDR (dB) of the first channel of `est` against `clean`.
@@ -1770,6 +1825,44 @@ fn deleting_second_stream_sounds_needs_plain_delete() {
     assert_eq!(count(&b), vec![1, 1, 1, 1], "a refused ripple changes nothing");
     ok(&mut b, "edit.clear", json!({"clips": ids}));
     assert_eq!(count(&b), vec![1, 1, 0, 0], "the plain delete takes just the two sounds");
+}
+
+/// [path]'s copy with its [n]th sound track's sample entry (counted from 0, in file order) renamed to [fourcc]: an
+/// iPhone 16's spatial audio track is an 'apac' entry beside the stereo AAC one (#20) – no reader here knows it.
+fn with_audio_entry_renamed(path: &str, n: usize, fourcc: &[u8; 4]) -> std::path::PathBuf {
+    let mut bytes = std::fs::read(path).unwrap();
+    // a sound track's 'stsd': version and flags, entry count, then its first entry – size(4) and fourcc ('mp4a')
+    let at: Vec<usize> = bytes.windows(4).enumerate().filter(|(i, w)| *w == b"stsd" && bytes.get(i + 16..i + 20) == Some(b"mp4a")).map(|(i, _)| i + 16).collect();
+    let i = *at.get(n).expect("the file has that many AAC sound tracks");
+    bytes[i..i + 4].copy_from_slice(fourcc);
+    let out = std::env::temp_dir().join(format!("klipp-{}-{}.mov", String::from_utf8_lossy(fourcc), std::process::id()));
+    std::fs::write(&out, bytes).unwrap();
+    out
+}
+
+#[test]
+fn a_second_sound_stream_no_reader_knows_gets_no_clip() {
+    let f = with_audio_entry_renamed(&media("three.mov"), 1, b"apac");
+    let mut b = Bridge::new();
+    ok(&mut b, "file.import", json!({"paths": [f.to_string_lossy()]}));
+    let snap: Value = serde_json::from_str(&b.snapshot()).unwrap();
+    assert_eq!(snap["media"][0]["audioCodec"], "AAC", "{}", snap["media"]);
+    ok(&mut b, "file.newSequence", json!({"width": 1280, "height": 720, "fps": 25.0}));
+    ok(&mut b, "source.open", json!({"item": 1}));
+    ok(&mut b, "source.insert", json!({}));
+    let snap: Value = serde_json::from_str(&b.snapshot()).unwrap();
+    let audio = snap["sequence"]["audio"].as_array().unwrap();
+    let placed: Vec<(usize, u64)> = audio.iter().enumerate()
+        .flat_map(|(t, tr)| tr["clips"].as_array().cloned().unwrap_or_default().into_iter().map(move |c| (t, c["audioStream"].as_u64().unwrap_or(0))))
+        .collect();
+    // streams 0 and 2 (both AAC) on the first two tracks; stream 1 (apac) nowhere, and no empty track for it
+    assert_eq!(placed, vec![(0, 0), (1, 2)], "{}", snap["sequence"]["audio"]);
+    // a new sequence from the clip makes tracks for the two sounds only
+    ok(&mut b, "file.newSequenceFromClip", json!({"items": [1]}));
+    let snap: Value = serde_json::from_str(&b.snapshot()).unwrap();
+    let audio = snap["sequence"]["audio"].as_array().unwrap();
+    assert_eq!(audio.iter().filter(|t| !t["clips"].as_array().unwrap().is_empty()).count(), 2, "{}", snap["sequence"]["audio"]);
+    let _ = std::fs::remove_file(f);
 }
 
 // ---------------------------------------------------------------- F68: continuous chains (engine/mix's native adapter)
@@ -2013,4 +2106,137 @@ fn f68_a_continuous_chain_has_every_effect_or_none() {
     }
     // (the old chains still skip what they can't play)
     assert!(audio::FxChain::from_json(&json!([{"i": 0, "id": "delay", "on": true, "p": {}}, {"i": 1, "id": "no_such_effect", "on": true, "p": {}}])).is_some());
+}
+
+/// Counts what the current thread has allocated (live and peak), for memory tests; other threads' allocations don't count.
+mod alloc_peak {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+    pub struct Counting;
+    thread_local! {
+        static LIVE: Cell<isize> = const { Cell::new(0) };
+        static PEAK: Cell<isize> = const { Cell::new(0) };
+    }
+    fn add(d: isize) {
+        let _ = LIVE.try_with(|c| {
+            let v = c.get() + d;
+            c.set(v);
+            let _ = PEAK.try_with(|p| if v > p.get() { p.set(v) });
+        });
+    }
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            let p = unsafe { System.alloc(l) };
+            if !p.is_null() { add(l.size() as isize) }
+            p
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            unsafe { System.dealloc(p, l) };
+            add(-(l.size() as isize))
+        }
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+            let q = unsafe { System.realloc(p, l, n) };
+            if !q.is_null() { add(n as isize - l.size() as isize) }
+            q
+        }
+    }
+    /// Starts a new peak from what is live now; returns that.
+    pub fn reset() -> isize { LIVE.with(|c| { PEAK.with(|p| p.set(c.get())); c.get() }) }
+    pub fn peak() -> isize { PEAK.with(|p| p.get()) }
+}
+#[global_allocator]
+static ALLOC: alloc_peak::Counting = alloc_peak::Counting;
+
+/// The alpha.15 review's F01: the loudness of a mix WAV is measured as it is read – the whole file and all its samples
+/// were held at once (a 30-minute float mix took 1.29 GiB), and the measure is the same as over the samples in memory.
+#[test]
+fn a_wav_is_measured_as_it_is_read() {
+    let rate = 48_000u32;
+    let frames = rate as usize * 60;
+    let samples: Vec<f32> = (0..frames * 2)
+        .map(|i| { let t = (i / 2) as f32 / rate as f32; (t * 997.0 * std::f32::consts::TAU).sin() * if i % 2 == 0 { 0.25 } else { 0.1 } })
+        .collect();
+    let wav = |fmt: u16, bits: u16, data: Vec<u8>| {
+        let mut v = b"RIFF".to_vec();
+        v.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+        v.extend_from_slice(b"WAVEfmt ");
+        v.extend_from_slice(&16u32.to_le_bytes());
+        v.extend_from_slice(&fmt.to_le_bytes());
+        v.extend_from_slice(&2u16.to_le_bytes());
+        v.extend_from_slice(&rate.to_le_bytes());
+        v.extend_from_slice(&(rate * 2 * bits as u32 / 8).to_le_bytes());
+        v.extend_from_slice(&(2 * bits / 8).to_le_bytes());
+        v.extend_from_slice(&bits.to_le_bytes());
+        // a chunk the reader passes over
+        v.extend_from_slice(b"LIST");
+        v.extend_from_slice(&3u32.to_le_bytes());
+        v.extend_from_slice(&[1, 2, 3, 0]);
+        v.extend_from_slice(b"data");
+        v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        v.extend_from_slice(&data);
+        v
+    };
+    let float: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+    let pcm16: Vec<u8> = samples.iter().flat_map(|s| ((s * 32767.0).round() as i16).to_le_bytes()).collect();
+    let expect = |s: &[f32]| {
+        let mut m = filmcraft_audio_dsp::loudness::LoudnessMeter::new(rate as f64, 2);
+        for c in s.chunks(2 * 4800) { m.process_interleaved(c); }
+        (m.integrated(), m.true_peak_dbtp(), m.loudness_range())
+    };
+    let s16: Vec<f32> = samples.iter().map(|s| ((s * 32767.0).round() as i16) as f32 / 32768.0).collect();
+    let dir = std::env::temp_dir();
+    for (name, bytes, want) in [("f32", wav(3, 32, float), expect(&samples)), ("s16", wav(1, 16, pcm16), expect(&s16))] {
+        let p = dir.join(format!("klipp-measure-{}-{name}.wav", std::process::id()));
+        std::fs::write(&p, &bytes).unwrap();
+        drop(bytes);
+        let base = alloc_peak::reset();
+        let got = audio::measure_wav(&p.to_string_lossy()).unwrap();
+        let used = alloc_peak::peak() - base;
+        std::fs::remove_file(&p).ok();
+        println!("{name}: {got:?}, peak {:.1} MB", used as f64 / 1e6);
+        assert!((got.0 - want.0).abs() < 1e-6 && (got.1 - want.1).abs() < 1e-6 && (got.2 - want.2).abs() < 1e-6, "{name}: {got:?} vs {want:?}");
+        assert!(used < 4_000_000, "{name}: measuring a 60 s file held {used} bytes");
+    }
+}
+
+/// The alpha.15 integration review (F08 × F27): a source replaced by other content – its words go from the project and
+/// from every undo and redo step (`transcript.forget`), with no step of their own: an Undo or a Redo never brings back
+/// words of the file that is gone, and what could be redone stays redoable.
+#[test]
+fn forgotten_words_never_come_back_through_undo_or_redo() {
+    let mut b = Bridge::new();
+    ok(&mut b, "file.import", json!({"paths": [media("klipp_a.mp4")]}));
+    let snap: Value = serde_json::from_str(&b.snapshot()).unwrap();
+    let item = snap["media"][0]["id"].as_u64().unwrap();
+    let words = |w: &str| json!({"item": item, "transcript": {"language": "en", "source": "whisper", "speakers": [], "words": [{"text": w, "start": 0, "end": 1000}]}});
+    ok(&mut b, "transcript.set", words("old"));
+    ok(&mut b, "transcript.set", words("older"));
+    ok(&mut b, "transcript.set", words("oldest"));
+    ok(&mut b, "edit.undo", json!({}));
+    let count = |b: &Bridge| -> (usize, u64) {
+        let s: Value = serde_json::from_str(&b.snapshot()).unwrap();
+        (s["undoIds"].as_array().map_or(0, |a| a.len()), s["redoCount"].as_u64().unwrap_or(0))
+    };
+    let before = count(&b);
+    assert_eq!(before.1, 1);
+    let r = ok(&mut b, "transcript.forget", json!({"items": [item]}));
+    assert_eq!(r["removed"], true, "{r}");
+    assert_eq!(count(&b), before, "no step of its own; the redo step stays");
+    let heard = |b: &mut Bridge| -> usize {
+        let r: Value = serde_json::from_str(&b.execute("klipp.transcriptOf", &json!({"item": item}).to_string())).unwrap();
+        r["result"]["words"].as_array().map_or(0, |a| a.len())
+    };
+    assert_eq!(heard(&mut b), 0);
+    loop {
+        let r: Value = serde_json::from_str(&b.execute("edit.undo", "{}")).unwrap();
+        if r["ok"] != true { break; }
+        assert_eq!(heard(&mut b), 0, "an undo brought the old words back");
+        if count(&b).0 == 0 { break; }
+    }
+    loop {
+        let r: Value = serde_json::from_str(&b.execute("edit.redo", "{}")).unwrap();
+        if r["ok"] != true { break; }
+        assert_eq!(heard(&mut b), 0, "a redo brought the old words back");
+        if count(&b).1 == 0 { break; }
+    }
 }

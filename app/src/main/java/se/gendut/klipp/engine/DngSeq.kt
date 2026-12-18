@@ -13,6 +13,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+import se.gendut.klipp.engine.QtMeta.setSource
 
 /**
  * A folder of DNGs as a RAW video – PhotonCamera's raw video ("DNG (folder)": the frames RAW_00001.dng … in a hidden
@@ -133,8 +134,14 @@ internal object DngSeq : RawLib {
         }
     }.getOrNull()
 
-    /** What a folder holds: its DNG frames (in their names' number order, gaps filled), and its sound file. */
-    class Contents(val frames: List<Frame>, val sound: Uri?, val count: Int, val missing: Int, val bytes: Long)
+    /** What a folder holds: its DNG frames ([names] theirs, as listed) and its sound file. */
+    class Contents(private val files: List<Frame>, private val names: List<String>, val sound: Uri?, val bytes: Long) {
+        val count get() = files.size
+        /** The take's first frame (by the number in its name): its rate is the take's. */
+        val first: Frame get() = files[frameOrder(names, 0.0).first()]
+        /** The frames in their names' number order, the places of dropped ones filled at the take's rate [fps] ([frameOrder]). */
+        fun frames(fps: Double): List<Frame> = frameOrder(names, fps).map { files[it] }
+    }
 
     fun contents(ctx: Context, dir: Uri): Contents? {
         val top = children(ctx, dir)
@@ -147,24 +154,24 @@ internal object DngSeq : RawLib {
         fun frameOf(f: Child) = where[f.name] ?: Frame(f.uri)
         if (files.isEmpty()) return null
         val sound = top.firstOrNull { !it.dir && it.name.substringAfterLast('.').lowercase() in setOf("flac", "wav", "m4a", "aac", "mp3", "ogg") }?.uri
-        val order = frameOrder(files.map { it.name })
-        val frames = order.map { frameOf(files[it]) }
-        return Contents(frames, sound, files.size, frames.size - files.size, files.sumOf { it.size })
+        return Contents(files.map { frameOf(it) }, files.map { it.name }, sound, files.sumOf { it.size })
     }
 
     /**
      * The frames' order, as indices into [names]: by the number at the end of each name; a number that is missing (a
-     * frame the camera dropped) repeats the frame before it – at most a second's worth, a bigger gap is another take –
-     * so the clip keeps its length and its sound stays in sync. Names without numbers: by name.
+     * frame the camera dropped) repeats the frame before it – at most a second's worth at the take's rate [fps], a
+     * bigger gap is another take – so the clip keeps its length and its sound stays in sync. Names without numbers: by
+     * name. (A fixed 60 frames was half a second at 120 fps and two and a half at 24, A15-F22.)
      */
-    fun frameOrder(names: List<String>): List<Int> {
+    fun frameOrder(names: List<String>, fps: Double): List<Int> {
         fun num(n: String) = Regex("(\\d+)(?!.*\\d)").find(n.substringBeforeLast('.'))?.value?.toLongOrNull()
         val numbered = names.indices.mapNotNull { i -> num(names[i])?.let { it to i } }
         if (numbered.size != names.size) return names.indices.sortedBy { names[it] }
+        val limit = Math.ceil(fps).toLong()
         val out = ArrayList<Int>()
         var prev: Long? = null
         for ((n, i) in numbered.sortedBy { it.first }) {
-            if (prev != null && n > prev + 1 && n - prev <= 60) repeat((n - prev - 1).toInt()) { out += out.last() }
+            if (prev != null && n > prev + 1 && n - prev <= limit) repeat((n - prev - 1).toInt()) { out += out.last() }
             out += i; prev = n
         }
         return out
@@ -174,11 +181,13 @@ internal object DngSeq : RawLib {
     fun openSeq(ctx: Context, dir: Uri): Long {
         if (!available) return 0
         val c = contents(ctx, dir) ?: return 0
-        val first = runCatching { c.frames.first().info(ctx) }.getOrNull() ?: return 0
+        val first = runCatching { c.first.info(ctx) }.getOrNull() ?: return 0
         val fi = JSONObject(first)
         val fps = fi.optDouble("frameRate", 30.0).takeIf { it in 1.0..1000.0 } ?: 30.0
+        // (ordered once the rate is known: a dropped frame's place is filled up to a second's worth of frames)
+        val order = c.frames(fps)
         val frames = JSONArray()
-        for (i in c.frames.indices) frames.put((i * 1e9 / fps).toLong())
+        for (i in order.indices) frames.put((i * 1e9 / fps).toLong())
         val (rate, channels) = c.sound?.let { soundFormat(ctx, it) } ?: (0 to 0)
         val container = JSONObject()
         for (k in listOf("blackLevel", "whiteLevel", "sensorArrangment", "colorMatrix1", "colorMatrix2", "forwardMatrix1", "forwardMatrix2",
@@ -187,9 +196,9 @@ internal object DngSeq : RawLib {
             .put("firstFrame", JSONObject().put("width", fi.getInt("width")).put("height", fi.getInt("height"))
                 .put("asShotNeutral", fi.optJSONArray("asShotNeutral") ?: JSONArray(listOf(1, 1, 1))))
             .put("audioRate", rate).put("audioChannels", channels).put("dng", JSONObject().put("bits", fi.optInt("bits"))
-                .put("missing", c.missing).put("frameRate", fps))
+                .put("missing", order.size - c.count).put("frameRate", fps))
         val h = ids.getAndIncrement()
-        open[h] = Seq(ctx.applicationContext, c.frames, c.sound, info.toString())
+        open[h] = Seq(ctx.applicationContext, order, c.sound, info.toString())
         return h
     }
 
@@ -207,21 +216,29 @@ internal object DngSeq : RawLib {
     private fun soundFormat(ctx: Context, uri: Uri): Pair<Int, Int> = runCatching {
         val ex = MediaExtractor()
         try {
-            ex.setDataSource(ctx, uri, null)
+            ex.setSource(ctx, uri)
             val i = (0 until ex.trackCount).firstOrNull { ex.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true } ?: return@runCatching 0 to 0
             val f = ex.getTrackFormat(i)
             f.getInteger(MediaFormat.KEY_SAMPLE_RATE) to f.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
         } finally { ex.release() }
     }.getOrDefault(0 to 0)
 
-    /** All the sound, decoded to interleaved 16-bit (FLAC, WAV, AAC… through the phone's decoders); it starts with the first frame. */
-    override fun audio(h: Long): Pair<ShortArray, Long>? {
+    override fun audio(h: Long): Pair<ShortArray, Long>? = audio(h) { false }
+
+    /**
+     * All the sound, decoded to interleaved 16-bit (FLAC, WAV, AAC… through the phone's decoders); it starts with the first
+     * frame. Null when the folder has no sound; an error when it has one that can't be read – a decoder that stops
+     * answering ([CodecLoop]), [cancelled] (the develop gave up on the sound), samples in a format that can't be read.
+     * (A15-F19: the decoder's loop waited for good when the decoder stopped answering, and a failure looked like a folder
+     * without sound – the develop went on silently.)
+     */
+    override fun audio(h: Long, cancelled: () -> Boolean): Pair<ShortArray, Long>? {
         val s = open[h] ?: return null
         val uri = s.sound ?: return null
         val ex = MediaExtractor()
         var codec: MediaCodec? = null
         try {
-            ex.setDataSource(s.ctx, uri, null)
+            ex.setSource(s.ctx, uri)
             val track = (0 until ex.trackCount).firstOrNull { ex.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true } ?: return null
             ex.selectTrack(track)
             val fmt = ex.getTrackFormat(track)
@@ -233,44 +250,45 @@ internal object DngSeq : RawLib {
             if (mime == MediaFormat.MIMETYPE_AUDIO_RAW) {
                 // WAV: the samples as they are
                 val buf = ByteBuffer.allocate(1 shl 16)
-                while (true) { val n = ex.readSampleData(buf, 0); if (n < 0) break; pcm.write(buf.array(), 0, n); buf.clear(); ex.advance() }
+                while (true) {
+                    if (cancelled()) error("stopped")
+                    val n = ex.readSampleData(buf, 0); if (n < 0) break; pcm.write(buf.array(), 0, n); buf.clear(); ex.advance()
+                }
             } else {
                 val c = MediaCodec.createDecoderByType(mime); codec = c
                 fmt.setInteger(MediaFormat.KEY_PCM_ENCODING, android.media.AudioFormat.ENCODING_PCM_16BIT)
                 encoding = android.media.AudioFormat.ENCODING_PCM_16BIT
                 c.configure(fmt, null, null, 0); c.start()
                 val info = MediaCodec.BufferInfo()
-                var inDone = false
-                while (true) {
-                    if (!inDone) {
-                        val ii = c.dequeueInputBuffer(10_000)
-                        if (ii >= 0) {
-                            val ib = c.getInputBuffer(ii)!!
-                            val n = ex.readSampleData(ib, 0)
-                            if (n < 0) { c.queueInputBuffer(ii, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM); inDone = true }
-                            else { c.queueInputBuffer(ii, 0, n, ex.sampleTime, 0); ex.advance() }
-                        }
-                    }
-                    val oi = c.dequeueOutputBuffer(info, 10_000)
-                    if (oi == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED)
-                        encoding = runCatching { c.outputFormat.getInteger(MediaFormat.KEY_PCM_ENCODING) }.getOrNull() ?: android.media.AudioFormat.ENCODING_PCM_16BIT
-                    if (oi >= 0) {
+                CodecLoop.run(
+                    dequeueIn = { c.dequeueInputBuffer(10_000) },
+                    input = { ii ->
+                        val n = ex.readSampleData(c.getInputBuffer(ii)!!, 0)
+                        if (n < 0) { c.queueInputBuffer(ii, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM); true }
+                        else { c.queueInputBuffer(ii, 0, n, ex.sampleTime, 0); ex.advance(); false }
+                    },
+                    dequeueOut = { c.dequeueOutputBuffer(info, 10_000) },
+                    output = { oi ->
                         val ob = c.getOutputBuffer(oi)!!
                         val bytes = ByteArray(info.size); ob.position(info.offset); ob.get(bytes)
                         pcm.write(bytes)
                         c.releaseOutputBuffer(oi, false)
-                        if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
-                    }
-                }
+                        info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
+                    },
+                    onFormat = {
+                        encoding = runCatching { c.outputFormat.getInteger(MediaFormat.KEY_PCM_ENCODING) }.getOrNull() ?: android.media.AudioFormat.ENCODING_PCM_16BIT
+                    },
+                    cancelled = cancelled,
+                )
             }
-            val out = toShorts(pcm.toByteArray(), encoding) ?: return null
+            val out = toShorts(pcm.toByteArray(), encoding) ?: error("the sound's samples can't be read (encoding $encoding)")
             return if (out.isEmpty()) null else out to 0L
         } catch (e: Throwable) {
             android.util.Log.e("KlippDng", "sound", e)
-            return null
+            throw e
         } finally {
-            runCatching { codec?.stop() }; runCatching { codec?.release() }
-            ex.release()
+            CodecLoop.close(codec)
+            runCatching { ex.release() }
         }
     }
 

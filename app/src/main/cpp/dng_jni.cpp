@@ -106,11 +106,20 @@ struct Tiff {
             default: return 0;
         }
     }
+    // All the tag's values. Bounded by the file: a count whose values would run past its end is a broken file, refused
+    // before anything is read. (A cap of 4096 values was the bound before: a valid DNG with more strips or tiles than
+    // that – one row a strip in a picture over 4096 rows high – lost the rest and was refused as too short, A15-F20.)
     std::vector<double> nums(const Ifd& f, uint16_t tag) const {
         std::vector<double> v;
         auto it = f.find(tag);
         if (it == f.end()) return v;
-        for (uint32_t i = 0; i < it->second.count && i < 4096; ++i) v.push_back(num(it->second, i));
+        const Entry& e = it->second;
+        const uint64_t bytes = uint64_t(typeSize(e.type)) * e.count;
+        if (bytes == 0) return v;
+        if (bytes > m.n) throw std::runtime_error("DNG: truncated");
+        need(e.off, size_t(bytes));
+        v.reserve(e.count);
+        for (uint32_t i = 0; i < e.count; ++i) v.push_back(num(e, i));
         return v;
     }
     double num1(const Ifd& f, uint16_t tag, double fallback) const {
@@ -150,7 +159,11 @@ struct Dng {
         ifd0 = t.ifd(t.u32(4), &next);
         // the raw image: NewSubfileType 0 with CFA (32803) or Linear (34892) data, in IFD 0 or a SubIFD
         std::vector<Ifd> all{ifd0};
-        for (double so : t.nums(ifd0, 330)) all.push_back(t.ifd(size_t(so)));
+        // (a camera writes a few SubIFDs – a preview, the raw image; the first 64 are looked in, however many a broken
+        // file lists)
+        auto subs = t.nums(ifd0, 330);
+        if (subs.size() > 64) subs.resize(64);
+        for (double so : subs) all.push_back(t.ifd(size_t(so)));
         bool found = false;
         for (auto& f : all) {
             const double kind = t.num1(f, 254, 0);
@@ -377,9 +390,11 @@ struct Dng {
         } else {
             const uint32_t tw = uint32_t(t.num1(raw, 322, 0)), th = uint32_t(t.num1(raw, 323, 0));
             const auto offs = t.nums(raw, 324), lens = t.nums(raw, 325);
-            if (!tw || !th) throw std::runtime_error("DNG: bad tiles");
-            const uint32_t across = (width + tw - 1) / tw, down = (height + th - 1) / th;
-            if (offs.size() < size_t(across) * down || lens.size() != offs.size()) throw std::runtime_error("DNG: missing tiles");
+            // the same limits as the lossless JPEG tiles: a tile 0xFFFFFFF0 wide wrapped the tile count to 0 (a picture
+            // of nothing, said decoded) after asking for a row buffer of 8 GB (A15-F21)
+            if (!tw || !th || tw > 65536 || th > 65536) throw std::runtime_error("DNG: bad tiles");
+            const uint64_t across = (uint64_t(width) + tw - 1) / tw, down = (uint64_t(height) + th - 1) / th;
+            if (offs.size() < across * down || lens.size() != offs.size()) throw std::runtime_error("DNG: missing tiles");
             const size_t tileRow = (size_t(tw) * bits + 7) / 8;
             std::vector<uint16_t> row(tw);
             for (uint32_t ty = 0; ty < down; ++ty) for (uint32_t tx = 0; tx < across; ++tx) {

@@ -27,6 +27,8 @@ struct Handle {
     nlohmann::json meta;
     std::vector<int16_t> audio;
     int64_t audioStart = 0;
+    // per loaded chunk: its time (ns; -1 when the file has none) and its sample count, in pairs
+    std::vector<jlong> audioBlocks;
     std::string error;
     ~Handle() {
         decoder.reset();
@@ -151,8 +153,13 @@ JNIEXPORT jlong JNICALL Java_se_gendut_klipp_engine_Mcraw_nativeLoadAudio(JNIEnv
         std::vector<motioncam::AudioChunk> chunks;
         h->decoder->loadAudio(chunks);
         h->audio.clear();
+        h->audioBlocks.clear();
         h->audioStart = chunks.empty() ? 0 : chunks.front().first;
-        for (auto& c : chunks) h->audio.insert(h->audio.end(), c.second.begin(), c.second.end());
+        for (auto& c : chunks) {
+            h->audioBlocks.push_back((jlong) c.first);
+            h->audioBlocks.push_back((jlong) c.second.size());
+            h->audio.insert(h->audio.end(), c.second.begin(), c.second.end());
+        }
         return (jlong) h->audio.size();
     } catch (const std::exception& e) {
         LOGE("audio: %s", e.what());
@@ -162,6 +169,17 @@ JNIEXPORT jlong JNICALL Java_se_gendut_klipp_engine_Mcraw_nativeLoadAudio(JNIEnv
 
 /** Timestamp (ns, the frames' clock) of the first sound chunk. */
 JNIEXPORT jlong JNICALL Java_se_gendut_klipp_engine_Mcraw_nativeAudioStart(JNIEnv*, jclass, jlong hp) { return get(hp)->audioStart; }
+
+/**
+ * Each loaded sound chunk's time (ns, the frames' clock; -1 when the file has none) and sample count (all channels),
+ * in pairs: Kotlin puts the chunks, loaded end to end, where their times say (RawSound).
+ */
+JNIEXPORT jlongArray JNICALL Java_se_gendut_klipp_engine_Mcraw_nativeAudioBlocks(JNIEnv* env, jclass, jlong hp) {
+    auto* h = get(hp);
+    jlongArray a = env->NewLongArray((jsize) h->audioBlocks.size());
+    if (a) env->SetLongArrayRegion(a, 0, (jsize) h->audioBlocks.size(), h->audioBlocks.data());
+    return a;
+}
 
 /** Copies the loaded sound into [out] (at most its length). */
 JNIEXPORT void JNICALL Java_se_gendut_klipp_engine_Mcraw_nativeAudioCopy(JNIEnv* env, jclass, jlong hp, jshortArray out) {

@@ -19,6 +19,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
+import se.gendut.klipp.engine.QtMeta.setSource
 
 /**
  * Pre-render (as in other editing programs): the timeline is split into chunks at every edge (clips, transitions,
@@ -47,6 +48,15 @@ object RenderCache {
         private set
 
     /** A render waits for a clip's proxy (see [proxyPending]): the render chip says so instead of 0 %. */
+    /**
+     * Why the latest render failed (null: it didn't, or a new one has begun). The monitor says it where stacked layers
+     * wait for their render (Android 10–12): otherwise it kept saying they would show once rendered.
+     */
+    var failure by mutableStateOf<String?>(null)
+
+    /** A failure's reason as the monitor says it: the message without a codec's whole configuration dump, short. */
+    fun reasonOf(e: Throwable): String = Reasons.short(e.message ?: e.javaClass.simpleName)
+
     var waitingForProxy by mutableStateOf(false)
     /** A render waits for MotionCam develops to finish (it renders the developed files, once): the chip says so. */
     var waitingForDevelop by mutableStateOf(false)
@@ -142,23 +152,30 @@ object RenderCache {
 
     private fun fileOf(hash: String): File? = dir?.let { File(it, "$hash.mp4") }
 
-    private fun exists(hash: String) = fileOf(hash)?.let { it.exists() && it.length() > 0 && whole(hash, it) } == true
+    /** Whether the file for [hash] is there and whole ([whole]); [lenUs] = the stretch it holds (null: not known). */
+    private fun exists(hash: String, lenUs: Long?) = fileOf(hash)?.let { it.exists() && it.length() > 0 && whole(hash, it, lenUs) } == true
+
+    /** A chunk's length, µs (the stretch its file holds). */
+    private fun lenOf(c: Chunk) = Math.round((c.b - c.a) * 1e6)
+
+    /** A run's joined file's length, µs. */
+    private fun lenOf(run: List<Chunk>) = Math.round((run.last().b - run.first().a) * 1e6)
 
     /** Files read once and found whole (by name: a chunk's or join's key never changes its content). */
     private val wholeFiles = ConcurrentHashMap<String, Boolean>()
 
     /**
-     * Whether [f] holds every frame: a file with a hole is thrown away (and rendered again) – a 5.32 s chunk with its
-     * first frame and then nothing until 4.0 s froze playback at every play through it (vivo: the picture stood on the
-     * frame, the player waited 4 s for the next and the stall watch nudged it a frame at a time). Read once per file.
+     * Whether [f] holds every frame ([wholeVerdict]; [lenUs] the stretch it holds, null when not known): a file that is
+     * not is thrown away (and rendered again) – a 5.32 s chunk with its first frame and then nothing until 4.0 s froze
+     * playback at every play through it (vivo: the picture stood on the frame, the player waited 4 s for the next and
+     * the stall watch nudged it a frame at a time). Read once per file.
      */
-    private fun whole(hash: String, f: File): Boolean {
+    private fun whole(hash: String, f: File, lenUs: Long?): Boolean {
         if (wholeFiles[hash] == true) return true
         val times = runCatching { frameTimes(f) }.getOrNull()
-        val hole = times?.let { holeIn(it) }
-        if (hole != null) {
+        if (!wholeVerdict(times, lenUs, 0)) {
             // (only "whole" is remembered: the file is gone, and the next one under this key is read again)
-            se.gendut.klipp.CrashReport.note("pre-render: ${f.name} has no frames for ${hole / 1000} ms (${times.size} frames) – thrown away")
+            se.gendut.klipp.CrashReport.note("pre-render: ${f.name} not whole (${notWhole(times, lenUs)}) – thrown away")
             files.entries.removeIf { it.value == f }
             f.delete()
             return false
@@ -167,8 +184,12 @@ object RenderCache {
         return true
     }
 
+    /** Tests: the frame times of a file put there as a rendered one (it holds no video to read). */
+    @Volatile internal var frameTimesForTest: ((File) -> List<Long>)? = null
+
     /** The video frames' times in [f] (µs, in time order) from its sample table – nothing is decoded. */
     private fun frameTimes(f: File): List<Long> {
+        frameTimesForTest?.let { return it(f) }
         val ex = android.media.MediaExtractor()
         try {
             ex.setDataSource(f.path)
@@ -196,10 +217,34 @@ object RenderCache {
 
     private const val HOLE_US = 500_000L
 
-    fun isReady(c: Chunk): Boolean = exists(c.hash) || c.longer.any { exists(it.first) }
+    /**
+     * Whether a pre-rendered file with its frames at [times] (µs, sorted; null: its sample table couldn't be read) is
+     * whole: two frames or more, no hole ([holeIn]), and – when the stretch it holds is known ([lenUs]) – a last frame
+     * at most two frame steps before its end: [stepUs], or the file's own usual step when that is longer (a slow
+     * stretch; 0: the file's own). A table that couldn't be read, a file of one frame (no step to judge a hole by) and
+     * one that ended early were all kept as whole (A15-F24).
+     */
+    internal fun wholeVerdict(times: List<Long>?, lenUs: Long?, stepUs: Long): Boolean {
+        if (times == null || times.size < 2 || holeIn(times) != null) return false
+        if (lenUs == null) return true
+        val usual = times.zipWithNext { a, b -> b - a }.sorted().let { it[it.size / 2] }
+        val step = maxOf(stepUs, usual, 1L)
+        // (a millisecond for the times' rounding to whole µs: a 30 fps file whose last frame was lost is still whole)
+        return times.last() + 2 * step >= lenUs - 1_000
+    }
+
+    /** What a file that is not whole lacks, for the log. */
+    private fun notWhole(times: List<Long>?, lenUs: Long?): String = when {
+        times == null -> "its frames couldn't be read"
+        times.size < 2 -> "${times.size} frame(s)"
+        else -> holeIn(times)?.let { "no frames for ${it / 1000} ms, ${times.size} frames" }
+            ?: "its last frame at ${times.last() / 1000} ms of ${lenUs?.div(1000)} ms"
+    }
+
+    fun isReady(c: Chunk): Boolean = exists(c.hash, lenOf(c)) || c.longer.any { exists(it.first, null) }
 
     /** The longer file this chunk plays from, having none of its own. */
-    private fun borrowed(c: Chunk) = if (exists(c.hash)) null else c.longer.firstOrNull { exists(it.first) }
+    private fun borrowed(c: Chunk) = if (exists(c.hash, lenOf(c))) null else c.longer.firstOrNull { exists(it.first, null) }
 
     /**
      * The chunks in [plan] (playback's plan, before substitution). [gradeOf] = the clips' grade, [uriOf] = the files,
@@ -287,9 +332,9 @@ object RenderCache {
                         is SegSrc.Media -> {
                             val u = uriOf(s.item)
                             u?.let { sources[it] = srcOf(it) }
-                            sb.append("M").append(u).append(proxyKey(u, srcOf)).append(refKey(u)).append(',').append(r(s.srcIn)).append(',').append(s.speed)
+                            sb.append("M").append(u).append(u?.let { SourceIds.tag(it) }).append(proxyKey(u, srcOf)).append(refKey(u)).append(',').append(r(s.srcIn)).append(',').append(s.speed)
                         }
-                        is SegSrc.Still -> { sb.append("S").append(uriOf(s.item)).append(refKey(uriOf(s.item))).append(',').append(r(s.sec)); heavy = true }
+                        is SegSrc.Still -> { sb.append(stillKey(uriOf(s.item), s.sec)); heavy = true }
                     }
                     // ramps and transition windows only where they apply in the chunk (a transition further on does not change this one)
                     sg.ramp?.takeIf { it.t1 > a + 1e-6 && it.t0 < b - 1e-6 }?.let { sb.append(",R").append(it); heavy = true }
@@ -329,7 +374,7 @@ object RenderCache {
             val sb = StringBuilder()
             sb.append("v").append(VERSION).append(if (androidx.media3.effect.KlippPrecision.sdrYuv) "y" else "").append('|').append(plan.width).append('x').append(plan.height).append('@').append(fps).append('/').append(short)
                 .append('|').append(r(from)).append('-').append(r(to)).append("|L0[").append(r(c.start)).append(',').append(r(c.end)).append(',')
-                .append("M").append(uriOf(s.item)).append(proxyKey(uriOf(s.item), srcOf)).append(refKey(uriOf(s.item))).append(',').append(r(c.sourceIn)).append(',').append(s.speed).append(",C").append(videoKey(c))
+                .append("M").append(uriOf(s.item)).append(uriOf(s.item)?.let { SourceIds.tag(it) }).append(proxyKey(uriOf(s.item), srcOf)).append(refKey(uriOf(s.item))).append(',').append(r(c.sourceIn)).append(',').append(s.speed).append(",C").append(videoKey(c))
             gradeOf(c.id)?.let { g -> sb.append(gradeKeyOf(g)) }
             sb.append(']')
             return sha1(sb.toString())
@@ -394,6 +439,21 @@ object RenderCache {
 
     private fun r(v: Double) = Math.round(v * 1e5) / 1e5
 
+    /**
+     * A freeze frame in a chunk's key: the file, the source's size, the frame's time – and the version of its picture
+     * (FrameHolds.VERSION: a part rendered from an 8-bit picture is made again from the 16-bit one, A15-F23) and what the
+     * picture is made with (FrameHolds.colourOf: the chain's decoding and, for an HDR clip, the render's tone mapping – a
+     * part rendered from a picture made another way is made again).
+     */
+    internal fun stillKey(u: Uri?, sec: Double): String = "S" + u + (u?.let { SourceIds.tag(it) } ?: "") + refKey(u) + "," + r(sec) + ",h" + FrameHolds.VERSION +
+        (u?.let { "," + FrameHolds.colourOf(it, hdrModeFor(true)) } ?: "")
+
+    /**
+     * The HDR mode a render runs with ([render], [renderRange]): the first tone mapping when the timeline has HDR clips. The
+     * freeze frames it reads are made for it ([FrameHolds.await]), and its chunks' keys name them so ([stillKey]).
+     */
+    internal fun hdrModeFor(anyHdr: Boolean): Int = VideoPipeline.toneMapMode(anyHdr, false)
+
     /** The source's size (the film's reference, see SourceSizes): a piece rendered before it was known is made again. */
     private fun refKey(u: Uri?): String = ",r" + (SourceSizes.short(u) ?: 0)
 
@@ -424,8 +484,32 @@ object RenderCache {
      * whole – all chunks over its window ready – otherwise it stays a cut (half of one rendered and the other half a cut
      * would jump). The main player and the upper layers both play this, so they always agree.
      */
-    fun playPlan(cuts: LayerPlan, chunks: List<Chunk>, windows: List<ClosedFloatingPointRange<Double>>, fps: Double = 0.0, ready: (Chunk) -> Boolean = ::isReady): LayerPlan =
-        liveLanes(substituteReady(cuts, playable(chunks, windows, ready), fps))
+    fun playPlan(cuts: LayerPlan, chunks: List<Chunk>, windows: List<ClosedFloatingPointRange<Double>>, fps: Double = 0.0, ready: (Chunk) -> Boolean = ::isReady,
+                 /**
+                  * The look over stacked layers without the screen effect (A15-F32, LookPath.RENDERED): upper layers only from
+                  * their pre-rendered composite. What would still play live waits for its render (its stretches are rendered
+                  * ahead like transitions, see [stackWindows]) – never shown with a look of its own.
+                  */
+                 stackOnlyRendered: Boolean = false): LayerPlan {
+        val sub = substituteReady(cuts, playable(chunks, windows, ready), fps)
+        if (!stackOnlyRendered || sub.layers.size <= 1) return liveLanes(sub)
+        val base = sub.layers.last()
+        return sub.copy(layers = listOf(base), blackFades = base.segs.mapNotNull { it.ramp }.distinct())
+    }
+
+    /**
+     * The stretches of [plan] (playback's plan before substitution, transitions as cuts) with an upper layer: on the
+     * RENDERED look path they are rendered ahead, always (also when rendering is stopped), as transitions are.
+     */
+    fun stackWindows(plan: LayerPlan): List<ClosedFloatingPointRange<Double>> = overloadWindows(plan, 0)
+
+    /** [stackWindows] for a snapshot (playback's plan, transitions as cuts). */
+    fun stackWindows(s: Snapshot, uriOf: (Long) -> Uri?): List<ClosedFloatingPointRange<Double>> =
+        runCatching { CompositionBuilder.previewPlan(s, uriOf, transitions = false)?.let { stackWindows(it) } }.getOrNull().orEmpty()
+
+    /** On the RENDERED look path: the stretches whose upper layers still wait for their render (the monitor says so). */
+    fun waitingStacks(cuts: LayerPlan, chunks: List<Chunk>, windows: List<ClosedFloatingPointRange<Double>>, fps: Double = 0.0, ready: (Chunk) -> Boolean = ::isReady): List<ClosedFloatingPointRange<Double>> =
+        stackWindows(substituteReady(cuts, playable(chunks, windows, ready), fps))
 
     /**
      * How many upper video layers (all but the bottom one) live playback carries at once. Each is its own player and
@@ -650,7 +734,7 @@ object RenderCache {
 
     private fun joinRunsLocked(chunks: List<Chunk>) {
         val d = dir ?: return
-        for (run in runs(chunks.filter { exists(it.hash) })) {
+        for (run in runs(chunks.filter { exists(it.hash, lenOf(it)) })) {
             if (run.size < 2) continue
             val h = joinHash(run)
             val out = File(d, "$h.mp4")
@@ -732,7 +816,7 @@ object RenderCache {
         val untilFileUs = Math.round((c.sourceIn + ((slotEndUs - clipStartUs) / 1e6) * speed) * 1e6)
         val ex = android.media.MediaExtractor()
         try {
-            ex.setDataSource(context, uri, null)
+            ex.setSource(context, uri)
             val track = (0 until ex.trackCount).firstOrNull { ex.getTrackFormat(it).getString(android.media.MediaFormat.KEY_MIME)?.startsWith("video/") == true } ?: return null
             ex.selectTrack(track)
             val times = java.util.TreeSet<Long>()
@@ -826,7 +910,7 @@ object RenderCache {
     fun diagFiles(chunks: List<Chunk>): List<Triple<String, Double, File>> {
         val out = ArrayList<Triple<String, Double, File>>()
         for (c in chunks.sortedBy { it.a }) fileOf(c.hash)?.takeIf { it.exists() && it.length() > 0 }?.let { out += Triple("chunk", c.a, it) }
-        for (run in runs(chunks.filter { exists(it.hash) })) {
+        for (run in runs(chunks.filter { exists(it.hash, lenOf(it)) })) {
             if (run.size < 2) continue
             fileOf(joinHash(run))?.takeIf { it.exists() && it.length() > 0 }?.let { out += Triple("join", run.first().a, it) }
         }
@@ -846,12 +930,13 @@ object RenderCache {
         val src = if (export != null) uriOf else sourcesOf(s, uriOf, short)
         // the same reading as a chunk's: from before [a] and one frame past [b] when the timeline goes on
         val end = renderEnd(s, Chunk(a, b, "", false))
-        FrameHolds.await(context, FrameHolds.holdsOf(s, uriOf))
+        val anyHdr = withContext(Dispatchers.IO) { CompositionBuilder.anyHdr(context, s, probe = true, uriOf = uriOf) }
+        // (the freeze frames made for this render's tone mapping, as its composition reads them)
+        FrameHolds.await(context, FrameHolds.holdsOf(s, uriOf), hdrModeFor(anyHdr))
         Reversals.await(context, s, uriOf)
         FrameSnap.await(context, s, src)
-        val anyHdr = withContext(Dispatchers.IO) { CompositionBuilder.anyHdr(context, s, probe = true, uriOf = uriOf) }
         val built = CompositionBuilder.buildFull(
-            s, uriOf, Look.NONE, overlays = false, grades = grades, hdrMode = VideoPipeline.toneMapMode(anyHdr, false),
+            s, uriOf, Look.NONE, overlays = false, grades = grades, hdrMode = hdrModeFor(anyHdr),
             videoUriOf = src,
             previewShort = if (export == null) short else 0, range = (a - preRollFor(context, s, uriOf, a, export = export != null, short = short))..end, visibleFrom = a, output = settings,
         ) ?: return Result.failure(IllegalStateException("nothing to render in $a–$b"))
@@ -882,7 +967,7 @@ object RenderCache {
             out += Seg(a, b - a, SegSrc.Media(id, at, 1.0), null)
         }
         for (run in runs(ready)) {
-            val joined = run.size > 1 && run.none { borrowed(it) != null } && exists(joinHash(run))
+            val joined = run.size > 1 && run.none { borrowed(it) != null } && exists(joinHash(run), lenOf(run))
             if (joined) add(joinHash(run), run.first().a, run.last().b)
             else for (c in run) borrowed(c)?.let { (h, at) -> add(h, c.a, c.b, at) } ?: add(c.hash, c.a, c.b)
         }
@@ -963,14 +1048,14 @@ object RenderCache {
         var done = 0.0
         progress = 0f
         try {
-            // the freeze frames and the reversed clips' files must exist (as in the export)
-            FrameHolds.await(context, FrameHolds.holdsOf(s, uriOf))
+            val anyHdr = withContext(Dispatchers.IO) { CompositionBuilder.anyHdr(context, s, probe = true, uriOf = uriOf) }
+            // the freeze frames (made for the renders' tone mapping) and the reversed clips' files must exist (as in the export)
+            FrameHolds.await(context, FrameHolds.holdsOf(s, uriOf), hdrModeFor(anyHdr))
             Reversals.await(context, s, uriOf)
             // the clips' first frame times (their in points on their own frames, see FrameSnap)
             val short = s.sequence?.let { VideoPipeline.renderShortFor(it.width, it.height) } ?: VideoPipeline.previewShort
             val src = sourcesOf(s, uriOf, short)
             FrameSnap.await(context, s, src)
-            val anyHdr = withContext(Dispatchers.IO) { CompositionBuilder.anyHdr(context, s, probe = true, uriOf = uriOf) }
             var n = 0
             for (c in list) {
                 while (!canWork()) kotlinx.coroutines.delay(300)
@@ -1002,7 +1087,7 @@ object RenderCache {
                 current = c.a to c.b
                 currentDone = 0f
                 val built = CompositionBuilder.buildFull(
-                    s, uriOf, Look.NONE, overlays = false, grades = grades, hdrMode = VideoPipeline.toneMapMode(anyHdr, false),
+                    s, uriOf, Look.NONE, overlays = false, grades = grades, hdrMode = hdrModeFor(anyHdr),
                     videoUriOf = src, previewShort = short,
                     range = (c.a - preRollFor(context, s, uriOf, c.a, export = false, short = short))..renderEnd(s, c), visibleFrom = c.a, output = renderSettings(s, short),
                 ) ?: run { done += c.b - c.a; continue }
@@ -1030,10 +1115,14 @@ object RenderCache {
                         continue
                     }
                     r = out
-                    // a file with a hole (see whole) is a failed attempt: rendered once more, never kept
-                    if (r.isSuccess) runCatching { holeIn(frameTimes(tmp)) }.getOrNull()?.let { hole ->
-                        se.gendut.klipp.CrashReport.note("pre-render: chunk ${"%.2f".format(java.util.Locale.ROOT, c.a)}–${"%.2f".format(java.util.Locale.ROOT, c.b)} s came out with no frames for ${hole / 1000} ms – rendered again")
-                        r = Result.failure(IllegalStateException("frames missing in the chunk"))
+                    // a file that is not whole (see wholeVerdict: a hole, an early end, a frame table that can't be read)
+                    // is a failed attempt: rendered once more, never kept
+                    if (r.isSuccess) {
+                        val times = runCatching { frameTimes(tmp) }.getOrNull()
+                        if (!wholeVerdict(times, lenOf(c), Math.round(1e6 / s.fps.coerceAtLeast(1.0)))) {
+                            se.gendut.klipp.CrashReport.note("pre-render: chunk ${"%.2f".format(java.util.Locale.ROOT, c.a)}–${"%.2f".format(java.util.Locale.ROOT, c.b)} s came out not whole (${notWhole(times, lenOf(c))}) – rendered again")
+                            r = Result.failure(IllegalStateException("frames missing in the chunk"))
+                        }
                     }
                     if (r.isSuccess || r.exceptionOrNull() is kotlinx.coroutines.CancellationException) break
                     kotlinx.coroutines.delay(1000)

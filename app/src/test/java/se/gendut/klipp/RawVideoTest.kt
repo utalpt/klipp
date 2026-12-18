@@ -59,11 +59,46 @@ class RawVideoTest {
     @Test fun aDroppedDngFrameRepeatsTheOneBeforeIt() {
         // the files listed in any order; frame 3 was dropped: frame 2 is shown twice, so the clip keeps its length
         val names = listOf("RAW_00004.dng", "RAW_00001.dng", "RAW_00002.dng")
-        assertEquals(listOf(1, 2, 2, 0), DngSeq.frameOrder(names))
+        assertEquals(listOf(1, 2, 2, 0), DngSeq.frameOrder(names, 30.0))
         // a gap of more than a second's worth is another take: nothing is repeated over it
-        assertEquals(listOf(0, 1), DngSeq.frameOrder(listOf("A_0001.dng", "A_0100.dng")))
+        assertEquals(listOf(0, 1), DngSeq.frameOrder(listOf("A_0001.dng", "A_0100.dng"), 30.0))
         // names without numbers go by name
-        assertEquals(listOf(1, 0), DngSeq.frameOrder(listOf("b.dng", "a.dng")))
+        assertEquals(listOf(1, 0), DngSeq.frameOrder(listOf("b.dng", "a.dng"), 30.0))
+    }
+
+    /**
+     * A15-F18: a recorder that dropped sound blocks – the blocks after the gap stay at their own times, silence in the
+     * gap (joined end to end, the sound ran early from there on); a few ms off is no gap, an overlap is cut.
+     */
+    @Test fun rawSoundBlocksKeepTheirTimes() {
+        val rate = 48_000
+        val ch = 2
+        fun block(v: Int, frames: Int) = ShortArray(frames * ch) { v.toShort() }
+        fun place(vararg b: Pair<Long, ShortArray>) = se.gendut.klipp.engine.RawSound.place(
+            b.flatMap { it.second.toList() }.toShortArray(), b.flatMap { listOf(it.first, it.second.size.toLong()) }.toLongArray(), rate, ch)
+        // 10 ms blocks at 0 and 10 ms, the one at 20 ms dropped, then 30 ms and 42 ms (2 ms off: follows straight on)
+        val t0 = 5_000_000_000L
+        val out = place(t0 to block(1, 480), t0 + 10_000_000 to block(2, 480), t0 + 30_000_000 to block(3, 480), t0 + 42_000_000 to block(4, 480))
+        fun at(o: ShortArray, ms: Int) = o[ms * 48 * ch].toInt()
+        assertEquals(2400 * ch, out.size)
+        assertEquals(listOf(1, 2, 0, 3, 4), listOf(5, 15, 25, 35, 45).map { at(out, it) })
+        // an overlap of 7 ms: those frames of the later block are cut, the rest follows
+        val over = place(t0 to block(1, 480), t0 + 3_000_000 to block(2, 480))
+        assertEquals(624 * ch, over.size)
+        assertEquals(2, at(over, 12))
+        // blocks without times (an old MotionCam file: -1): joined as they come
+        assertEquals(960 * ch, place(-1L to block(1, 480), -1L to block(2, 480)).size)
+    }
+
+    /** A15-F22: "a second's worth" at the take's own rate – a fixed 60 frames was half a second at 120 fps, 2.5 s at 24. */
+    @Test fun aDngGapIsFilledUpToASecondAtTheTakesRate() {
+        fun take(vararg runs: IntRange) = runs.flatMap { r -> r.map { "RAW_" + it.toString().padStart(5, '0') + ".dng" } }
+        // 70 frames dropped at 120 fps (0.6 s): repeated, the clip keeps its length
+        val fast = DngSeq.frameOrder(take(1..10, 81..90), 120.0)
+        assertEquals(90, fast.size)
+        assertEquals(9, fast[79])
+        // 50 frames missing at 24 fps (2 s): another take, nothing repeated over it
+        assertEquals(20, DngSeq.frameOrder(take(1..10, 61..70), 24.0).size)
     }
 
     @Test fun theRawTabSortsItsClips() {

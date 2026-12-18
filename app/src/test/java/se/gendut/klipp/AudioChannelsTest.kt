@@ -11,7 +11,6 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
-import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -80,10 +79,11 @@ class AudioChannelsTest {
         // one side of a stereo stream: not today's path
         assertFalse(AudioChannels.isDefault(0, listOf(1), 2))
         assertEquals(listOf(1), AudioChannels.picks(0, 2, listOf(1)))
-        // a four-channel stream split into four clips: each its own channel; the whole of it its first two
+        // a four-channel stream split into four clips: each its own channel; the whole of it all four (folded down – F04;
+        // it was its first two)
         for (k in 0..3) assertEquals(listOf(k), AudioChannels.picks(0, 4, listOf(k)))
         assertFalse(AudioChannels.isDefault(0, emptyList(), 4))
-        assertEquals(listOf(0, 1), AudioChannels.picks(0, 4, emptyList()))
+        assertEquals(listOf(0, 1, 2, 3), AudioChannels.picks(0, 4, emptyList()))
         // stream k of four mono streams side by side (a ProRes intermediate): channel k
         for (k in 0..3) assertEquals(listOf(k), AudioChannels.picks(k, 1, emptyList()))
         // a stereo stream after two mono ones; a channel past the stream's end reads its last
@@ -136,14 +136,36 @@ class AudioChannelsTest {
         assertEquals(Pick(rendered, listOf(1)), AudioChannels.resolve(rendered, inter, 1, emptyList()))
     }
 
+    /**
+     * The alpha.15 review's F04: a ProRes intermediate's stream of more than two channels (a film's 5.1 PCM) played its
+     * first two only – the centre's dialogue was gone. It is folded down to stereo, also when it is one of several streams.
+     */
+    @Test fun aProResIntermediatesMultichannelStreamIsFoldedDown() {
+        ProRes.putForTest(orig, File(inter.path!!), audio = listOf(ProResPlan.Slot(0, 6), ProResPlan.Slot(6, 2)))
+        val five = AudioChannels.resolve(inter, inter, 0, emptyList())!!
+        assertEquals("the whole 5.1 stream", (0..5).toList(), five.picks)
+        assertEquals(Pick(inter, listOf(6, 7)), AudioChannels.resolve(inter, inter, 1, emptyList()))
+        // the 8-channel track's matrix: the 5.1 folded as Downmix does (centre on both sides, LFE out), the stereo stream out
+        val m = AudioChannels.matrix(8, five.picks)
+        val h = 0.70710677f
+        fun row(c: Int) = m.getMixingCoefficient(c, 0) to m.getMixingCoefficient(c, 1)
+        assertEquals(1f to 0f, row(0)); assertEquals(0f to 1f, row(1))
+        assertEquals(h to h, row(2)); assertEquals(0f to 0f, row(3))
+        assertEquals(h to 0f, row(4)); assertEquals(0f to h, row(5))
+        assertEquals(0f to 0f, row(6)); assertEquals(0f to 0f, row(7))
+        // a chosen channel of it is still just that channel
+        assertEquals(Pick(inter, listOf(2)), AudioChannels.resolve(inter, inter, 0, listOf(2)))
+    }
+
     @Test fun aReversedFileOfAnOrdinaryFilesStreamIsPickedWithinThatStream() {
         val f = Uri.parse("content://media/external/video/media/9")
         // a mono first stream and a four-channel second one; the reversed file of stream 1 holds just that stream
         AudioStreams.putForTest(f, listOf(1, 4))
         val rev = Uri.fromFile(File("/data/files/reversed/r1.wav"))
         assertEquals(Pick(rev, listOf(2, 3)), AudioChannels.resolve(rev, f, 1, listOf(2, 3)))
-        // (no channels chosen: the whole stream – the mix folds more than two down to stereo, Downmix)
-        assertEquals(Pick(rev, emptyList()), AudioChannels.resolve(rev, f, 1, emptyList()))
+        // (no channels chosen: the whole stream – the mix folds more than two down to stereo by the stream's layout, F15:
+        // here not said by the file, so assumed)
+        assertEquals(Pick(rev, emptyList(), se.gendut.klipp.engine.ChannelLayouts.assumed(4)), AudioChannels.resolve(rev, f, 1, emptyList()))
         // stream 0's reversed (or rendered) file: as before
         assertEquals(Pick(rev, emptyList()), AudioChannels.resolve(rev, f, 0, emptyList()))
         // not probed: played as it is (never silent)
@@ -174,7 +196,7 @@ class AudioChannelsTest {
         val g = Uri.parse("content://media/external/video/media/9")
         AudioStreams.putForTest(g, listOf(6))
         // (no channels chosen – a film's 5.1: the whole stream, folded down to stereo by the mix; before, only the first two)
-        assertEquals(Pick(g, emptyList()), AudioChannels.resolve(g, g, 0, emptyList()))
+        assertEquals(Pick(g, emptyList(), se.gendut.klipp.engine.ChannelLayouts.assumed(6)), AudioChannels.resolve(g, g, 0, emptyList()))
         assertEquals(Pick(g, listOf(4)), AudioChannels.resolve(g, g, 0, listOf(4)))
         tmp.deleteRecursively()
     }
@@ -248,10 +270,7 @@ class AudioChannelsTest {
      * own MP4 extractor – the reader playback and export use. The file: tools/ffmpeg/bench --mux (KLIPP_PRORES_MEDIA).
      */
     @Test fun media3ReadsTheIntermediatesFourChannelPcm() {
-        val dir = System.getenv("KLIPP_PRORES_MEDIA")
-        assumeTrue("KLIPP_PRORES_MEDIA not set", dir != null)
-        val f = File(dir!!, "inter_4ch_check.mov")
-        assumeTrue(f.isFile)
+        val f = TestMedia.prores("inter_4ch_check.mov")
         val ctx = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
         val ex = androidx.media3.inspector.MediaExtractorCompat(androidx.media3.extractor.DefaultExtractorsFactory(), androidx.media3.datasource.DefaultDataSource.Factory(ctx))
         try {

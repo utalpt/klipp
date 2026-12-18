@@ -117,6 +117,8 @@
     <string name="panels_normalize_done">Normalization %1$+.1f dB → %2$.1f LUFS</string>
     <string name="panels_normalize_limiter">Normalized to %1$.1f LUFS – a limiter on the mix takes the highest peaks down by up to %2$.1f dB</string>
     <string name="panels_normalize_remove">Remove normalization</string>
+    <string name="panels_normalize_changed">The sound changed while it was measured – nothing was changed, measure again</string>
+    <string name="panels_normalize_short">Normalized to %1$.1f LUFS – short of the target %2$.0f: a limiter on the mix takes the highest peaks down by up to %3$.1f dB</string>
     <string name="panels_target">Target</string>
     <string name="panels_volume_automation">Volume automation</string>
     <string name="panels_automation_hint">◆ adds a keyframe at the playhead with the fader\'s value (or removes the one already there). With keyframes the fader follows them, and dragging it writes a new keyframe.</string>
@@ -183,4 +185,11 @@
     <string name="panels_left_place">Place</string>
     <string name="panels_left_drop">Delete</string>
     <string name="panels_left_drop_sure">Yes, delete</string>
+    <string name="properties_channels">Channels</string>
+    <string name="properties_channels_assumed">The file doesn\'t say where its %1$d channels play – Klipp assumes the marked order. Pick the right one if it sounds wrong.</string>
+    <string name="properties_channels_file">Where the channels play, as the file says.</string>
+    <string name="properties_channels_chosen">Your choice of where the channels play.</string>
+    <string name="properties_channels_separate">Separate (each on both sides)</string>
+    <string name="properties_channels_reset">As the file says</string>
+    <string name="channel_layout_assumed">%1$s: the file doesn\'t say where its channels play – Klipp assumes %2$s. Change it under the clip\'s Properties → Volume.</string>
 </resources>

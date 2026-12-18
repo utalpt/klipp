@@ -22,6 +22,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import se.gendut.klipp.R
 import se.gendut.klipp.Str
+import se.gendut.klipp.engine.QtMeta.setSource
 
 /**
  * A file's audio streams (Android's extractor: each audio track's channel count, in file order – the engine's
@@ -98,16 +99,22 @@ object AudioStreams {
         val r = runCatching {
             val ex = MediaExtractor()
             try {
-                ex.setDataSource(context, uri, null)
-                (0 until ex.trackCount).map { ex.getTrackFormat(it) }.filter { it.getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true }
-                    .map { f -> if (f.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) f.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 2 }
+                ex.setSource(context, uri)
+                val formats = (0 until ex.trackCount).map { ex.getTrackFormat(it) }.filter { it.getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true }
+                formats.map { f -> if (f.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) f.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 2 }.also { n ->
+                    // (a stream's layout, when its format names it; else its decoder is asked in the background – F15)
+                    for ((s, f) in formats.withIndex()) if (n[s] > 2 && f.containsKey(MediaFormat.KEY_CHANNEL_MASK))
+                        ChannelLayouts.fromMask(f.getInteger(MediaFormat.KEY_CHANNEL_MASK), n[s])?.let { ChannelLayouts.learned(uri, s, it) }
+                }
             } finally { ex.release() }
         }.getOrNull() ?: return null
         counts[k] = r
+        ChannelLayouts.probe(context, uri, r)
         return r
     }
 
-    private fun key(uri: Uri, stream: Int) = "$uri#$stream"
+    /** A stream's key: the address, its generation ([SourceIds], F08) and the stream. */
+    private fun key(uri: Uri, stream: Int) = "$uri|${SourceIds.tag(uri)}#$stream"
 
     /** Stream [stream]'s stand-in when it is ready, else null ([ensure] makes it). */
     fun standIn(uri: Uri, stream: Int): Uri? {
@@ -122,7 +129,7 @@ object AudioStreams {
 
     private fun fileFor(c: Context, uri: Uri, stream: Int): File {
         val id = identities[uri.toString()] ?: identity(c, uri).also { identities[uri.toString()] = it }
-        val h = MessageDigest.getInstance("SHA-1").digest("$uri|$id|$stream|v$VERSION".toByteArray()).joinToString("") { "%02x".format(it) }.take(24)
+        val h = MessageDigest.getInstance("SHA-1").digest("$uri|$id|${SourceIds.tag(uri)}|$stream|v$VERSION".toByteArray()).joinToString("") { "%02x".format(it) }.take(24)
         return File(dir(c), "v$VERSION-$h.wav")
     }
 
@@ -130,7 +137,13 @@ object AudioStreams {
      * The file's size and change time ("size:time", −1 for what the provider doesn't give): a file replaced under the
      * same address is another file – its verdict and stand-ins are its own.
      */
-    internal fun identity(c: Context, uri: Uri): String {
+    internal fun identity(c: Context, uri: Uri): String = cheapIdentity(c, uri) + ":" + SourceIds.tag(uri)
+
+    /**
+     * The size and change time; with the content's generation ([identity], F08) a file replaced with the same size and
+     * time is another file too – its verdict and stand-ins were keyed by the first two alone.
+     */
+    private fun cheapIdentity(c: Context, uri: Uri): String {
         if (uri.scheme == "file") { val f = File(uri.path ?: ""); return "${if (f.isFile) f.length() else -1}:${if (f.isFile) f.lastModified() else -1}" }
         var size = -1L
         var time = -1L
@@ -375,6 +388,8 @@ object AudioStreams {
     /** A verdict reached ([stored]: one kept from before): kept, and the player told when it changes what it plays. */
     private fun apply(c: Context, uri: Uri, before: Checked?, now: Checked, stored: Boolean) {
         val k = uri.toString()
+        // (a verdict on a generation of the file that is no longer the current one: the old file's – not kept, F08)
+        if (!now.identity.startsWith("-1:") && !now.identity.endsWith(":" + SourceIds.tag(uri))) return
         if (before != null && before.identity != now.identity) { forget(k); probe(c, uri) }
         identities[k] = now.identity
         timings[k] = now
@@ -560,8 +575,17 @@ object AudioStreams {
     private fun forget(k: String) {
         told.removeIf { it.startsWith("$k#") }
         counts.remove(k)
-        ready.keys.removeIf { it.startsWith("$k#") }
-        failed.keys.removeIf { it.startsWith("$k#") }
+        ready.keys.removeIf { it.startsWith("$k#") || it.startsWith("$k|") }
+        failed.keys.removeIf { it.startsWith("$k#") || it.startsWith("$k|") }
+    }
+
+    /** [uri]'s content changed ([SourceIds], F08): its channel counts, timing verdict and stand-ins are the old file's. */
+    fun sourceChanged(uri: Uri) {
+        val k = uri.toString()
+        forget(k)
+        timings.remove(k)
+        identities.remove(k)
+        main.post { revision++ }
     }
 
     /**
@@ -908,7 +932,7 @@ object AudioStreams {
     /** What a stand-in is decoded from: the player's extractor (Media3's) or the device's (Android's), one interface. */
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     private class Src(c: Context, uri: Uri, player: Boolean) {
-        private val a: MediaExtractor? = if (player) null else MediaExtractor().also { e -> try { e.setDataSource(c, uri, null) } catch (t: Throwable) { e.release(); throw t } }
+        private val a: MediaExtractor? = if (player) null else MediaExtractor().also { e -> try { e.setSource(c, uri) } catch (t: Throwable) { e.release(); throw t } }
         private val m = if (!player) null else androidx.media3.inspector.MediaExtractorCompat(androidx.media3.extractor.DefaultExtractorsFactory(),
             androidx.media3.datasource.DefaultDataSource.Factory(c)).also { e -> try { e.setDataSource(uri, 0) } catch (t: Throwable) { e.release(); throw t } }
         val trackCount: Int get() = a?.trackCount ?: m!!.trackCount

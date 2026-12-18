@@ -54,11 +54,24 @@
     <string name="playback_create_file_failed">Kunde inte skapa filen</string>
     <string name="playback_write_file_failed">Kunde inte skriva filen</string>
     <string name="playback_place_unreachable">%1$s gick inte att nå – sparad i Filmer/Klipp i stället</string>
+    <string name="playback_made_8bit">gjord i 8 bitar – 10-bitarskodaren misslyckades</string>
     <!-- ProRes import (engine/ProRes.kt) -->
     <string name="prores_converting">%1$s konverteras från ProRes – telefonen kan inte spela ProRes som den är</string>
     <string name="prores_ready">%1$s är konverterad och klar att redigera</string>
+    <plurals name="prores_ready_streams_dropped">
+        <item quantity="one">%1$s är konverterad och klar att redigera – %2$d av dess ljudströmmar kunde inte behållas och är tyst</item>
+        <item quantity="other">%1$s är konverterad och klar att redigera – %2$d av dess ljudströmmar kunde inte behållas och är tysta</item>
+    </plurals>
     <string name="prores_failed">%1$s kunde inte konverteras från ProRes: %2$s</string>
     <string name="prores_export_failed">Exporten behöver %1$s, som inte kunde konverteras från ProRes: %2$s</string>
     <string name="prores_no_decoder">ProRes-avkodaren saknas i det här bygget av Klipp</string>
     <string name="prores_no_encoder">telefonen har ingen HEVC-kodare för %1$d × %2$d</string>
+    <string name="playback_source_unreadable">%1$s går inte att läsa – exporten stoppades</string>
+    <string name="playback_source_changed_during">%1$s ändrades medan den exporterades – filen sparades inte; exportera igen</string>
+    <string name="playback_source_changed_before">%1$s hade ändrats när exporten började – projektet följer nu den nya filen; exportera igen</string>
+    <string name="playback_source_unreadable_after">%1$s gick inte att läsa efter exporten för att se att den var oförändrad – filen sparades inte; exportera igen</string>
+    <string name="export_sources_no_space">Det finns inte plats att kopiera källorna före exporten (behöver %1$s, %2$s ledigt) – frigör utrymme eller välj På plats under Källorna</string>
+    <string name="export_sources_no_space_during">Utrymmet tog slut medan %1$s kopierades för exporten – frigör utrymme och exportera igen</string>
+    <string name="export_sources_unstable">%1$s ändrades hela tiden medan den kopierades för exporten – exporten stoppades; exportera igen när inget skriver filen</string>
+    <string name="export_sources_unreadable_copy">Kopian av %1$s kunde inte sparas – exporten stoppades</string>
 </resources>

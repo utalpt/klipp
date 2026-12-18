@@ -93,8 +93,79 @@ object McrawConvert {
      * [camWb] (Klipp Lab): the white balance the develop was made with, as gains on the camera's channels over as shot.
      * [unreadable]: the failure lies in the file itself (not a RAW video Klipp reads, it can't be opened, too many frames
      * can't be read) – developing it again gives the same; a placeholder for it is taken out of the project.
+     * [soundLost]: the source has sound, the develop was made without it – why (said at the import, kept with the develop,
+     * see [McrawStore.Info.soundLost]); null when the sound is in the file or the source has none.
+     * [codecStuck]: not developed because a call in the phone's codec or storage never returned – this develop's, or
+     * earlier ones' (refused, see [RawJobs]): nothing to do with the file, so a placeholder for it stays.
      */
-    class Result(val uri: Uri?, val summary: String, val log: String, val camWb: FloatArray? = null, val unreadable: Boolean = false)
+    class Result(val uri: Uri?, val summary: String, val log: String, val unreadable: Boolean = false, val soundLost: SoundLoss? = null,
+                 val codecStuck: Boolean = false,
+                 /** Klipp Lab: the white balance the develop was made with, as gains on the camera's channels over as shot. */
+                 val camWb: FloatArray? = null)
+
+    /** A develop not made because a call never returned ([RawJobs.Ended.Stuck] in [what]), or refused ([RawJobs.refusal]). */
+    internal fun stuckResult(what: String?): Result =
+        if (what == null) Result(null, RawJobs.refusal() ?: se.gendut.klipp.Str.t(se.gendut.klipp.R.string.mcraw_stuck_refused), "", codecStuck = true)
+        else Result(null, se.gendut.klipp.Str.t(se.gendut.klipp.R.string.mcraw_stuck, what), "stuck in $what", codecStuck = true)
+
+    /**
+     * What a develop has open at its end ([name]), let go by [letGo]: its [stop] (none for a surface or a file) and its
+     * [release] or close.
+     */
+    internal class Open(val name: String, val stop: (() -> Unit)?, val release: () -> Unit)
+
+    /**
+     * Lets [open] go, in order, on the develop's own thread – each stop and release a call of its own ([RawJobs.Job.call]):
+     * a stop that throws still has its release; a call that never returns leaves the develop stuck right there, and
+     * nothing after it is let go (a muxer's file descriptor isn't closed under a muxer that may still write). The errors,
+     * by name.
+     */
+    internal fun letGo(job: RawJobs.Job, open: List<Open>): List<Pair<String, Throwable>> {
+        val errors = ArrayList<Pair<String, Throwable>>()
+        for (o in open) {
+            o.stop?.let { s -> job.call("${o.name}: stop()", block = s)?.let { errors += "${o.name}: stop()" to it } }
+            job.call("${o.name}: release()", block = o.release)?.let { errors += "${o.name}: release()" to it }
+        }
+        return errors
+    }
+
+    /**
+     * Why a develop is without the sound its source has (A15-F19 – it went in as if the source had none): [reason] one of
+     * [SLOW], [FAILED], [LATE]; [detail] the error's own words (for [FAILED]).
+     */
+    data class SoundLoss(val reason: String, val detail: String? = null) {
+        companion object {
+            /** The sound wasn't done [SOUND_WAIT_S] after the picture. */
+            const val SLOW = "slow"
+            /** Reading or encoding it failed (a codec that stopped answering, a sound file that can't be read …). */
+            const val FAILED = "failed"
+            /** It was ready only after the file had begun without a track for it. */
+            const val LATE = "late"
+        }
+    }
+
+    /**
+     * Why the file is without the source's sound, from how the develop's sound ([DevelopSound]) ended: not [done] in time,
+     * with a [failure], [encoded] but no track for it ([tracked]), or nothing out of the encoder. Null when it is in the
+     * file ([muxed]) or the source turned out to have none (done, no error, nothing encoded).
+     */
+    internal fun soundLoss(muxed: Boolean, done: Boolean, failure: Throwable?, encoded: Boolean, tracked: Boolean): SoundLoss? = when {
+        muxed -> null
+        !done -> SoundLoss(SoundLoss.SLOW)
+        failure != null -> SoundLoss(SoundLoss.FAILED, failure.message ?: failure.javaClass.simpleName)
+        encoded && !tracked -> SoundLoss(SoundLoss.LATE)
+        encoded -> SoundLoss(SoundLoss.FAILED, "nothing came out of the sound encoder")
+        else -> null
+    }
+
+    /** The summary's words for the sound (the develop's log, English like the rest of it). */
+    internal fun soundText(muxed: Boolean, lost: SoundLoss?): String = when {
+        muxed -> " with sound"
+        lost == null -> ", no sound (the source has none)"
+        lost.reason == SoundLoss.SLOW -> ", WITHOUT the source's sound (not ready ${SOUND_WAIT_S} s after the picture)"
+        lost.reason == SoundLoss.LATE -> ", WITHOUT the source's sound (ready too late for the file)"
+        else -> ", WITHOUT the source's sound (${lost.detail ?: "it failed"})"
+    }
 
     /** Not room on the phone for the develop ([need] bytes with a reserve, [free] free) – said before it starts. */
     class NoRoom(val need: Long, val free: Long) : Exception(
@@ -104,11 +175,14 @@ object McrawConvert {
     private class Unreadable(message: String) : Exception(message)
 
     /**
-     * [draft]: half size, each 2×2 CFA block one pixel (no demosaic) – a quick develop for playback; the full one is
-     * made for the export.
-     */
-    /**
-     * Develops [src] into [outFile] (written as .part, renamed when done) at [ei] (≤ 0: Auto, see [autoEi]) into [out].
+     * Develops [src] into [outFile] (written as .part, renamed when done) at [ei] (≤ 0: Auto, see [autoEi]) into [out]
+     * (an [OpenDrt.Input] key). [draft]: half size, each 2×2 CFA block one pixel (no demosaic) – a quick develop for
+     * editing; the full one follows (McrawStore). Blocking: call off the main thread.
+     *
+     * The develop runs on a thread of its own that owns everything it opens ([RawJobs]); this returns when it ends – or
+     * as soon as one of its calls hangs past its time, as stuck ([Result.codecStuck]), the thread left where it hangs.
+     * With [RawJobs.MAX_STUCK] develops stuck it is refused at once.
+     *
      * Klipp Lab: [outFile] null = Movies/Klipp Lab (the MCRAW test), [ei] null = the RAW tab's EI; [camWb] white balance
      * already in a develop (camera gains over as shot, see [Result.camWb]); [liveWb] white balance to bake in on top
      * (gains on a log gamut's primaries: gamut key, gains - as the clip's input).
@@ -116,22 +190,37 @@ object McrawConvert {
     fun convert(ctx: Context, src: Uri, outFile: java.io.File?, ei: Int?, out: String = OpenDrt.Input.SLOG3.key,
                 draft: Boolean = false, high: Boolean = false, camWb: FloatArray? = null, liveWb: Pair<String, FloatArray>? = null,
                 progress: (Float) -> Unit): Result {
+        if (RawJobs.refusal() != null) return stuckResult(null)
         val outIn = OpenDrt.Input.of(out)
-        // Klipp Lab: the develop runs below the app's own threads (decoding, sound and drawing alike), so the app stays
-        // responsive while clips develop – the screen was hard to use during an import
-        val myTid = android.os.Process.myTid()
-        val oldPriority = runCatching { android.os.Process.getThreadPriority(myTid) }.getOrDefault(0)
-        runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND) }
-        try { return convert0(ctx, src, draft, outFile, ei, outIn, high, camWb, liveWb, progress) }
-        finally { runCatching { android.os.Process.setThreadPriority(myTid, oldPriority) } }
+        val ended = RawJobs.run("develop") { job ->
+            // the develop runs below the app's own threads (decoding, sound and drawing alike), so the app stays responsive
+            // while clips develop – the screen was hard to use during an import
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND) }
+            // (a develop given up on says nothing more: its progress would stand for the next one's)
+            convert0(ctx, src, draft, outFile, ei, outIn, high, camWb, liveWb, job) { p -> if (!job.abandoned) progress(p) }
+        }
+        return when (ended) {
+            is RawJobs.Ended.Done -> ended.value
+            // (said in the crash report's trail by RawJobs – no file written here: the storage may be what hangs)
+            is RawJobs.Ended.Stuck -> stuckResult(ended.what)
+        }
     }
 
+    /**
+     * [autoEi] for the develop's file name, on a thread of its own (a native read of the file, which can hang with the
+     * storage): the EI (null: it couldn't be measured), or stuck.
+     */
+    internal fun autoEiJob(ctx: Context, src: Uri): RawJobs.Ended<Int?> =
+        RawJobs.run("auto-ei") { job -> job.step("measuring the exposure (native read of the middle frame)"); autoEi(ctx, src) }
+
     private fun convert0(ctx: Context, src: Uri, draft: Boolean, outFile: java.io.File?, ei: Int?, outIn: OpenDrt.Input,
-                         high: Boolean, camWb: FloatArray?, liveWb: Pair<String, FloatArray>?, progress: (Float) -> Unit): Result {
+                         high: Boolean, camWb: FloatArray?, liveWb: Pair<String, FloatArray>?, job: RawJobs.Job,
+                         progress: (Float) -> Unit): Result {
         val tCall = System.nanoTime()
         val log = StringBuilder()
         // (the sound thread writes here too)
         fun line(s: String) { synchronized(log) { log.append(s).append('\n') } }
+        job.step("opening the RAW video")
         val lib = RawLib.of(ctx, src) ?: return Result(null, "Not a RAW video Klipp develops (MCRAW, RRAW or a DNG folder)", "", unreadable = true)
         if (!lib.available) return Result(null, "RAW library not loaded", "")
         val name = runCatching {
@@ -140,7 +229,11 @@ object McrawConvert {
         val source = lib.openSource(ctx, src) ?: return Result(null, "Could not open it as RAW video (MCRAW, RRAW or a DNG folder)", "", unreadable = true)
         val h = source.h
         var outUri: Uri? = null
+        // (a part file of this develop's own: one stuck with its muxer on a part file must never share it with the next
+        // develop of the same file and settings; Klipp Lab: none for a develop written through MediaStore)
+        val part = outFile?.let { java.io.File(it.path + "." + job.id + ".part") }
         try {
+            job.step("reading the RAW video's details and its middle frame (native)")
             val info = JSONObject(lib.info(h))
             val c = info.getJSONObject("container")
             val frames = info.getJSONArray("frames")
@@ -162,7 +255,6 @@ object McrawConvert {
             // all at the black level with no noise, are left out – the clip is the picture's own height
             val blackMax = (c.optJSONArray("blackLevel")?.let { a -> (0 until a.length()).maxOf { a.getDouble(it) } } ?: 0.0).toInt() + 1
             val probeBuf = ByteBuffer.allocateDirect(w * hh * 2)
-            info.optJSONObject("dng")?.let { d -> line("DNG folder: ${d.optInt("missing")} of $n frames missing in the recording (repeated), ${d.optInt("bits")}-bit, ${d.optDouble("frameRate")} fps tag") }
             val empty = if (lib.decodeTo(h, n / 2, probeBuf) != null) lib.emptyBottomRows(h, blackMax) else 0
             val ch = if (empty >= hh / 20) ((hh - empty) / 16 * 16).coerceAtLeast(16) else hh
             if (ch != hh) line("picture height: $ch of $hh (the rest is padding)")
@@ -183,6 +275,7 @@ object McrawConvert {
             if (roomFree < roomNeed) throw NoRoom(roomNeed, roomFree)
 
             val tAuto = System.nanoTime()
+            job.step("measuring the exposure (native read of the middle frame)")
             val eiSet = (ei ?: se.gendut.klipp.McrawFolder.ei(ctx)).takeIf { it > 0 }
             val ei = eiSet ?: autoEi(ctx, src) ?: 800
             if (eiSet == null) line("auto EI: $ei in ${ms(System.nanoTime() - tAuto)} ms")
@@ -193,9 +286,9 @@ object McrawConvert {
             val wbCam = cameraWb(c, ff, camWb, liveWb)
             if (wbCam.any { kotlin.math.abs(it - 1f) > 1e-4f }) line("white balance over as shot (camera R G B): ${wbCam.joinToString { "%.4f".format(it) }}")
 
+            job.step("creating the output file")
             // output file: the given one (written as .part, renamed when done), else in Movies/Klipp Lab
             val base = name.substringBeforeLast('.')
-            val part = outFile?.let { java.io.File(it.path + ".part") }
             if (part != null) {
                 part.parentFile?.mkdirs()
                 outUri = Uri.fromFile(outFile)
@@ -214,23 +307,17 @@ object McrawConvert {
 
             val tStart = System.nanoTime()
             line("before the frames: ${ms(tStart - tCall)} ms (open, picture height, EI, colour, output file)")
-            // the sound: AAC, encoded on its own thread while the frames are developed (it took 2-4 s before them).
-            // The muxer needs its format to start, which the encoder gives at once; the samples are written at the end.
-            val soundFormat = java.util.concurrent.CompletableFuture<MediaFormat?>()
-            var sound: Sound? = null
-            var soundMs = 0L
+            // the sound: AAC, encoded on its own thread while the frames are developed (it took 2-4 s before them), through
+            // a handle of its own on the source (DevelopSound: never this one, closed when the develop ends). The muxer
+            // needs its format to start, which the encoder gives at once; the samples are written at the end.
+            val rate = info.optInt("audioRate"); val channels = info.optInt("audioChannels")
+            // (Klipp Lab: the picture's length, for sound that would run past it - see encodeAudio)
+            val sound = soundFor(lib, ctx, src, rate, channels, t0ns, (frames.getLong(n - 1) - t0ns) / 1e9 + 1 / fps, ::line)?.start()
             // (the sound is in the file only when its track was added and its samples written – the summary says so)
             var soundMuxed = false
-            val soundThread = Thread {
-                runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND) }
-                val ts = System.nanoTime()
-                sound = runCatching { encodeAudio(lib, h, info.optInt("audioRate"), info.optInt("audioChannels"), t0ns,
-                    (frames.getLong(n - 1) - t0ns) / 1e9 + 1 / fps, ::line) { soundFormat.complete(it) } }
-                    .onFailure { line("sound: failed – $it") }.getOrNull()
-                soundFormat.complete(null)
-                soundMs = (System.nanoTime() - ts) / 1_000_000
-            }.apply { this.name = "mcraw-sound"; start() }
-            // Klipp Lab: where the time goes, per stage (for optimizing): decode on the reader thread; on this one the
+            // (the source has sound but the file is made without it: why – said, and kept with the develop)
+            var soundLost: SoundLoss? = null
+            // where the time goes, per stage (for optimizing): decode on the reader thread; on this one the
             // wait for a decoded frame, the upload and draw (texture upload is a CPU copy), the swap (blocks when the
             // encoder has no free input buffer or the GPU is behind) and the drain to the muxer
             val tDecode = java.util.concurrent.atomic.AtomicLong(0)
@@ -268,6 +355,24 @@ object McrawConvert {
                     } finally { rs?.close() }
                 }.apply { this.name = "mcraw-read-$t"; start() }
             }
+            // a develop given up on as stuck (its own thread left where it hangs): its readers and its sound are told to stop
+            // – a flag and an interrupt, nothing closed – and let their own handles and codec go as they end
+            job.onAbandon { stop.set(true); readers.forEach { it.interrupt() }; sound?.stop() }
+            // the readers told to stop (once the frames are all read, or on the way out): a reader still in a native read
+            // after its wait goes on with its own handle and counts as stuck until it returns (RawJobs.linger)
+            var readersStopped = false
+            fun stopReaders() {
+                if (readersStopped) return
+                readersStopped = true
+                stop.set(true)
+                readers.forEach { it.interrupt() }
+                job.step("waiting for the frame readers")
+                readers.forEach { it.join(2000) }
+                readers.filter { it.isAlive }.forEach {
+                    line("${it.name}: still reading after 2 s – left with its own handle")
+                    RawJobs.linger(job, it, "${it.name} (a native read of the RAW file, on its own handle)")
+                }
+            }
 
             var encoded = 0
             var failed = 0
@@ -292,12 +397,14 @@ object McrawConvert {
                     setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
                     setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
                 }
+                job.step("starting the video encoder ($codecName)")
                 val codec = MediaCodec.createByCodecName(codecName)
                 openCodec = codec
                 codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                 val inputSurface = codec.createInputSurface()
                 openSurface = inputSurface
                 codec.start()
+                job.step("starting the muxer")
                 val muxer = MediaMuxer(outPfd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
                 openMuxer = muxer
                 if (rotation != 0) muxer.setOrientationHint(rotation)
@@ -330,9 +437,11 @@ object McrawConvert {
                                 // FLAC takes a while – F118: after 10 s the video went on without it, silently). Waited
                                 // for until the sound thread ends (it completes it, with null when there is none), at most
                                 // SOUND_WAIT_S
-                                audioTrack = runCatching { soundFormat.get(SOUND_WAIT_S, java.util.concurrent.TimeUnit.SECONDS) }
-                                    .onFailure { line("sound: no format after $SOUND_WAIT_S s – the video without it") }
-                                    .getOrNull()?.let { muxer.addTrack(it) } ?: -1
+                                job.step("waiting for the sound's format", SOUND_WAIT_S * 1000 + RawJobs.stepMs)
+                                audioTrack = sound?.format(SOUND_WAIT_S)?.let { f ->
+                                    runCatching { muxer.addTrack(f) }.onFailure { line("sound: its track couldn't be added – $it") }.getOrNull()
+                                } ?: -1
+                                if (sound != null && audioTrack < 0 && !sound.done) line("sound: no format after $SOUND_WAIT_S s – the video without it")
                                 muxer.start()
                             }
                             i >= 0 -> {
@@ -351,15 +460,20 @@ object McrawConvert {
                 var lastPts = Long.MIN_VALUE
                 var stepped = 0
                 val frameNs = (1e9 / fps).toLong().coerceAtLeast(1L)
+                job.step("setting up the GPU")
                 val gl = Gl(inputSurface, w, hh, ch, ow, oh)
                 try {
                     gl.setup(cfa, c, camToOut, headroom(ei), draft, outIn.oetf)
                     gl.wbCam = wbCam
                     for (k in 0 until n) {
                         var t = System.nanoTime()
+                        // (each part of a frame a step of its own: a hang is named where it is – the readers' native read,
+                        // the swap into the encoder's surface, the muxer's write)
+                        job.step("frame $k of $n: waiting for its read")
                         val f = readyQ[k % READERS].poll(20, java.util.concurrent.TimeUnit.SECONDS) ?: error("reading the frames stopped at $k")
                         var t2 = System.nanoTime(); tWait += t2 - t; t = t2
                         if (f.meta == null) { failed++; free.put(f.buf); continue }
+                        job.step("frame $k of $n: drawing it into the encoder's surface (eglSwapBuffers)")
                         gl.drawFrame(f.buf, f.meta, c)
                         free.put(f.buf)
                         t2 = System.nanoTime(); tDraw += t2 - t; t = t2
@@ -369,34 +483,64 @@ object McrawConvert {
                         gl.present(pts)
                         t2 = System.nanoTime(); tSwap += t2 - t; t = t2
                         encoded++
+                        job.step("frame $k of $n: the encoder's output into the muxer")
                         drain(false)
                         tDrain += System.nanoTime() - t
                         if (k % 4 == 0) progress(k / n.toFloat())
                     }
-                } finally { uploadNs = gl.tUpload; gl.release() }
+                } finally {
+                    uploadNs = gl.tUpload
+                    job.call("EGL: release()") { gl.release() }?.let { line("EGL release: $it") }
+                }
+                // every frame read: the readers go before the encoder's end (one hanging there would leave them waiting)
+                stopReaders()
                 if (stepped > 0) line("frame times: $stepped did not move on – each put one frame after the one before")
                 val tEnd = System.nanoTime()
-                codec.signalEndOfInputStream()
+                job.call("video encoder: signalEndOfInputStream()") { codec.signalEndOfInputStream() }?.let { throw it }
+                job.step("video encoder: its last frames")
                 drain(true)
                 line("end of stream: ${ms(System.nanoTime() - tEnd)} ms")
-                codec.stop(); codec.release(); openCodec = null
+                // (each a call of its own: one that hangs leaves the develop stuck there, nothing let go under it; a stop
+                // that throws still has its release)
+                openCodec = null
+                letGo(job, listOf(Open("video encoder", codec::stop, codec::release))).forEach { (what, e) -> line("$what: $e") }
                 val tJoin = System.nanoTime()
-                soundThread.join()
-                line("sound: encoded in $soundMs ms beside the frames (waited ${ms(System.nanoTime() - tJoin)} ms at the end)")
-                val snd = sound
+                // at most SOUND_WAIT_S: the sound not done by then is left out (said, see soundLoss) – the join had no
+                // limit, and a stalled sound encoder held the develop for good (A15-F19). A sound given up on is told to
+                // stop and ends by itself, on its own handle and encoder.
+                job.step("waiting for the sound", SOUND_WAIT_S * 1000 + RawJobs.stepMs)
+                val snd = sound?.await(SOUND_WAIT_S * 1000L)
+                when {
+                    sound == null -> Unit
+                    !sound.inTime -> line("sound: not done after $SOUND_WAIT_S s – the video without it")
+                    sound.failure != null -> line("sound: failed – ${sound.failure}")
+                    else -> line("sound: encoded in ${sound.ms} ms beside the frames (waited ${ms(System.nanoTime() - tJoin)} ms at the end)")
+                }
                 if (snd != null) line("sound: ${snd.samples.size} AAC frames, starts at ${"%.3f".format(snd.offsetUs / 1e6)} s")
+                job.step("writing the sound into the file")
                 if (snd != null && audioTrack >= 0 && track >= 0) { for ((data, bi) in snd.samples) muxer.writeSampleData(audioTrack, ByteBuffer.wrap(data), bi); soundMuxed = snd.samples.isNotEmpty() }
                 else if (snd != null) line("sound: encoded but not in the file (no track for it)")
-                if (track >= 0) muxer.stop()
-                muxer.release(); openMuxer = null
+                soundLost = sound?.let { soundLoss(muxed = soundMuxed, done = it.inTime, failure = it.failure, encoded = snd != null, tracked = audioTrack >= 0) }
+                // the muxer's stop writes the file's index: an error there is no develop – after its release
+                val muxErr = if (track >= 0) job.call("muxer: stop()") { muxer.stop() } else null
+                openMuxer = null
+                letGo(job, listOf(Open("muxer", null, muxer::release))).forEach { (what, e) -> line("$what: $e") }
+                muxErr?.let { throw it }
             } finally {
-                openCodec?.let { c -> runCatching { c.stop() }; runCatching { c.release() } }
-                runCatching { openSurface?.release() }
-                openMuxer?.let { m -> runCatching { m.release() } }
-                stop.set(true)
-                readers.forEach { it.interrupt() }; readers.forEach { it.join(2000) }
-                soundThread.join(30_000) // it reads the file's handle, closed after this
-                outPfd.close()
+                // what is still open after a failure on the way, let go on this thread – the same calls, each with its time
+                // (one that hangs leaves the develop stuck, and what comes after it stays open: never closed under it)
+                letGo(job, listOfNotNull(
+                    openCodec?.let { c -> Open("video encoder", c::stop, c::release) },
+                    openSurface?.let { s -> Open("encoder surface", null, s::release) },
+                    openMuxer?.let { m -> Open("muxer", null, m::release) },
+                )).forEach { (what, e) -> line("$what: $e") }
+                openCodec = null; openSurface = null; openMuxer = null
+                stopReaders()
+                // (the sound reads its own handle and encodes with its own codec – nothing here is closed under it; one
+                // still running after its grace counts as stuck)
+                sound?.stop()
+                sound?.lingerAs(job)
+                job.call("output file: close()") { outPfd.close() }?.let { line("output file close: $it") }
             }
             val secs = (System.nanoTime() - tStart) / 1e9
             val per = encoded.coerceAtLeast(1) * 1e6
@@ -407,24 +551,30 @@ object McrawConvert {
             // are said; many, or all, are no develop (F115: any number went in as a good develop). Checked once the
             // encoder and the muxer are closed – the part file goes with the failure
             if (failed > 0 && (encoded == 0 || failed * 10 > n)) throw Unreadable("$failed of $n frames couldn't be read")
+            // a develop given up on as stuck puts nothing in place, whatever came back since (its caller was told)
+            if (!job.publish()) {
+                runCatching { part?.delete() }; outUri?.takeIf { part == null }?.let { u -> runCatching { ctx.contentResolver.delete(u, null, null) } }
+                return stuckResult(job.what)
+            }
+            job.step("putting the file in place")
             if (part != null) { if (!part.renameTo(outFile!!)) error("could not write ${outFile.name}") }
             else ctx.contentResolver.update(outUri!!, ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }, null, null)
             progress(1f)
             line("encoded $encoded frames (failed $failed) in ${"%.1f".format(secs)} s → ${"%.1f".format(encoded / secs)} fps (${"%.2f".format(encoded / secs / fps)}× real time)")
             val summary = "Converted $encoded frames in ${"%.1f".format(secs)} s (${"%.1f".format(encoded / secs)} fps, ${"%.2f".format(encoded / secs / fps)}× real time)" +
                 (if (failed > 0) " – $failed unreadable frame${if (failed == 1) "" else "s"} left out (the frame before holds)" else "") + "\n" +
-                (outFile?.name ?: "Movies/Klipp Lab/${base}_SLog3${if (draft) "_draft" else ""}.mp4") + " – " + "${ow}×$oh 10-bit HEVC${if (soundMuxed) " with sound" else ", no sound"}. In Klipp: input ${outIn.label}, developed at EI $ei."
+                (outFile?.name ?: "Movies/Klipp Lab/${base}_SLog3${if (draft) "_draft" else ""}.mp4") + " – " + "${ow}×$oh 10-bit HEVC${soundText(soundMuxed, soundLost)}. In Klipp: input ${outIn.label}, developed at EI $ei."
             appendLog(ctx, summary, log)
-            return Result(outUri, summary, log.toString(), wbCam)
+            return Result(outUri, summary, log.toString(), soundLost = soundLost, camWb = wbCam)
         } catch (e: Throwable) {
             line("error: $e")
             appendLog(ctx, "Conversion failed: ${e.message}", log)
-            if (outFile != null) runCatching { java.io.File(outFile.path + ".part").delete() }
+            if (part != null) runCatching { part.delete() }
             else outUri?.let { runCatching { ctx.contentResolver.delete(it, null, null) } }
             // (a container whose details don't parse is the file's too; an encoder or a write that failed is not)
             return Result(null, "Conversion failed: ${e.message}", log.toString(), unreadable = e is Unreadable || e is org.json.JSONException)
         } finally {
-            source.close()
+            job.call("RAW source: close() (native)") { source.close() }
         }
     }
 
@@ -448,20 +598,38 @@ object McrawConvert {
         f.appendText("=== $stamp\n$summary\n$log\n")
     }
 
-    /** How long the video waits at its first frame for the sound's format (the sound thread ends sooner when there is none). */
-    private const val SOUND_WAIT_S = 180L
+    /**
+     * How long the video waits at its first frame for the sound's format (the sound thread ends sooner when there is none),
+     * and for the sound once the picture is done.
+     */
+    internal const val SOUND_WAIT_S = 180L
 
-    private class Sound(val format: MediaFormat, val samples: List<Pair<ByteArray, MediaCodec.BufferInfo>>, val offsetUs: Long)
+    internal class Sound(val format: MediaFormat, val samples: List<Pair<ByteArray, MediaCodec.BufferInfo>>, val offsetUs: Long)
+
+    /**
+     * The develop's sound ([DevelopSound], not started): [src]'s sound as AAC, read through a handle of its own on [src]
+     * ([RawLib.openSource]) – never the develop's own, which is closed when the develop ends whether the sound is done or
+     * not (A15-F19). Null when the source has none ([rate], [channels]).
+     */
+    internal fun soundFor(lib: RawLib, ctx: Context, src: Uri, rate: Int, channels: Int, t0ns: Long,
+                          videoSec: Double = 0.0, log: (String) -> Unit = {}): DevelopSound<MediaFormat, Sound>? {
+        if (rate <= 0 || channels <= 0) return null
+        return DevelopSound("mcraw-sound", { lib.openSource(ctx, src) }) { h, stop, onFormat ->
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND) }
+            encodeAudio(lib, h, rate, channels, t0ns, stop, videoSec, log, onFormat)
+        }
+    }
 
     /**
      * The file's sound as AAC (256 kb/s), timed against the first frame ([t0ns], the frames' clock). Sound before the
      * first frame is left out; when the clocks don't match (more than 2 s apart) it starts with the picture. Null when
-     * the file has none.
+     * the file has none. [cancelled]: the develop gave up on it – the read (where it runs a codec) and the encoder stop.
      */
-    private fun encodeAudio(lib: RawLib, h: Long, rate: Int, channels: Int, t0ns: Long, videoSec: Double = 0.0,
-                            log: (String) -> Unit = {}, onFormat: (MediaFormat) -> Unit = {}): Sound? {
+    private fun encodeAudio(lib: RawLib, h: Long, rate: Int, channels: Int, t0ns: Long, cancelled: () -> Boolean = { false },
+                            videoSec: Double = 0.0, log: (String) -> Unit = {}, onFormat: (MediaFormat) -> Unit = {}): Sound? {
         if (rate <= 0 || channels <= 0) return null
-        val (pcm, startNs) = lib.audio(h) ?: return null
+        val (pcm, startNs) = lib.audio(h, cancelled) ?: return null
+        if (cancelled()) error("stopped")
         var offsetUs = (startNs - t0ns) / 1000
         if (kotlin.math.abs(offsetUs) > 2_000_000) offsetUs = 0
         // Klipp Lab: sound timed to start late but as long as the picture (Rawr's .rraw: 588 ms late, then on past the
@@ -484,42 +652,42 @@ object McrawConvert {
             setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
         }
         val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
-        codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        codec.start()
         val out = ArrayList<Pair<ByteArray, MediaCodec.BufferInfo>>()
         var outFormat: MediaFormat? = null
         var pos = first
-        var inputDone = false
         val bi = MediaCodec.BufferInfo()
+        // (released whatever happens – a configure or start that throws too, and a stop() that throws, A15-F19)
         try {
-            while (true) {
-                if (!inputDone) {
-                    val ii = codec.dequeueInputBuffer(10_000)
-                    if (ii >= 0) {
-                        val ib = codec.getInputBuffer(ii)!!.order(ByteOrder.LITTLE_ENDIAN)
-                        val n = minOf(frames - pos, ib.capacity() / (2 * channels))
-                        val pts = offsetUs + (pos - first).toLong() * 1_000_000 / rate
-                        if (n <= 0) {
-                            codec.queueInputBuffer(ii, 0, 0, pts, MediaCodec.BUFFER_FLAG_END_OF_STREAM); inputDone = true
-                        } else {
-                            ib.clear(); ib.asShortBuffer().put(pcm, pos * channels, n * channels)
-                            codec.queueInputBuffer(ii, 0, n * channels * 2, pts, 0); pos += n
-                        }
+            codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            codec.start()
+            // (an encoder that stops answering, or the develop giving up on the sound, ends it with an error, A15-F19)
+            CodecLoop.run(
+                dequeueIn = { codec.dequeueInputBuffer(10_000) },
+                input = { ii ->
+                    val ib = codec.getInputBuffer(ii)!!.order(ByteOrder.LITTLE_ENDIAN)
+                    val n = minOf(frames - pos, ib.capacity() / (2 * channels))
+                    val pts = offsetUs + (pos - first).toLong() * 1_000_000 / rate
+                    if (n <= 0) {
+                        codec.queueInputBuffer(ii, 0, 0, pts, MediaCodec.BUFFER_FLAG_END_OF_STREAM); true
+                    } else {
+                        ib.clear(); ib.asShortBuffer().put(pcm, pos * channels, n * channels)
+                        codec.queueInputBuffer(ii, 0, n * channels * 2, pts, 0); pos += n; false
                     }
-                }
-                val oi = codec.dequeueOutputBuffer(bi, 10_000)
-                if (oi == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) { outFormat = codec.outputFormat; onFormat(codec.outputFormat) }
-                else if (oi >= 0) {
+                },
+                dequeueOut = { codec.dequeueOutputBuffer(bi, 10_000) },
+                output = { oi ->
                     if (bi.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0 && bi.size > 0) {
                         val ob = codec.getOutputBuffer(oi)!!
                         val data = ByteArray(bi.size); ob.position(bi.offset); ob.get(data)
                         out += data to MediaCodec.BufferInfo().apply { set(0, bi.size, bi.presentationTimeUs, bi.flags) }
                     }
                     codec.releaseOutputBuffer(oi, false)
-                    if (bi.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
-                }
-            }
-        } finally { codec.stop(); codec.release() }
+                    bi.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
+                },
+                onFormat = { outFormat = codec.outputFormat; onFormat(codec.outputFormat) },
+                cancelled = cancelled,
+            )
+        } finally { CodecLoop.close(codec) }
         return outFormat?.let { Sound(it, out, offsetUs) }
     }
 
@@ -825,7 +993,7 @@ object McrawConvert {
                 GLES30.glTexSubImage2D(GLES30.GL_TEXTURE_2D, 0, 0, 0, sw, sh, GLES30.GL_RGBA, GLES30.GL_FLOAT, data)
                 GLES30.glUniform1i(loc("useShade"), 1)
                 GLES30.glUniform2i(loc("grid"), sw, sh)
-                // Klipp Lab: a map over another area than the stored frame (Rawr's .rraw)
+                // a map over another area than the stored frame (Rawr's .rraw, #22): where the frame lies in it, its size
                 val so = meta.optJSONArray("lensShadingMapOrigin"); val ss = meta.optJSONArray("lensShadingMapSpan")
                 GLES30.glUniform2f(loc("shadeOrigin"), so?.optDouble(0, 0.0)?.toFloat() ?: 0f, so?.optDouble(1, 0.0)?.toFloat() ?: 0f)
                 GLES30.glUniform2f(loc("shadeSpan"), ss?.optDouble(0, 0.0)?.toFloat() ?: 0f, ss?.optDouble(1, 0.0)?.toFloat() ?: 0f)
@@ -908,7 +1076,7 @@ uniform ivec4 colorAt;
 uniform ivec4 shadeAt;
 uniform ivec2 size;   // the picture (rows from the top)
 uniform ivec2 full;   // the whole frame: the lens shading map covers it
-uniform vec2 shadeOrigin;   // Klipp Lab: the stored frame's place in the area the map covers (a .rraw's crop)
+uniform vec2 shadeOrigin;   // the stored frame's place in the area the map covers (a .rraw's crop; 0: the frame's own)
 uniform vec2 shadeSpan;     // and that area's size (0: the whole frame)
 uniform ivec2 grid;
 uniform int useShade;

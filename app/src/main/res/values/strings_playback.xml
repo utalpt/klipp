@@ -54,11 +54,24 @@
     <string name="playback_create_file_failed">Could not create the file</string>
     <string name="playback_write_file_failed">Could not write the file</string>
     <string name="playback_place_unreachable">%1$s could not be reached – saved to Movies/Klipp instead</string>
+    <string name="playback_made_8bit">made in 8-bit – the 10-bit encoder failed</string>
     <!-- ProRes import (engine/ProRes.kt) -->
     <string name="prores_converting">Converting %1$s from ProRes – the phone can\'t play ProRes as it is</string>
     <string name="prores_ready">%1$s is converted and ready to edit</string>
+    <plurals name="prores_ready_streams_dropped">
+        <item quantity="one">%1$s is converted and ready to edit – %2$d of its audio streams couldn\'t be kept and plays silent</item>
+        <item quantity="other">%1$s is converted and ready to edit – %2$d of its audio streams couldn\'t be kept and play silent</item>
+    </plurals>
     <string name="prores_failed">%1$s couldn\'t be converted from ProRes: %2$s</string>
     <string name="prores_export_failed">The export needs %1$s, which couldn\'t be converted from ProRes: %2$s</string>
     <string name="prores_no_decoder">the ProRes decoder is missing from this build of Klipp</string>
     <string name="prores_no_encoder">the phone has no HEVC encoder for %1$d × %2$d</string>
+    <string name="playback_source_unreadable">%1$s can\'t be read – the export stopped</string>
+    <string name="playback_source_changed_during">%1$s changed while it was exported – the file wasn\'t saved; export again</string>
+    <string name="playback_source_changed_before">%1$s changed when the export began – the project now follows the new file; export again</string>
+    <string name="playback_source_unreadable_after">%1$s couldn\'t be read after the export to check it was unchanged – the file wasn\'t saved; export again</string>
+    <string name="export_sources_no_space">Not enough space to copy the sources before the export (needs %1$s, %2$s free) – free some space, or choose In place under Sources</string>
+    <string name="export_sources_no_space_during">The space ran out while %1$s was copied for the export – free some space and export again</string>
+    <string name="export_sources_unstable">%1$s kept changing while it was copied for the export – the export stopped; export again when nothing writes the file</string>
+    <string name="export_sources_unreadable_copy">The copy of %1$s couldn\'t be kept – the export stopped</string>
 </resources>

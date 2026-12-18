@@ -41,6 +41,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.cancellation.CancellationException
 import se.gendut.klipp.R
 import se.gendut.klipp.Str
+import se.gendut.klipp.engine.QtMeta.setSource
 
 /**
  * Reverse (the engine's reverse). Media3 cannot play backwards, so the clip's source range is turned into a file that
@@ -59,7 +60,8 @@ object Reversals {
      * A reversed range [a, b] of [uri]: the video ([video], id [vid]) and the audio ([audio], id [aid]) – of the audio
      * stream [stream] (0 = the first; a stream k ≥ 1's rendition has no video).
      */
-    data class Rendition(val uri: String, val a: Double, val b: Double, val video: File?, val audio: File?, val vid: Long, val aid: Long, val stream: Int = 0)
+    /** [gen]: the source's generation it was made of ([SourceIds]) – one of an older file is never played (F08). */
+    data class Rendition(val uri: String, val a: Double, val b: Double, val video: File?, val audio: File?, val vid: Long, val aid: Long, val stream: Int = 0, val gen: Int = 1)
 
     /** Increments when a file is ready (playback is then rebuilt). */
     var revision by mutableIntStateOf(0)
@@ -106,8 +108,10 @@ object Reversals {
         return s0 to s0 + c.duration * kotlin.math.abs(c.speed)
     }
 
-    private fun covering(uri: String, s0: Double, s1: Double, audio: Boolean, stream: Int = 0): Rendition? =
-        ready.firstOrNull { it.uri == uri && it.a <= s0 + 1e-3 && it.b >= s1 - 1e-3 && (if (audio) it.audio != null && it.stream == stream else it.video != null) }
+    private fun covering(uri: String, s0: Double, s1: Double, audio: Boolean, stream: Int = 0): Rendition? {
+        val gen = SourceIds.gen(Uri.parse(uri))
+        return ready.firstOrNull { it.uri == uri && it.gen == gen && it.a <= s0 + 1e-3 && it.b >= s1 - 1e-3 && (if (audio) it.audio != null && it.stream == stream else it.video != null) }
+    }
 
     /**
      * The audio stream whose reversed file a clip of [uri] plays: its own for an audio clip (another stream's would be
@@ -142,8 +146,10 @@ object Reversals {
      * when the file's sound couldn't be read, AC-3 in Matroska before [AudioExtractor], held no sound, and the clip's
      * reversed sound was then never made).
      */
-    internal data class Job(val uri: Uri, val a: Double, val b: Double, val stream: Int = 0, val video: Boolean = true, val needsAudio: Boolean = false) {
-        val key get() = "$uri@${"%.1f".format(java.util.Locale.ROOT, a)}-${"%.1f".format(java.util.Locale.ROOT, b)}" + if (stream > 0) "#a$stream" else ""
+    internal data class Job(val uri: Uri, val a: Double, val b: Double, val stream: Int = 0, val video: Boolean = true, val needsAudio: Boolean = false,
+                            /** The source's generation when the job was asked for: what it makes is of that file. */
+                            val gen: Int = SourceIds.gen(uri)) {
+        val key get() = "$uri|g$gen@${"%.1f".format(java.util.Locale.ROOT, a)}-${"%.1f".format(java.util.Locale.ROOT, b)}" + if (stream > 0) "#a$stream" else ""
     }
 
     /** The index of the [stream]-th audio track among a file's tracks ([mimes] in file order), null = there is none. */
@@ -177,7 +183,7 @@ object Reversals {
 
     private val pendingRanges = ConcurrentHashMap<String, Job>()
     private fun pendingCovers(uri: String, stream: Int, s0: Double, s1: Double) =
-        pendingRanges.values.any { it.uri.toString() == uri && it.stream == stream && it.a <= s0 && it.b >= s1 }
+        pendingRanges.values.any { it.uri.toString() == uri && it.gen == SourceIds.gen(it.uri) && it.stream == stream && it.a <= s0 && it.b >= s1 }
 
     /** Create the missing reversed files, in the background (playback). */
     fun ensure(context: Context, s: Snapshot, uriOf: (Long) -> Uri?) {
@@ -248,7 +254,7 @@ object Reversals {
             val video = if (hasVideo) File(d, base + if (headroom) Headroom.SUFFIX else ".mp4").also { if (!it.exists()) reverseVideo(c, j, it, headroom) } else null
             val audio = if (hasAudio) File(d, "$base.wav").also { if (!it.exists()) reverseAudio(c, j, it) } else null
             if (video == null && audio == null) error("no video or audio in the file")
-            add(Rendition(j.uri.toString(), j.a, j.b, video, audio, 0, 0, j.stream))
+            add(Rendition(j.uri.toString(), j.a, j.b, video, audio, 0, 0, j.stream, j.gen))
             video?.let { MediaProbe.probe(c, Uri.fromFile(it)) }
             save(d)
             se.gendut.klipp.CrashReport.note("reverse done: ${j.uri.lastPathSegment}")
@@ -284,7 +290,7 @@ object Reversals {
         }
         val ex = MediaExtractor()
         try {
-            ex.setDataSource(c, uri, null)
+            ex.setSource(c, uri)
             for (i in 0 until ex.trackCount) if (ex.getTrackFormat(i).getString(MediaFormat.KEY_MIME)?.startsWith(prefix) == true) return i
             return null
         } finally { ex.release() }
@@ -443,11 +449,18 @@ object Reversals {
         }
     }
 
-    /** [decodePcm] for others (the rendered sound effects). */
-    internal fun decodePcmRange(c: Context, uri: Uri, a: Double, b: Double, raw: File): Pair<Int, Int> = decodePcm(c, Job(uri, a, b), raw)
+    /** What [decodePcmRange] decoded: its rate, channels and the decoder's channel mask (0 = not said). */
+    internal data class Decoded(val rate: Int, val channels: Int, val mask: Int)
 
-    /** Decode [a, b) of the job's audio stream to raw 16-bit PCM in [raw]; returns (sample rate, channels). */
-    private fun decodePcm(c: Context, j: Job, raw: File): Pair<Int, Int> {
+    /** [decodePcm] for others (the rendered sound effects): [float32] – 32-bit float samples, nothing clipped (F14). */
+    internal fun decodePcmRange(c: Context, uri: Uri, a: Double, b: Double, raw: File, float32: Boolean = false): Decoded {
+        var mask = 0
+        val (rate, ch) = decodePcm(c, Job(uri, a, b), raw, float32) { mask = it }
+        return Decoded(rate, ch, mask)
+    }
+
+    /** Decode [a, b) of the job's audio stream to raw 16-bit (or [float32]) PCM in [raw]; returns (sample rate, channels). */
+    private fun decodePcm(c: Context, j: Job, raw: File, float32: Boolean = false, onMask: (Int) -> Unit = {}): Pair<Int, Int> {
         // (Android's extractor, or the player's for what Android doesn't read – AC-3 in Matroska)
         val ex = AudioExtractor.open(c, j.uri)
         var dec: MediaCodec? = null
@@ -471,6 +484,7 @@ object Reversals {
                     return Triple(f.getInteger(MediaFormat.KEY_SAMPLE_RATE), f.getInteger(MediaFormat.KEY_CHANNEL_COUNT),
                         f.containsKey(MediaFormat.KEY_PCM_ENCODING) && f.getInteger(MediaFormat.KEY_PCM_ENCODING) == android.media.AudioFormat.ENCODING_PCM_FLOAT)
                 }
+                override fun outputMask(): Int = codec.outputFormat.let { f -> if (f.containsKey(MediaFormat.KEY_CHANNEL_MASK)) f.getInteger(MediaFormat.KEY_CHANNEL_MASK) else 0 }
                 override fun outputBuffer(index: Int): ByteBuffer = codec.getOutputBuffer(index)!!
                 override fun releaseOutputBuffer(index: Int) = codec.releaseOutputBuffer(index, false)
             }
@@ -480,7 +494,7 @@ object Reversals {
                 override fun advance() { ex.advance() }
             }
             return raw.outputStream().buffered(1 shl 16).use { os ->
-                drainPcm(io, src, a, b, fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE), fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT), os)
+                drainPcm(io, src, a, b, fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE), fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT), os, float32 = float32, onMask = onMask)
             }
         } finally {
             runCatching { dec?.stop() }; runCatching { dec?.release() }
@@ -496,6 +510,8 @@ object Reversals {
         fun dequeueOutputBuffer(info: MediaCodec.BufferInfo, timeoutUs: Long): Int
         /** (sample rate, channels, float samples) – asked after [MediaCodec.INFO_OUTPUT_FORMAT_CHANGED]. */
         fun outputFormat(): Triple<Int, Int, Boolean>
+        /** The output's channel mask (Android's AudioFormat bits; 0 = not said) – asked with [outputFormat]. */
+        fun outputMask(): Int = 0
         fun outputBuffer(index: Int): ByteBuffer
         fun releaseOutputBuffer(index: Int)
     }
@@ -514,6 +530,13 @@ object Reversals {
     internal fun drainPcm(
         codec: PcmDecoder, ex: PcmSource, a: Long, b: Long, rate0: Int, channels0: Int, os: java.io.OutputStream,
         now: () -> Long = System::nanoTime, stallNs: Long = STALL_NS,
+        /**
+         * 32-bit float out (little-endian) – the rendered effects' input: nothing clipped, values past full scale kept
+         * (the alpha.15 review's F14); else 16 bits (a reversed file: the source's own samples).
+         */
+        float32: Boolean = false,
+        /** The decoder's channel mask when it says it (the rendered effects fold more than two channels by it – F15). */
+        onMask: (Int) -> Unit = {},
     ): Pair<Int, Int> {
         var rate = rate0
         var channels = channels0
@@ -542,26 +565,32 @@ object Reversals {
             if (o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                 val (r, ch, fl) = codec.outputFormat()
                 rate = r; channels = ch; float = fl
+                onMask(codec.outputMask())
                 continue
             }
             if (o < 0) continue
             val ob = codec.outputBuffer(o)
             if (info.size > 0) {
                 ob.position(info.offset); ob.limit(info.offset + info.size)
+                val pcm: ByteArray = if (float32) {
+                    val o = ByteBuffer.allocate(if (float) info.size else info.size * 2).order(ByteOrder.LITTLE_ENDIAN)
+                    if (float) { val fb = ob.order(ByteOrder.nativeOrder()).asFloatBuffer(); while (fb.hasRemaining()) o.putFloat(fb.get()) }
+                    else { val sb = ob.order(ByteOrder.nativeOrder()).asShortBuffer(); while (sb.hasRemaining()) o.putFloat(sb.get() / 32768f) }
+                    o.array()
                 // 16 bits out (float is rescaled)
-                val pcm: ByteArray = if (float) {
+                } else if (float) {
                     val fb = ob.order(ByteOrder.nativeOrder()).asFloatBuffer()
                     val s = ByteArray(fb.remaining() * 2)
                     var k = 0
                     while (fb.hasRemaining()) { val v = (fb.get().coerceIn(-1f, 1f) * 32767f).toInt(); s[k++] = v.toByte(); s[k++] = (v shr 8).toByte() }
                     s
                 } else ByteArray(info.size).also { ob.get(it) }
-                placer.put(info.presentationTimeUs, rate, 2 * channels, pcm)
+                placer.put(info.presentationTimeUs, rate, (if (float32) 4 else 2) * channels, pcm)
             }
             codec.releaseOutputBuffer(o)
             if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
         }
-        placer.finish(rate, 2 * channels)
+        placer.finish(rate, (if (float32) 4 else 2) * channels)
         return rate to channels
     }
 
@@ -633,15 +662,18 @@ object Reversals {
 
     // ------------------------------------------------------------------ index on disk
 
-    /** Bumped when reversed files come out differently: the old ones are then made anew. */
-    private const val INDEX = "index6.json"
+    /**
+     * Bumped when reversed files come out differently: the old ones are then made anew. 7: each of a source's generation
+     * ([SourceIds], F08) – the ones before can't tell what file they were made of.
+     */
+    private const val INDEX = "index7.json"
 
     private fun index(d: File) = File(d, INDEX)
 
     private fun save(d: File) = synchronized(ready) {
         runCatching {
             val a = JSONArray()
-            for (r in ready) a.put(JSONObject().put("uri", r.uri).put("a", r.a).put("b", r.b).put("video", r.video?.name ?: JSONObject.NULL).put("audio", r.audio?.name ?: JSONObject.NULL).put("stream", r.stream))
+            for (r in ready) a.put(JSONObject().put("uri", r.uri).put("a", r.a).put("b", r.b).put("video", r.video?.name ?: JSONObject.NULL).put("audio", r.audio?.name ?: JSONObject.NULL).put("stream", r.stream).put("gen", r.gen))
             index(d).writeText(a.toString())
         }
     }
@@ -657,7 +689,7 @@ object Reversals {
                 val w = o.optString("audio").takeIf { !o.isNull("audio") && it.isNotEmpty() }?.let { File(d, it) }?.takeIf { it.exists() }
                 if (v == null && w == null) continue
                 // an index from before streams were kept: every file is of the first stream
-                add(Rendition(o.getString("uri"), o.getDouble("a"), o.getDouble("b"), v, w, 0, 0, o.optInt("stream", 0)))
+                add(Rendition(o.getString("uri"), o.getDouble("a"), o.getDouble("b"), v, w, 0, 0, o.optInt("stream", 0), o.optInt("gen", 1)))
             }
         }
     }
