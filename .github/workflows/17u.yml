@@ -116,6 +116,21 @@ jobs:
         with:
           path: third_party/mediapipe/work/repocache
           key: mediapipe-repocache-${{ hashFiles('tools/mediapipe/build.sh', 'tools/mediapipe/patches/**', 'tools/mediapipe/MODULE.bazel.lock') }}
+      # GitHub's runners: the AAR built on the self-hosted runner, from the mediapipe-aar branch, when it was built from
+      # these tools/mediapipe files (same hash) - building it here takes up to an hour and depends on Maven and the image
+      - name: MediaPipe from the mediapipe-aar branch
+        if: vars.RUNNER != 'self-hosted' && steps.mediapipe.outputs.cache-hit != 'true'
+        env:
+          MP_HASH: ${{ hashFiles('tools/mediapipe/**', '!tools/mediapipe/**/*.md') }}
+        run: |
+          if git fetch --depth 1 origin mediapipe-aar; then
+            if [ "$(git show FETCH_HEAD:built-from.txt | tr -d '\r\n ')" = "$MP_HASH" ]; then
+              mkdir -p third_party/mediapipe/out
+              git show FETCH_HEAD:mediapipe-tasks-klipp.aar > third_party/mediapipe/out/mediapipe-tasks-klipp.aar
+              echo "$MP_HASH" > third_party/mediapipe/out/.built-from
+              echo "MediaPipe AAR from the mediapipe-aar branch"
+            else echo "mediapipe-aar branch built from other tools/mediapipe files - building here"; fi
+          fi
       - name: Build MediaPipe
         if: steps.mediapipe.outputs.cache-hit != 'true'
         env:
@@ -218,8 +233,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cp out/*.apk klipp17u-test.apk
+          # (and the MediaPipe AAR this build used, with the hash of what it was built from - for the public repository's
+          # mediapipe-aar branch, so GitHub's runners don't build MediaPipe)
+          MP=""
+          if [ -f third_party/mediapipe/out/mediapipe-tasks-klipp.aar ]; then
+            cp third_party/mediapipe/out/mediapipe-tasks-klipp.aar mediapipe-tasks-klipp.aar
+            cp third_party/mediapipe/out/.built-from mediapipe-built-from.txt
+            MP="mediapipe-tasks-klipp.aar mediapipe-built-from.txt"
+          fi
           gh release delete test-build --cleanup-tag --yes || true
-          gh release create test-build klipp17u-test.apk --prerelease --target "$GITHUB_SHA" \
+          gh release create test-build klipp17u-test.apk $MP --prerelease --target "$GITHUB_SHA" \
             --title "Test build" --notes "CI build of ${GITHUB_SHA} (${{ steps.ver.outputs.version }}), branch ${GITHUB_REF_NAME}, on ${RUNNER_NAME}."
       # the tests on debug: the Compose test rule needs debug's test activity (ui-test-manifest is debug only)
       - name: Unit tests (OpenDRT, export plan)
