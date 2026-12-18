@@ -35,7 +35,8 @@ jobs:
     name: Klipp Lab APK and tests
     # Repository variable RUNNER=self-hosted sends the job to the self-hosted runner (mini PC, WSL2); delete the
     # variable to go back to GitHub's runners. Pull requests always use GitHub's runners.
-    runs-on: ${{ github.event_name != 'pull_request' && vars.RUNNER || 'ubuntu-latest' }}
+    # (GitHub's runners: Ubuntu 24.04 - the newer image's GCC 15 can't build MediaPipe's host tools, protobuf's upb)
+    runs-on: ${{ github.event_name != 'pull_request' && vars.RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 120
     steps:
       # shows where the build runs: "Runner: dragon-klipp-lab-dev" on the mini PC, "Runner: GitHub Actions …" otherwise
