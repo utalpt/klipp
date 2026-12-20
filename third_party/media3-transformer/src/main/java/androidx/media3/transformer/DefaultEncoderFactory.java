@@ -399,6 +399,16 @@ public final class DefaultEncoderFactory implements Codec.EncoderFactory {
         mediaFormat.setInteger(
             MediaFormat.KEY_COLOR_FORMAT,
             MediaCodecInfo.CodecCapabilities.COLOR_Format32bitABGR2101010);
+      } else if (SDK_INT >= 33 && mimeType.equals(MimeTypes.VIDEO_DOLBY_VISION)) {
+        // Klipp Lab: a Dolby Vision encoder that doesn't list the 10-bit RGBA format (the Xiaomi 14
+        // Ultra's c2.qti.dv.encoder) still takes a 10-bit input surface - the camera records Dolby
+        // Vision through one, and EncoderUtil.isHdrEditingSupported already trusts Dolby Vision
+        // encoders for it. The Dolby Vision profile tells the encoder the input is 10-bit, as the
+        // camera's recorder does; if the encoder refuses, its own error names it.
+        Log.w(TAG, "Dolby Vision encoder " + encoderInfo.getName()
+            + " doesn't list 10-bit RGBA input - configured with a surface");
+        mediaFormat.setInteger(
+            MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
       } else {
         throw createExportException(
             format, /* errorString= */ "Encoding HDR is not supported on this device.");

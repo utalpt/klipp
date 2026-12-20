@@ -9,6 +9,24 @@ The fork's priority: log video, above all from George's camera mods for the Xiao
 other log profiles, HLG out); their Dolby Vision video next. All while staying a general video editor for any phone
 and any footage.
 
+## 0.23.0-alpha.16-17u.2 (coming - in the debug build)
+
+Still on Klipp 0.23.0-alpha.16.
+
+From Klipp Lab:
+
+- Dolby Vision export on phones whose Dolby Vision encoder doesn't list a 10-bit RGBA input (the Xiaomi 14
+  Ultra's): every Dolby Vision export (keep HDR and OpenDRT) stopped at once with "Encoding HDR is not supported
+  on this device" - Media3 refused the encoder before opening it. The encoder now gets a 10-bit input surface, the
+  way the camera records Dolby Vision. Reported by u1tr0nex (Manyu on Telegram). Tested on a Xiaomi 14 Ultra
+  (AOSP/CLO ROM): a 4K 30 fps Dolby Vision · keep HDR export with a title came out as Dolby Vision 8.4, 10-bit
+  HLG, its levels in line with the camera clips'. The Xiaomi 17 Ultra's encoder lists that input, so nothing
+  changes there (tested).
+- Share log: for a Dolby Vision export, names the phone's Dolby Vision encoders and the input formats they list.
+- .rraw sound: back to Klipp's own placement of the sound blocks - Rawr 0.5.2-17u.34 stamps them by the recording
+  clock, so Klipp Lab's end-to-end joining is no longer needed. Tested: a .rraw from Rawr 0.5.2-17u.34 developed
+  in sync, without crackle. Takes from older Rawr versions may crackle again.
+
 ## 0.23.0-alpha.16-17u.1
 
 Based on Klipp 0.23.0-alpha.16 (see Klipp's changelog: among them the RAW develop on threads of its own, so a stuck

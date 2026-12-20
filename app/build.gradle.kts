@@ -126,7 +126,7 @@ android {
     // Klipp Lab (fork utalpt/klipp, branch xiaomi-17u): its own app id and name, installed beside Klipp. The version is
     // Klipp's plus the fork's release number N: versionName <Klipp's>-17u.N, versionCode <Klipp's> * 100 + N (as in Rawr
     // 17U). Kept in this one block so Klipp's own lines merge unchanged.
-    val klipp17u = 1
+    val klipp17u = 2
     // Which app the build is (as Rawr 17U's): the release (a v*-17u.N tag) is Klipp Lab; the public debug build (each push
     // to xiaomi-17u, -Pklipp17uKind=debug) is Klipp Lab Debug; a private test build (-Pklipp17uKind=test) is Klipp Lab
     // Test - each with its own id, installed side by side, its projects its own
@@ -137,7 +137,10 @@ android {
         versionNameSuffix = "-17u.$klipp17u"
         manifestPlaceholders["appLabel"] = "Klipp Lab"
         when (kind17u) {
-            "test" -> { applicationIdSuffix = ".test"; versionNameSuffix = "-17u.$klipp17u-test"; manifestPlaceholders["appLabel"] = "Klipp Lab Test" }
+            // the test builds' version code is <Klipp's> * 100 + 50: above every Klipp Lab number of that Klipp version, so a
+            // test build never refuses to install over an earlier one ("downgrade") when N goes back to 1 for a release
+            "test" -> { applicationIdSuffix = ".test"; versionNameSuffix = "-17u.$klipp17u-test"; manifestPlaceholders["appLabel"] = "Klipp Lab Test"
+                versionCode = versionCode!! - klipp17u + 50 }
             "debug" -> { applicationIdSuffix = ".debug"; versionNameSuffix = "-17u.$klipp17u-debug"; manifestPlaceholders["appLabel"] = "Klipp Lab Debug" }
         }
     }

@@ -216,6 +216,12 @@ object EncoderCaps {
         }.getOrDefault(false)
     }
 
+    /** Klipp Lab, for the log: each Dolby Vision encoder with the input colour formats it lists (hex). */
+    fun dolbyVisionEncoderFormats(): String =
+        EncoderUtil.getSupportedEncoders(MimeTypes.VIDEO_DOLBY_VISION).joinToString { e ->
+            e.name + " [" + EncoderUtil.getSupportedColorFormats(e, MimeTypes.VIDEO_DOLBY_VISION).joinToString { "0x" + Integer.toHexString(it) } + "]"
+        }.ifEmpty { "none" }
+
     /** Can the phone encode HDR (HLG or PQ, 10-bit) with HEVC? */
     val hdrSupported: Boolean by lazy {
         runCatching {

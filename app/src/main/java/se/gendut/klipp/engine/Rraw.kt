@@ -181,22 +181,8 @@ internal object Rraw : RawLib {
         // the AUDI blocks where their times put them (a block the recorder dropped leaves its silence, A15-F18)
         val info = open[h]?.info?.let { JSONObject(it) } ?: return pcm to t0[0]
         val blocks = runCatching { nativeAudioBlocks(h) }.getOrNull() ?: return pcm to t0[0]
-        val rate = info.optInt("audioRate"); val channels = info.optInt("audioChannels")
-        // Klipp Lab: Rawr stamps each AUDI block when it is handed over, not when it was recorded - blocks come in
-        // bursts, up to ~50 ms off their place, with none lost (a test take: 123 blocks of 20 ms, the last 15 ms off).
-        // Placed by those times the sound got short silences and cuts - it crackled. Only when the blocks fall behind
-        // their times by more than [RRAW_LOST_MS] in all (blocks really lost) are they placed; otherwise end to end.
-        if (rate > 0 && channels > 0 && blocks.size >= 4) {
-            val lastT = blocks[blocks.size - 2]
-            val before = (0 until blocks.size / 2 - 1).sumOf { blocks[2 * it + 1] } / channels
-            val behindMs = ((lastT - t0[0]) / 1e6 - before * 1000.0 / rate)
-            if (behindMs < RRAW_LOST_MS) return pcm to t0[0]
-        }
-        return RawSound.place(pcm, blocks, rate, channels) to t0[0]
+        return RawSound.place(pcm, blocks, info.optInt("audioRate"), info.optInt("audioChannels")) to t0[0]
     }
-
-    /** Klipp Lab: how far Rawr's sound blocks may fall behind their times in all before they count as lost (ms). */
-    private const val RRAW_LOST_MS = 100.0
 
     /** A picker card's preview (the middle frame, each 2×2 block one pixel, white balance and a plain gamma) and what the clip is. */
     override fun thumb(ctx: Context, uri: Uri): Mcraw.Thumb? {

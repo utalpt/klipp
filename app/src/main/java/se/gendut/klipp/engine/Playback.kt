@@ -1989,6 +1989,9 @@ object Exporter {
         val plan = ExportPlan.resolve(settings, q0?.width ?: 1920, q0?.height ?: 1080, s.fps, anyHdr, anyTen, graded = false, caps = PhoneEncoders, hlgReady = settings.hlg, stills = stills)
         plan.errors.firstOrNull()?.let { return Result.failure(IllegalStateException(se.gendut.klipp.exportIssueText(it, plan))) }
         if (plan.warnings.isNotEmpty()) se.gendut.klipp.CrashReport.note("export plan: ${plan.warnings.joinToString { it.kind.name }} → ${plan.effective.codec}${if (plan.tenBit) " 10-bit" else ""}")
+        // Klipp Lab: which Dolby Vision encoders there are and the input formats they list (the Xiaomi 14 Ultra's lists no
+        // 10-bit RGBA - see DefaultEncoderFactory), so a Dolby Vision export that fails says why
+        if (plan.effective.dolby) runCatching { se.gendut.klipp.CrashReport.note("export: Dolby Vision encoders ${EncoderCaps.dolbyVisionEncoderFormats()}") }
         if (plan.hlg) {
             // HLG from the grades' OpenDRT: the chain stays SDR (log footage in, HLG code values out of the last node)
             // into a 10-bit surface; only the encoder and the file are told BT.2020 / HLG (see HlgEncoders)

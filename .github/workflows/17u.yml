@@ -36,8 +36,8 @@ jobs:
     # Repository variable RUNNER=self-hosted sends the job to the self-hosted runner (mini PC, WSL2); delete the
     # variable to go back to GitHub's runners. Pull requests always use GitHub's runners.
     # (GitHub's runners: Ubuntu 24.04 - the newer image's GCC 15 can't build MediaPipe's host tools, protobuf's upb)
-    # ([gh-runner] in a push's commit message: GitHub's runner, to check the public repository's path from the private one)
-    runs-on: ${{ github.event_name != 'pull_request' && !contains(github.event.head_commit.message, '[gh-runner]') && vars.RUNNER || 'ubuntu-24.04' }}
+    # (a push whose commit message starts with [gh-runner]: GitHub's runner, to check the public repository's path from the private one)
+    runs-on: ${{ github.event_name != 'pull_request' && !(github.event.repository.private && startsWith(github.event.head_commit.message, '[gh-runner]')) && vars.RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 120
     steps:
       # shows where the build runs: "Runner: dragon-klipp-lab-dev" on the mini PC, "Runner: GitHub Actions …" otherwise
@@ -198,7 +198,7 @@ jobs:
           CCACHE_COMPILERCHECK: content
           CCACHE_BASEDIR: ${{ github.workspace }}
           CCACHE_NOHASHDIR: "true"
-          GH_RUNNER_CHECK: ${{ contains(github.event.head_commit.message, '[gh-runner]') }}
+          GH_RUNNER_CHECK: ${{ github.event.repository.private && startsWith(github.event.head_commit.message, '[gh-runner]') }}
         run: |
           # which app (each installed beside the others): a private test branch's build is Klipp Lab Test
           # (x17u.klipp.editor.test), a push to xiaomi-17u the public Klipp Lab Debug (.debug), a tag the release
@@ -221,7 +221,7 @@ jobs:
       # Klipp Lab: in the private test repository the APK is the `test-build` prerelease (release files don't count
       # against the artifact quota); klipp-build.ps1 downloads it from there when the release is of this commit
       - name: Test build prerelease (private repository)
-        if: github.event.repository.private && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && startsWith(github.ref, 'refs/heads/test/') && !contains(github.event.head_commit.message, '[gh-runner]')
+        if: github.event.repository.private && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && startsWith(github.ref, 'refs/heads/test/') && !(github.event.repository.private && startsWith(github.event.head_commit.message, '[gh-runner]'))
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -270,7 +270,7 @@ jobs:
             --title "Debug build" --notes-file "$RUNNER_TEMP/debug-notes.md"
       # a tag: the release, with the annotated tag's message (else the version's CHANGELOG-17U.md section) and the footer
       - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/') && !contains(github.event.head_commit.message, '[gh-runner]')
+        if: startsWith(github.ref, 'refs/tags/') && !(github.event.repository.private && startsWith(github.event.head_commit.message, '[gh-runner]'))
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.ver.outputs.version }}
