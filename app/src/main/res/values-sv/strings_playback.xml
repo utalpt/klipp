@@ -23,6 +23,7 @@
     <string name="audio_timing_failed">Tiderna i ljudet i ”%1$s” kunde inte kontrolleras (%2$s) – klippet spelas utan ljud.</string>
     <string name="audio_timing_item">ljudet i %1$s, lagt rätt i tid (%2$s)</string>
     <string name="audio_timing_unreadable">filens ljud går inte att läsa</string>
+    <string name="audio_unreadable_export">Exporten stoppades: telefonen kan inte läsa ljudet i %1$s. Stäng av klippets ljud eller exportera utan ljud.</string>
     <string name="audio_standin_too_long">ljudet är för långt för att läggas rätt i tid (högst %1$s timmar)</string>
     <string name="audio_standin_no_space">för lite ledigt utrymme: %1$d MB behövs, %2$d MB ledigt</string>
     <string name="audio_timing_unchecked_item">ljudet i %1$s, vars tider inte gick att kontrollera (%2$s)</string>
@@ -54,7 +55,20 @@
     <string name="playback_create_file_failed">Kunde inte skapa filen</string>
     <string name="playback_write_file_failed">Kunde inte skriva filen</string>
     <string name="playback_place_unreachable">%1$s gick inte att nå – sparad i Filmer/Klipp i stället</string>
+    <string name="playback_ten_bit_failed">telefonen klarade inte att koda i 10 bitar, och 10 bitar är valt – inget sparades. Välj Auto eller 8 bitar under Bitdjup för att exportera i 8 bitar</string>
     <string name="playback_made_8bit">gjord i 8 bitar – 10-bitarskodaren misslyckades</string>
+    <string name="playback_hlg_via_sdr">filen är HLG, men grafikprocessorns tonmappning misslyckades och telefonens avkodare tonmappade alla HDR-klipp till SDR först – deras ursprungliga HDR-högdagrar bevarades inte</string>
+    <string name="playback_hdr_fallback">Telefonens kodare kan inte behålla den här HDR-signalen – exporten stoppades i stället för att göra om den till SDR. Välj SDR eller HLG och exportera igen.</string>
+    <string name="playback_hdr_unknown">Det går inte att avgöra om de här klippen är HDR eller SDR – deras filer kunde inte läsas: %1$s. Kontrollera att filerna finns kvar och försök igen.</string>
+    <plurals name="playback_hlg_tone_mapped">
+        <item quantity="one">filen är HLG, men %1$d HDR-klipp tonmappades till SDR före sin gradering (planerat för dess effekter) – dess ursprungliga HDR-högdagrar bevarades inte</item>
+        <item quantity="other">filen är HLG, men %1$d HDR-klipp tonmappades till SDR före sin gradering (planerat för deras effekter) – deras ursprungliga HDR-högdagrar bevarades inte</item>
+    </plurals>
+    <plurals name="playback_hlg_hold_grabbed">
+        <item quantity="one">%1$d HDR-frysruta togs från telefonens tonmappade bildtagning (8 bitar) – dess HDR-omfång bevarades inte; övriga klipp påverkades inte</item>
+        <item quantity="other">%1$d HDR-frysrutor togs från telefonens tonmappade bildtagning (8 bitar) – deras HDR-omfång bevarades inte; övriga klipp påverkades inte</item>
+    </plurals>
+    <string name="playback_hdr_black_missing">Telefonen kunde inte göra svart HDR-video till tidslinjens tomma partier. Ta bort luckorna eller exportera i HLG eller SDR.</string>
     <!-- ProRes import (engine/ProRes.kt) -->
     <string name="prores_converting">%1$s konverteras från ProRes – telefonen kan inte spela ProRes som den är</string>
     <string name="prores_ready">%1$s är konverterad och klar att redigera</string>
@@ -66,6 +80,19 @@
     <string name="prores_export_failed">Exporten behöver %1$s, som inte kunde konverteras från ProRes: %2$s</string>
     <string name="prores_no_decoder">ProRes-avkodaren saknas i det här bygget av Klipp</string>
     <string name="prores_no_encoder">telefonen har ingen HEVC-kodare för %1$d × %2$d</string>
+    <!-- APV på en telefon utan APV-avkodare (engine/ProRes.kt) -->
+    <string name="apv_ask_title">Telefonen kan inte spela APV</string>
+    <plurals name="apv_ask_text">
+        <item quantity="one">%1$s är APV-video, och telefonen saknar APV-avkodare. Klipp kan göra en spelbar kopia (HEVC, 10 bitar där telefonen klarar det) här på telefonen. Originalfilen lämnas orörd. Det tar en stund och tar lagringsutrymme.\n\nOm du hoppar över ligger klippet kvar i projektet men kan inte spelas eller exporteras.</item>
+        <item quantity="other">%1$s är APV-video, och telefonen saknar APV-avkodare. Klipp kan göra spelbara kopior (HEVC, 10 bitar där telefonen klarar det) här på telefonen. Originalfilerna lämnas orörda. Det tar en stund och tar lagringsutrymme.\n\nOm du hoppar över ligger klippen kvar i projektet men kan inte spelas eller exporteras.</item>
+    </plurals>
+    <string name="apv_ask_copy">Gör spelbar kopia</string>
+    <string name="apv_ask_skip">Hoppa över</string>
+    <string name="apv_not_copied">telefonen kan inte spela APV och ingen spelbar kopia har gjorts</string>
+    <string name="apv_converting">En spelbar kopia av %1$s görs – telefonen kan inte spela APV som den är</string>
+    <string name="apv_failed">Ingen spelbar kopia av %1$s kunde göras från APV: %2$s</string>
+    <string name="apv_export_failed">Exporten behöver %1$s, men ingen spelbar kopia kunde göras från APV: %2$s</string>
+    <string name="apv_no_decoder">APV-avkodaren saknas i det här bygget av Klipp</string>
     <string name="playback_source_unreadable">%1$s går inte att läsa – exporten stoppades</string>
     <string name="playback_source_changed_during">%1$s ändrades medan den exporterades – filen sparades inte; exportera igen</string>
     <string name="playback_source_changed_before">%1$s hade ändrats när exporten började – projektet följer nu den nya filen; exportera igen</string>
@@ -74,4 +101,11 @@
     <string name="export_sources_no_space_during">Utrymmet tog slut medan %1$s kopierades för exporten – frigör utrymme och exportera igen</string>
     <string name="export_sources_unstable">%1$s ändrades hela tiden medan den kopierades för exporten – exporten stoppades; exportera igen när inget skriver filen</string>
     <string name="export_sources_unreadable_copy">Kopian av %1$s kunde inte sparas – exporten stoppades</string>
+    <string name="playback_hdr_invalid">Exportfilen klarade inte kontrollen av %1$s och sparades inte. Prova ett annat HDR-format eller SDR.</string>
+    <string name="playback_no_ten_surface">Telefonen kunde inte skapa en 10-bitars bildyta för HLG-kodning.</string>
+    <string name="playback_tone_fallback">Den valda HDR-omvandlingen misslyckades. Exporten använde %1$s. Ljus och färg kan skilja sig från förhandsvisningen.</string>
+    <string name="playback_decoder_failed">Uppspelningen stannade för att klippet inte kunde avkodas. Försök spela upp det igen eller använd en proxyfil.</string>
+    <string name="playback_stalled">Uppspelningen fastnade. Tryck på Spela för att försöka igen.</string>
+    <string name="audio_streams_missing_read">Exporten behöver ljud som den här telefonen inte kan läsa – %1$s. Tysta de klippen eller gör om filen till ett annat format och exportera igen.</string>
+    <string name="audio_stream_unreadable">telefonen kan inte läsa det här ljudspåret</string>
 </resources>

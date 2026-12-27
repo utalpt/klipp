@@ -65,6 +65,8 @@ data class MPlan(
     val captionShift: Map<Long, Float> = emptyMap(),
     /** Captions that go with the clip they hang on. */
     val captionsRemoved: Set<Long> = emptySet(),
+    /** Captions that began in the part a trim cut away: they stay where there is room, and give way where there isn't. */
+    val captionsCut: Set<Long> = emptySet(),
     /** Selected transitions on the edges of the [dragged] clips: they go with them (see [carryTargets]). */
     val carry: List<CarriedTransition> = emptyList(),
     val dragged: Set<Long> = emptySet(),
@@ -116,6 +118,8 @@ data class MagSide(val disconnected: Set<Long> = emptySet(), val points: Map<Lon
 /** A selected transition on an edge of a dragged clip: what it is and where it lies on its cut ([offset] = start − cut, s). */
 data class CarriedTransition(
     val from: Long, val to: Long, val effect: String, val reverse: Boolean, val duration: Float, val offset: Float, val audio: Boolean,
+    /** Its motion blur (× the default), which the app keeps per pair of clips. */
+    val blur: Float = 1f,
 )
 
 /** A clip's place after an edit (for [carryTargets]): its track (the engine's id) and times (s). */
@@ -395,7 +399,10 @@ class MagTimeline(
             }
             e.members.removeAll { it.clip.len <= EPS }
             if (keep) w.keepUnitsAfter(e)
-            return w.finish()
+            val cut = if (d == 0f || (d > 0f) != inEdge) emptySet() else w.units.filter { u ->
+                u.caption && u.anchor === e && if (inEdge) u.off < d - EPS else u.off >= e.len - EPS
+            }.mapTo(HashSet()) { it.lead.id }
+            return w.finish().copy(captionsCut = cut)
         }
         // alone: within its neighbors on the track
         val lane = clips.filter { it.video == c.video && it.level == c.level && it.id != id }
@@ -555,11 +562,12 @@ class MagTimeline(
 
     /**
      * The track a new connected clip of [len] s at [start] goes on: the first free one above V1 (video) or below A1
-     * (sound); a number past the tracks there are means a new track; null = no room up to the limit.
+     * (sound), not a [locked] one; a number past the tracks there are means a new track; null = no room up to the limit.
      */
-    fun connectLevel(video: Boolean, start: Float, len: Float): Int? {
+    fun connectLevel(video: Boolean, start: Float, len: Float, locked: (Int) -> Boolean = { false }): Int? {
         val max = if (video) maxVideo else maxAudio
         for (lvl in 1 until max) {
+            if (locked(lvl)) continue
             if (clips.none { it.video == video && it.level == lvl && it.start < start + len - EPS && it.end > start + EPS }) return lvl
         }
         return null

@@ -65,6 +65,8 @@ object Proxies {
     /** Incremented when a proxy is done (playback then switches to it). */
     var revision by mutableIntStateOf(0)
         private set
+    /** Test runs (bridge): as if a proxy had just been finished – every player's items are set again. */
+    fun bumpForTest() { revision++ }
     /** Running/queued: source → percent (−1 = queued). */
     val progress = mutableStateMapOf<String, Int>()
     /** Sources whose transcode failed (not retried in this session). */
@@ -72,8 +74,13 @@ object Proxies {
     /** HDR sources where the first tone mapping failed – the next attempt uses the other one (VideoPipeline.toneMapMode). */
     private val glTried = HashSet<String>()
 
-    /** A finished proxy and its signature (resolution-quality-bitdepth). */
-    class Entry(val file: File, val sig: String)
+    /**
+     * A finished proxy and its signature (resolution-quality-bitdepth, an HDR source's tone mapping and colour version).
+     * [madeTone]: the tone mapping an HDR proxy was actually made with (Composition.HDR_MODE_*; null: SDR, or not known –
+     * made before it was kept) – the other one when the asked one failed on the phone. The signature keeps the asked
+     * one, so such a proxy is not made again and again for the difference.
+     */
+    class Entry(val file: File, val sig: String, val madeTone: Int? = null)
 
     /** Finished proxy files. Also read from background threads (scrub frames, tracking) – hence thread-safe. */
     private val ready = java.util.concurrent.ConcurrentHashMap<String, Entry>()
@@ -81,7 +88,7 @@ object Proxies {
     private val checked = HashSet<String>()
 
     /** A proxy to make: its format ([short], [quality], [depth], headroom) fixed when queued, as its [sig] says. */
-    private class Job(val uri: Uri, val hdr: Boolean, val depth: Int, val short: Int, val sig: String, val quality: Int)
+    private class Job(val uri: Uri, val hdr: Boolean, val depth: Int, val short: Int, val sig: String, val quality: Int, val tone: Int? = null)
 
     /** The queued jobs' signatures (tests). */
     internal fun queuedSigs(): List<String> = queue.map { it.sig }
@@ -140,7 +147,7 @@ object Proxies {
      */
     internal fun fileName(key: String, sig: String): String {
         val h = java.security.MessageDigest.getInstance("SHA-256").digest(key.toByteArray()).joinToString("") { "%02x".format(it) }.take(32)
-        return "p_" + h + "_" + sig + (if (sig.endsWith("h")) Headroom.SUFFIX else ".mp4")
+        return "p_" + h + "_" + sig + (if (headroomOf(sig)) Headroom.SUFFIX else ".mp4")
     }
 
     /**
@@ -153,8 +160,33 @@ object Proxies {
     /** The signature of proxy files from older versions (1080p, 12 Mbit/s H.264, 8-bit). */
     private const val LEGACY_SIG = "1080-1-8"
 
-    /** "short-quality-depth", with "h" when the proxy keeps super-whites and sub-blacks ([Headroom]). */
-    fun sig(short: Int, quality: Int, depth: Int, headroom: Boolean = Headroom.active) = "$short-$quality-$depth" + if (headroom) "h" else ""
+    /**
+     * An HDR proxy's colour handling: raise it when the tone mapping or the chain's colour math a proxy is made with
+     * changes – every HDR proxy made before is then made again (in the background, the old one used meanwhile). SDR
+     * proxies are not touched by it.
+     */
+    const val HDR_COLOUR_VERSION = 1
+
+    /**
+     * "short-quality-depth", with "h" when the proxy keeps super-whites and sub-blacks ([Headroom]); an HDR source's
+     * proxy also "~" + the tone mapping asked for ([tone], Composition.HDR_MODE_*) and [HDR_COLOUR_VERSION]: a proxy made
+     * with another tone mapping setting, or before a change of the colour handling, is made again – the preview showed
+     * it tone mapped the old way while the export went the new one.
+     */
+    fun sig(short: Int, quality: Int, depth: Int, headroom: Boolean = Headroom.active, tone: Int? = null) =
+        "$short-$quality-$depth" + (if (headroom) "h" else "") + (tone?.let { "~" + toneName(it) + "c" + HDR_COLOUR_VERSION + VideoPipeline.curveTag } ?: "")
+
+    private fun toneName(t: Int) = when (t) {
+        Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL -> "gl"
+        Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_MEDIACODEC -> "mc"
+        else -> "t$t"
+    }
+
+    /** The signature's proxy keeps super-whites and sub-blacks ([Headroom]). */
+    internal fun headroomOf(sig: String) = sig.substringBefore('~').endsWith("h")
+
+    /** The tone mapping an HDR source's proxy is asked to be made with: the setting's first path. */
+    private fun askedTone(hdr: Boolean): Int? = if (hdr) VideoPipeline.toneMapMode(true, false) else null
 
     private fun prefs(c: Context) = c.getSharedPreferences("klipp", Context.MODE_PRIVATE)
 
@@ -162,8 +194,9 @@ object Proxies {
         if (app != null) return
         app = context.applicationContext
         val c = app!!
-        // an export goes first: the job under way stops (done again afterwards), nothing new starts meanwhile
-        BackgroundWork.listen { on -> if (on) holdForExport() else next() }
+        // an export goes first, and a preview short of codecs: the job under way stops (done again afterwards), nothing
+        // new starts meanwhile
+        BackgroundWork.listen { on -> if (on) stopHeld() else next() }
         val p = prefs(c)
         enabled = p.getBoolean("proxies", true)
         shortSide = p.getInt("proxyShort", SHORT_SIDE).takeIf { it in SIZES } ?: SHORT_SIDE
@@ -176,7 +209,8 @@ object Proxies {
                 val e = o.optJSONObject(k)
                 val f = File(e?.optString("f") ?: o.getString(k))
                 val sg = e?.optString("s")?.ifBlank { null } ?: LEGACY_SIG
-                if (f.exists() && f.length() > 0) ready[k] = Entry(f, sg)
+                val made = e?.takeIf { it.has("t") }?.optInt("t")
+                if (f.exists() && f.length() > 0) ready[k] = Entry(f, sg, made)
             }
             // a file two sources shared (old names): dropped, both made again
             for (k in shared(ready.mapValues { it.value.file })) ready.remove(k)?.file?.delete()
@@ -202,33 +236,62 @@ object Proxies {
         restartPending(context)
     }
 
+    /**
+     * The HDR tone mapping setting changed (VideoPipeline.setHdrToneMap): HDR proxies made the other way are made again
+     * in the background, each first with the new setting's path (the session's failed paths forgotten).
+     */
+    fun toneMappingChanged(context: Context) {
+        glTried.clear()
+        restartPending(context)
+    }
+
     /** The decoding changed ([SdrYuvCheck]): proxies with/without headroom are redone in the background. */
     fun decodingChanged(context: Context) {
         restartPending(context)
     }
 
-    fun hasProxy(uri: Uri): Boolean = ready.containsKey(key(uri))
+    // A still lookup can ask videoUri directly, even without observing revision.
+    // Pin the table only if something actually finishes during a gesture.
+    private var dragging = false
+    @Volatile private var pinned: Map<String, Entry>? = null
+    internal fun scrub(active: Boolean) {
+        dragging = active
+        if (active) return
+        val old = pinned ?: return
+        pinned = null
+        val used = ready.values.mapTo(HashSet()) { it.file }
+        old.values.forEach { if (it.file !in used) it.file.delete() }
+        revision++
+    }
+
+    // Do not display a proxy with the previous curve while its replacement is being made.
+    // Keep it indexed so normal replacement can reclaim its file.
+    private fun usable(uri: Uri): Entry? = (pinned ?: ready)[key(uri)]?.takeIf { e ->
+        '~' !in e.sig || e.sig.endsWith("c" + HDR_COLOUR_VERSION + VideoPipeline.curveTag)
+    }
+
+    fun hasProxy(uri: Uri): Boolean = usable(uri) != null
 
     /** Its proxy is queued or being made. */
     fun isPending(uri: Uri): Boolean = progress.containsKey(key(uri))
 
     /** The file playback should use for the picture. */
-    fun videoUri(uri: Uri): Uri = if (enabled) ready[key(uri)]?.let { Uri.fromFile(it.file) } ?: uri else uri
+    fun videoUri(uri: Uri): Uri = if (enabled) usable(uri)?.let { Uri.fromFile(it.file) } ?: uri else uri
 
     /** The proxy's short side (pixels) for a source, if there is one (older proxies: 1080). */
-    fun proxyShort(uri: Uri): Int? = ready[key(uri)]?.sig?.substringBefore('-')?.toIntOrNull()
+    fun proxyShort(uri: Uri): Int? = usable(uri)?.sig?.substringBefore('-')?.toIntOrNull()
 
     /**
      * Does the file need a proxy? Larger than the proxy short side, high frame rate above 720p, HDR – or a heavy codec
      * ([heavy]: APV/ProRes, no hardware decoder, very high bitrate) at any resolution.
      */
-    fun needs(m: MediaInfo, hdr: Boolean = false, heavy: Boolean = false, short: Int = SHORT_SIDE): Boolean {
+    fun needs(m: MediaInfo, hdr: Boolean = false, heavy: Boolean = false, short: Int = SHORT_SIDE, fps: Double = m.fps): Boolean {
         // (a picture has no proxy: it is a file of Klipp's own at most 4096 px – see Stills)
         if (!m.hasVideo || m.still) return false
         if (heavy) return true
         if (m.width <= 0 || m.height <= 0) return false
         val s = minOf(m.width, m.height)
-        return s > short || (m.fps > 50 && m.width * m.height > 1280 * 720) || (hdr && s >= 720)
+        return s > short || ((MediaProbe.plausible(fps) ?: 0.0) > 50 && m.width * m.height > 1280 * 720) || (hdr && s >= 720)
     }
 
     /** The proxy bit depth for a source per the setting (Auto: same as the original; 10 only if some encoder supports Main10). */
@@ -250,22 +313,33 @@ object Proxies {
         todo.forEach { (u, _) -> checked += key(u) }
         val short = shortSide; val q = quality
         val gen = formatGen
+        val begun = dropSerial
         Thread({
+            // (a project just imported: thirty files looked at in a row while the first blend mode was tried held its
+            // picture back – they wait for it, ten seconds in all at most)
+            var patience = PROBE_WAIT_MS
             val picked = todo.mapNotNull { (u, m) ->
+                while (BackgroundWork.previewFirst && patience > 0) {
+                    val from = android.os.SystemClock.elapsedRealtime()
+                    Thread.sleep(minOf(40L, patience))
+                    patience -= android.os.SystemClock.elapsedRealtime() - from
+                }
                 val hdr = Perf.isHdr(context, u) == true
                 val codec = Perf.codec(context, u)
                 if (codec != null) se.gendut.klipp.CrashReport.note("media ${u.lastPathSegment}: ${codec.mime} ${codec.bitrate?.div(1_000_000)} Mbit/s hw=${codec.hardware} ${VideoPipeline.bitDepth(context, u)}-bit")
-                if (!needs(m, hdr, Perf.heavy(codec), short)) return@mapNotNull null
+                if (!needs(m, hdr, Perf.heavy(codec), short, MediaProbe.probe(context, u)?.fps ?: m.fps)) return@mapNotNull null
                 val depth = depthFor(context, u, hdr)
                 val target = minOf(short, minOf(m.width, m.height).takeIf { it > 0 } ?: short)
-                val sg = sig(short, q, depth)
-                if (ready[key(u)]?.sig == sg) null else Job(u, hdr, depth, target, sg, q)
+                val tone = askedTone(hdr)
+                val sg = sig(short, q, depth, tone = tone)
+                if (ready[key(u)]?.sig == sg) null else Job(u, hdr, depth, target, sg, q, tone)
             }
             main.post {
                 // (probed for a format that has changed since: the new format's probe queues them)
                 if (gen != formatGen) return@post
                 for (j in picked) {
                     val k = key(j.uri)
+                    if (droppedSince(j.uri, begun)) continue
                     if (ready[k]?.sig == j.sig || progress.containsKey(k) || k in failed) continue
                     progress[k] = -1
                     queue.addLast(j)
@@ -275,26 +349,36 @@ object Proxies {
         }, "proxy-probe").apply { isDaemon = true }.start()
     }
 
+    private const val PROBE_WAIT_MS = 10_000L
+
     /**
-     * Klipp Lab: a file known to need a proxy (a MotionCam develop: 4K, 60 fps, 10-bit) is queued now, without waiting
-     * for its media info – a relinked file's info can still be empty when [ensure] runs, and it was then marked as
-     * checked and never got a proxy (playback used the 4K original and froze).
+     * A file known to need a proxy (a MotionCam develop: 4K, 60 fps, 10-bit) is queued now, without waiting for its
+     * media info – a relinked file's info can still be empty when [ensure] runs, and it was then marked as checked and
+     * never got a proxy (playback used the 4K original and froze). HDR is asked as [ensure] asks it (Perf.isHdr) and
+     * the proxy signed the same way – tone mapping and colour version in its signature, the path used kept with it;
+     * until the review of 518 a requested file was always taken as SDR.
      */
     fun request(context: Context, u: Uri) {
         init(context)
         val k = key(u)
         val gen = clearGen
+        val format = formatGen
+        val begun = dropSerial
         Thread({
-            val depth = depthFor(context, u, false)
+            val hdr = Perf.isHdr(context, u) == true
+            val depth = depthFor(context, u, hdr)
             main.post {
-                if (gen != clearGen) return@post
+                if (gen != clearGen || droppedSince(u, begun)) return@post
+                // (the format changed while the file was looked at: its depth is worked out again)
+                if (format != formatGen) { request(context, u); return@post }
                 // (signed on the main thread: the format then, not the one when the thread began)
-                val sg = sig(shortSide, quality, depth)
+                val tone = askedTone(hdr)
+                val sg = sig(shortSide, quality, depth, tone = tone)
                 checked += k
                 failed.remove(k)
                 if (ready[k]?.sig == sg || progress.containsKey(k)) return@post
                 progress[k] = -1
-                queue.addLast(Job(u, false, depth, shortSide, sg, quality))
+                queue.addLast(Job(u, hdr, depth, shortSide, sg, quality, tone))
                 next()
             }
         }, "proxy-request").apply { isDaemon = true }.start()
@@ -307,7 +391,25 @@ object Proxies {
         return v.toInt().coerceIn(2_000_000, 400_000_000)
     }
 
-    private fun holdForExport() {
+    /** Tests: only these sources' proxies are made, the others wait in the queue (null, as in the app: all). */
+    private var only: Set<Uri>? = null
+
+    /**
+     * Tests (main thread): only [uris]' proxies are made until this is called with null. Another source's job under way
+     * goes back first in the queue, as for an export; no job is dropped and no finished file touched.
+     */
+    internal fun onlyForTest(uris: Set<Uri>?) {
+        only = uris
+        if (uris != null && runningJob?.let { it.uri !in uris } == true) stopHeld("a test")
+        next()
+    }
+
+    /** Tests (main thread): where [uri]'s proxy is and what the queue waits for. */
+    internal fun waitForTest(uri: Uri): String =
+        "${statusOf(uri)}; running ${runningJob?.uri?.lastPathSegment ?: "none"}, place in queue ${queue.indexOfFirst { it.uri == uri }} of ${queue.size}, " +
+            "held by export ${BackgroundWork.exporting}, preview ${BackgroundWork.previewFirst}, RAW $held"
+
+    private fun stopHeld(why: String = if (BackgroundWork.exporting) "the export" else "the preview") {
         val t = running ?: return
         val job = runningJob
         running = null; runningJob = null
@@ -319,7 +421,7 @@ object Proxies {
             progress[key(job.uri)] = -1
             queue.addFirst(job)
         }
-        se.gendut.klipp.CrashReport.note("proxy stopped for the export: ${job?.uri?.lastPathSegment}")
+        se.gendut.klipp.CrashReport.note("proxy stopped for $why: ${job?.uri?.lastPathSegment}")
     }
 
     /**
@@ -331,12 +433,16 @@ object Proxies {
 
     private fun next() {
         val c = app ?: return
-        if (running != null || BackgroundWork.exporting || held) return
-        // Klipp Lab: no proxy for a quick develop (half size, light enough to play itself): its full develop replaces it in
-        // a moment and gets its own. One was started as the hold ended, just before the draft was swapped out, and ran
-        // beside the full develop's first playback (a crash in the phone's codec followed)
+        if (running != null || BackgroundWork.held || held) return
+        // no proxy for a MotionCam quick develop (half size, light enough to play itself) or placeholder: its full
+        // develop replaces it in a moment and gets its own. One was started as the hold ended, just before the draft was
+        // swapped out, and ran beside the full develop's first playback (a crash in the phone's codec followed)
         var job: Job
-        do { job = queue.removeFirstOrNull() ?: return; if (McrawStore.isDraft(c, job.uri) || Placeholder.isPlaceholder(job.uri)) progress.remove(key(job.uri)) else break } while (true)
+        do {
+            val o = only
+            job = (if (o == null) queue.removeFirstOrNull() else queue.firstOrNull { it.uri in o }?.also { queue.remove(it) }) ?: return
+            if (McrawStore.isDraft(c, job.uri) || Placeholder.isPlaceholder(job.uri)) progress.remove(key(job.uri)) else break
+        } while (true)
         val u = job.uri
         val k = key(u)
         val out = fileFor(c, u, job.sig)
@@ -356,10 +462,12 @@ object Proxies {
         val item = EditedMediaItem.Builder(MediaItem.fromUri(u))
             .setRemoveAudio(true) // audio plays from the original
             .setEffects(androidx.media3.transformer.Effects(emptyList(), listOfNotNull(androidx.media3.effect.Presentation.createForShortSide(job.short),
-                if (job.sig.endsWith("h")) Headroom.encodeEffect() else null)))
+                if (headroomOf(job.sig)) Headroom.encodeEffect() else null)))
             .build()
+        // (an HDR source: the asked path, or the other one after it failed here – kept with the proxy, see Entry.madeTone)
+        val hdrMode = VideoPipeline.toneMapMode(job.hdr, k in glTried)
         val comp = Composition.Builder(EditedMediaItemSequence.Builder(setOf(androidx.media3.common.C.TRACK_TYPE_VIDEO)).addItem(item).build())
-            .setHdrMode(VideoPipeline.toneMapMode(job.hdr, k in glTried))
+            .setHdrMode(hdrMode)
             .build()
         progress[k] = 0
         se.gendut.klipp.CrashReport.note("proxy starting: ${u.lastPathSegment} hdr=${job.hdr} ${job.short}p ${job.depth}-bit ${mime.substringAfter('/')} quality ${job.quality} (${job.sig})")
@@ -377,12 +485,13 @@ object Proxies {
                     running = null; runningJob = null; runningBoost = null
                     if (tmp.renameTo(out)) {
                         se.gendut.klipp.CrashReport.note("proxy done: ${u.lastPathSegment} (${job.sig}) ${out.length() shr 20} MB")
+                        if (dragging && pinned == null) pinned = ready.toMap()
                         val old = ready[k]
-                        ready[k] = Entry(out, job.sig)
+                        ready[k] = Entry(out, job.sig, hdrMode.takeIf { job.hdr })
                         // (the old file only if no other source's entry points at it)
-                        if (old != null && old.file != out && ready.values.none { it.file == old.file }) old.file.delete()
+                        if (old != null && pinned?.get(k) !== old && old.file != out && ready.values.none { it.file == old.file }) old.file.delete()
                         save(c)
-                        revision++
+                        if (!dragging) revision++
                     } else failed += k
                     progress.remove(k)
                     next()
@@ -403,7 +512,7 @@ object Proxies {
                     }
                     if (job.depth == 10) {
                         // 10-bit didn't work on the phone: 8-bit (H.264)
-                        val j8 = Job(u, job.hdr, 8, job.short, sig(job.sig.substringBefore('-').toInt(), job.quality, 8, job.sig.endsWith("h")), job.quality)
+                        val j8 = Job(u, job.hdr, 8, job.short, sig(job.sig.substringBefore('-').toInt(), job.quality, 8, headroomOf(job.sig), job.tone), job.quality, job.tone)
                         queue.addFirst(j8)
                         progress[k] = -1
                         next()
@@ -430,7 +539,7 @@ object Proxies {
     private fun save(c: Context) {
         runCatching {
             val o = JSONObject()
-            ready.forEach { (k, e) -> o.put(k, JSONObject().put("f", e.file.absolutePath).put("s", e.sig)) }
+            ready.forEach { (k, e) -> o.put(k, JSONObject().put("f", e.file.absolutePath).put("s", e.sig).apply { e.madeTone?.let { put("t", it) } }) }
             index(c).writeText(o.toString())
         }
     }
@@ -443,24 +552,98 @@ object Proxies {
         formatGen++; clearGen++
         running?.cancel(); running = null
         queue.clear(); progress.clear(); failed.clear(); checked.clear()
+        pinned = null
         ready.clear()
         dir(context).listFiles()?.forEach { it.delete() }
         revision++
     }
 
-    /** Tests: [uri]'s finished proxy is [file] at [sig] (null: it has none). */
-    internal fun putReadyForTest(uri: Uri, file: File, sig: String?) {
-        if (sig == null) ready.remove(key(uri)) else ready[key(uri)] = Entry(file, sig)
+    /** Rises with every [clearFor]; [dropped]: the sources it cleared, with its value then (main thread). */
+    private var dropSerial = 0
+    private val dropped = HashMap<String, Int>()
+
+    /** [u]'s proxy was cleared after a probe or request begun at [begun]: that one queues nothing. */
+    private fun droppedSince(u: Uri, begun: Int) = (dropped[u.toString()] ?: 0) > begun
+
+    private val GEN_TAG = Regex("""\|g\d+$""")
+
+    /** The source address a [key] was made from (an older index's key is the address alone). */
+    internal fun addressOf(key: String): String = key.replace(GEN_TAG, "")
+
+    /** The size of the finished proxies of [sources] (addresses), any generation. */
+    internal fun sizeOf(context: Context, sources: Set<String>): Long {
+        init(context)
+        return ready.filterKeys { addressOf(it) in sources }.values.map { it.file }.distinct().sumOf { it.length() }
     }
+
+    /**
+     * Clears the proxies of [sources] (addresses) only – one project's ([ProjectCaches]): finished ones, the one being
+     * made, the queued ones and probes under way. Every other source's proxy, queued job and probe is left as it is.
+     * Main thread. A file is deleted only when it lies in the proxy folder and no other source's entry points at it; one
+     * that can't be deleted keeps its entry. The bytes freed.
+     */
+    internal suspend fun clearFor(context: Context, sources: Set<String>): Long {
+        init(context)
+        fun mine(k: String) = addressOf(k) in sources
+        dropSerial++
+        for (s in sources) dropped[s] = dropSerial
+        runningJob?.takeIf { it.uri.toString() in sources }?.let { j ->
+            running?.let { t -> runCatching { t.cancel() } }
+            running = null; runningJob = null
+            runningBoost?.close(); runningBoost = null
+            File(fileFor(context, j.uri, j.sig).path + ".tmp").delete()
+        }
+        queue.removeAll { it.uri.toString() in sources }
+        progress.keys.toList().filter { mine(it) }.forEach { progress.remove(it) }
+        failed.removeAll { mine(it) }; checked.removeAll { mine(it) }; glTried.removeAll { mine(it) }
+        val gone = HashMap<String, Entry>()
+        for (k in ready.keys.toList()) if (mine(k)) ready.remove(k)?.let { gone[k] = it }
+        // (a proxy pinned for a drag under way: its file goes too, its source then plays the original)
+        val older = pinned?.filterKeys { mine(it) }?.values?.map { it.file }.orEmpty()
+        pinned = pinned?.filterKeys { !mine(it) }
+        val others = (ready.values + pinned?.values.orEmpty()).mapTo(HashSet()) { it.file.absolutePath }
+        // the players leave the files before they go
+        if (gone.isNotEmpty() || older.isNotEmpty()) revision++
+        var freed = 0L
+        val left = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val home = dir(context).canonicalFile
+            for (f in (gone.values.map { it.file } + older).distinct()) {
+                if (f.absolutePath in others || runCatching { f.canonicalFile.parentFile }.getOrNull() != home) continue
+                val n = f.length()
+                if (f.delete()) freed += n
+            }
+            gone.filterValues { it.file.exists() }
+        }
+        for ((k, e) in left) ready.putIfAbsent(k, e)
+        save(context)
+        if (left.isNotEmpty()) revision++
+        next()
+        return freed
+    }
+
+    /** Tests: [uri]'s finished proxy is [file] at [sig] (null: it has none). */
+    internal fun putReadyForTest(uri: Uri, file: File, sig: String?, madeTone: Int? = null) {
+        if (sig == null) ready.remove(key(uri)) else ready[key(uri)] = Entry(file, sig, madeTone)
+    }
+
+    /** Tests: the signature [ensure] signs an [hdr] source's proxy with now (the format and tone mapping set). */
+    internal fun sigForTest(hdr: Boolean, depth: Int): String = sig(shortSide, quality, depth, tone = askedTone(hdr))
+
+    /** Tests: [uri]'s finished proxy's entry. */
+    internal fun entryForTest(uri: Uri): Entry? = ready[key(uri)]
+
+    /** Tests: the index written as now. */
+    internal fun saveForTest(context: Context) = save(context)
 
     /** Proxy status for a file, for diagnostics. */
     fun statusOf(uri: Uri): String {
         val k = key(uri)
-        val e = ready[k]
+        val e = usable(uri)
         return when {
             progress[k]?.let { it >= 0 } == true -> "creating ${progress[k]} %" + (e?.let { " (previous in use: ${it.sig})" } ?: "")
             progress.containsKey(k) -> "queued" + (e?.let { " (previous in use: ${it.sig})" } ?: "")
-            e != null -> (if (enabled) "in use" else "ready but disabled") + " (${e.sig.replace('-', ' ')})"
+            e != null -> (if (enabled) "in use" else "ready but disabled") + " (${e.sig.replace('-', ' ')})" +
+                (e.madeTone?.let { m -> if (e.sig.contains("~" + toneName(m))) "" else " – made with ${toneName(m)} tone mapping (the asked one failed)" } ?: "")
             k in failed -> "failed (see the trace report)"
             else -> "none (not needed)"
         }

@@ -50,6 +50,8 @@ object ExportJobs {
         val mixing: Int? = null,
         /** RUNNING: the source files being checked first (read in full: F08), the percent of them done; null otherwise. */
         val checking: Int? = null,
+        val film: Int? = null,
+        val soundMime: String? = null,
     ) {
         val active get() = phase == Phase.STARTING || phase == Phase.RUNNING
     }
@@ -65,7 +67,7 @@ object ExportJobs {
     /** A screen is resumed (set by the activity): an end then is said there, otherwise kept as a notice. */
     @Volatile var watching = false
 
-    private class Pending(val id: Long, val name: String, val work: ExportWork)
+    private class Pending(val id: Long, val name: String, val work: ExportWork, val soundMime: String?)
 
     private var pending: Pending? = null
     private var job: Job? = null
@@ -89,13 +91,16 @@ object ExportJobs {
      * False if one is already running or Android refused the service (then [status] is DENIED: nothing was made).
      */
     @MainThread
-    fun start(c: Context, name: String, work: ExportWork): Boolean {
+    fun start(c: Context, name: String, work: ExportWork): Boolean = start(c, name, null, work)
+
+    @MainThread
+    fun start(c: Context, name: String, soundMime: String?, work: ExportWork): Boolean {
         if (status?.active == true || job != null) {
             CrashReport.note("export: \"$name\" not started – one is running")
             return false
         }
         val id = nextId++
-        pending = Pending(id, name, work)
+        pending = Pending(id, name, work, soundMime)
         status = Status(id, name, Phase.STARTING)
         CrashReport.note("export job $id asked for: $name")
         try {
@@ -131,10 +136,10 @@ object ExportJobs {
         startedNs = System.nanoTime()
         val j = scope.launch {
             CrashReport.note("export job $id start: ${p.name}")
-            ExportGuard.begin(c, p.name)
-            BackgroundWork.export(true)
             var result: Result<Uri>? = null
             try {
+                ExportGuard.begin(c, p.name, p.soundMime)
+                BackgroundWork.export(true)
                 result = p.work(c) { progress(c, id, it) }
             } catch (_: CancellationException) {
                 // (the end below: saved if the file was published before the cancel, otherwise cancelled)
@@ -179,17 +184,30 @@ object ExportJobs {
      * said in the dialog until the export's own progress comes. Any thread; no job running: nothing.
      */
     fun checking(percent: Int?) {
+        val id = status?.id ?: return
         android.os.Handler(android.os.Looper.getMainLooper()).post {
             val s = status ?: return@post
-            if (s.phase != Phase.RUNNING || reason != null || s.checking == percent) return@post
+            if (s.id != id || s.phase != Phase.RUNNING || reason != null || s.checking == percent) return@post
             status = s.copy(checking = percent)
         }
     }
 
+    /** Bound to the current job so a delayed update cannot affect another export. */
+    @MainThread
+    internal fun filmProgress(): (Int?) -> Unit {
+        val id = status?.id
+        return update@{ percent ->
+            val s = status ?: return@update
+            if (s.id != id || s.phase != Phase.RUNNING || reason != null) return@update
+            status = s.copy(film = percent, mixing = null, checking = null)
+        }
+    }
+
     fun mixing(percent: Int) {
+        val id = status?.id ?: return
         android.os.Handler(android.os.Looper.getMainLooper()).post {
             val s = status ?: return@post
-            if (s.phase != Phase.RUNNING || reason != null || s.mixing == percent) return@post
+            if (s.id != id || s.phase != Phase.RUNNING || reason != null || s.mixing == percent) return@post
             status = s.copy(mixing = percent)
         }
     }
@@ -207,7 +225,7 @@ object ExportJobs {
         val published = ExportGuard.isPublished(c)
         val error = result?.exceptionOrNull()
         val end = when {
-            result?.isSuccess == true || published -> Status(p.id, p.name, Phase.SAVED, 100, message = Exporter.lastResult, uri = result?.getOrNull(),
+            result?.isSuccess == true || published -> Status(p.id, p.name, Phase.SAVED, 100, message = Exporter.lastResult, uri = result?.getOrNull() ?: ExportGuard.file(c), soundMime = p.soundMime,
                 place = ExportPlace.labelOf(c, result?.getOrNull() ?: ExportGuard.file(c)))
             result != null && error !is CancellationException -> Status(p.id, p.name, Phase.FAILED, message = error?.message ?: "")
             else -> Status(p.id, p.name, Phase.CANCELLED, reason = reason ?: Reason.SERVICE_STOPPED)
@@ -230,7 +248,7 @@ object ExportJobs {
             status = end
         } else {
             status = null
-            ExportGuard.keep(c, ExportGuard.Notice(p.name, saved = end.phase == Phase.SAVED, failure = if (end.phase == Phase.FAILED) end.message ?: "" else null, place = end.place))
+            ExportGuard.keep(c, ExportGuard.Notice(p.name, saved = end.phase == Phase.SAVED, failure = if (end.phase == Phase.FAILED) end.message ?: "" else null, place = end.place, fileMime = (end.soundMime ?: ExportGuard.FILM_MIME).takeIf { end.uri != null && end.phase == Phase.SAVED }, fileUri = end.uri.takeIf { end.phase == Phase.SAVED }, detail = end.message.takeIf { end.phase == Phase.SAVED }))
         }
         onEnd()
     }

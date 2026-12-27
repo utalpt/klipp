@@ -176,7 +176,8 @@ fun ToolTabs(tabs: List<ToolTab>, selected: Int, onSelect: (Int) -> Unit, modifi
                         t.label, color = { name }, maxLines = 1,
                         style = androidx.compose.ui.text.TextStyle(fontSize = 11.sp, fontWeight = if (on) FontWeight.Bold else FontWeight.Medium, fontFamily = Type.Plain),
                         autoSize = androidx.compose.foundation.text.TextAutoSize.StepBased(minFontSize = 8.sp, maxFontSize = 11.sp, stepSize = 0.5.sp),
-                        modifier = Modifier.padding(horizontal = 2.dp),
+                        // (the row's round corners cut the first and last name when they filled their cells)
+                        modifier = Modifier.padding(horizontal = 6.dp),
                     )
                 }
             }
@@ -192,6 +193,19 @@ fun PanelCard(
     trailing: (@Composable () -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
+    // in the clip sheet the parts lie on a lighter card over the darker sheet, a title as a small label over them
+    if (LocalClipSheet.current) {
+        Column(modifier.fillMaxWidth().padding(top = 4.dp).sheetCard().padding(vertical = 6.dp)) {
+            if (title != null || trailing != null) {
+                Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 12.dp).heightIn(min = 30.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(title.orEmpty(), color = K.OnSurfaceVar, fontSize = 13.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    trailing?.invoke()
+                }
+            }
+            content()
+        }
+        return
+    }
     Column(modifier.fillMaxWidth().padding(horizontal = 12.dp).clip(RoundedCornerShape(28.dp)).background(K.Surface).padding(vertical = 10.dp)) {
         if (title != null || trailing != null) {
             Row(Modifier.fillMaxWidth().padding(start = 18.dp, end = 10.dp, bottom = 4.dp).heightIn(min = 36.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -239,7 +253,9 @@ fun ActionTile(label: String, icon: ImageVector, modifier: Modifier = Modifier, 
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 fun ToggleChip(label: String, on: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier, icon: ImageVector? = null,
-               /** Klipp Lab: long-press help (title, text). */ help: Pair<String, String>? = null) {
+    /** The long-press help's tag (see [HelpTexts]); null = none. */
+    helpTag: String? = null,
+    /** Klipp Lab: long-press help (title, text), before [helpTag]. */ help: Pair<String, String>? = null) {
     val haptics = rememberHaptics()
     val src = remember { MutableInteractionSource() }
     val pressed by src.collectIsPressedAsState()
@@ -249,7 +265,7 @@ fun ToggleChip(label: String, on: Boolean, onClick: () -> Unit, modifier: Modifi
     Row(
         modifier.height(44.dp).clip(RoundedCornerShape(r)).background(bg)
             .combinedClickable(interactionSource = src, indication = null, role = Role.Checkbox,
-                onLongClick = help?.let { h -> { haptics.tick(); Help17u.shown = h } }) { haptics.tick(); onClick() }
+                onLongClick = help?.let { h -> { haptics.tick(); Help17u.shown = h } } ?: longHelp(label, HelpTexts.of(helpTag))) { haptics.tick(); onClick() }
             .padding(horizontal = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -313,13 +329,8 @@ fun FlatTextButton(onClick: () -> Unit, modifier: Modifier = Modifier, enabled: 
  * follows. Steps in whole frames. [track] = the source times covered by a track in the node (shown under the strip).
  */
 @Composable
-fun ClipScrubber(state: EditorState, clip: ColorClip, track: ClosedFloatingPointRange<Double>?, modifier: Modifier = Modifier) {
-    val haptics = rememberHaptics()
-    val ctx = androidx.compose.ui.platform.LocalContext.current
+fun ClipScrubber(state: EditorState, clip: ColorClip, track: ClosedFloatingPointRange<Double>?, modifier: Modifier = Modifier, gs: GradeState? = null) {
     val len = (clip.end - clip.start).coerceAtLeast(FRAME)
-    // the playhead is read only at draw time: only the text and lines redraw during playback, not the filmstrip
-    val frac = { ((state.playhead - clip.start) / len).coerceIn(0f, 1f) }
-    val clipRef = androidx.compose.runtime.rememberUpdatedState(clip)
     Column(modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
             ScrubTc(state, clip.start, len)
@@ -331,57 +342,80 @@ fun ClipScrubber(state: EditorState, clip: ColorClip, track: ClosedFloatingPoint
                 onTextLayout = { fits = !it.hasVisualOverflow },
                 modifier = Modifier.weight(1f).padding(start = 8.dp).graphicsLayer { alpha = if (fits) 1f else 0f })
         }
-        BoxWithConstraints(
-            Modifier.fillMaxWidth().height(48.dp).clip(RoundedCornerShape(14.dp)).background(K.SurfaceHigh).testTag("scrub")
-                .scrubGesture { x, w, first ->
-                    val c = clipRef.value
-                    val l = (c.end - c.start).coerceAtLeast(FRAME)
-                    // whole frames, within the clip (the last frame starts one frame before the end)
-                    val f = ((x / w).coerceIn(0f, 1f) * l * projectFps.toFloat()).roundToIntCompat().coerceIn(0, ((l * projectFps).toInt() - 1).coerceAtLeast(0))
-                    val t = c.start + f / projectFps.toFloat()
-                    if (first) { state.playing = false; haptics.tick() }
-                    if (kotlin.math.abs(t - state.playhead) > 1e-4f) {
-                        if (f == 0 || f == (l * projectFps).toInt() - 1) haptics.tick()
-                        state.playhead = t
-                    }
-                },
-        ) {
-            // filmstrip
-            val n = (maxWidth / 56.dp).toInt().coerceIn(3, 12)
-            Row(Modifier.matchParentSize()) {
-                for (i in 0 until n) {
-                    val at = clip.srcIn + (i + 0.5) / n * len * kotlin.math.abs(clip.speed)
-                    val img by androidx.compose.runtime.produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, clip.uri, at) {
-                        value = clip.uri?.let { Thumbs.load(ctx, it, at) }
-                    }
-                    Box(Modifier.weight(1f).fillMaxHeight().background(K.SurfaceHighest)) {
-                        img?.let { androidx.compose.foundation.Image(it, null, Modifier.matchParentSize(), contentScale = androidx.compose.ui.layout.ContentScale.Crop) }
-                    }
+        ClipScrubStrip(state, clip, track, Modifier.fillMaxWidth().height(48.dp), gs)
+    }
+}
+
+/**
+ * The clip as a filmstrip to drag (or tap) through – the image above follows, in whole frames – with the playhead, what
+ * has passed dimmed, and [track] (the source times a track in the node covers) as a line along the bottom. The size is
+ * the caller's ([modifier]): a row of its own, or the selected clip's card in the color page's strip of clips. With
+ * [gs] the pictures have the clip's grade and the timeline's look, and follow them (see [GradedThumbs]).
+ */
+@Composable
+fun ClipScrubStrip(state: EditorState, clip: ColorClip, track: ClosedFloatingPointRange<Double>?, modifier: Modifier = Modifier, gs: GradeState? = null) {
+    val haptics = rememberHaptics()
+    val len = (clip.end - clip.start).coerceAtLeast(FRAME)
+    // the playhead is read only at draw time: only the lines redraw during playback, not the filmstrip
+    val frac = { ((state.playhead - clip.start) / len).coerceIn(0f, 1f) }
+    val clipRef = androidx.compose.runtime.rememberUpdatedState(clip)
+    BoxWithConstraints(
+        modifier.clip(RoundedCornerShape(14.dp)).background(K.SurfaceHigh).testTag("scrub")
+            .scrubGesture(state) { x, w, first ->
+                val c = clipRef.value
+                val l = (c.end - c.start).coerceAtLeast(FRAME)
+                // whole frames, within the clip (the last frame starts one frame before the end)
+                val f = ((x / w).coerceIn(0f, 1f) * l * projectFps.toFloat()).roundToIntCompat().coerceIn(0, ((l * projectFps).toInt() - 1).coerceAtLeast(0))
+                val t = c.start + f / projectFps.toFloat()
+                if (first) { state.playing = false; haptics.tick() }
+                if (kotlin.math.abs(t - state.playhead) > 1e-4f) {
+                    if (f == 0 || f == (l * projectFps).toInt() - 1) haptics.tick()
+                    state.playhead = t
+                }
+            },
+    ) {
+        // filmstrip
+        val n = (maxWidth / 56.dp).toInt().coerceIn(3, 12)
+        Row(Modifier.matchParentSize()) {
+            for (i in 0 until n) {
+                val at = clip.srcIn + (i + 0.5) / n * len * kotlin.math.abs(clip.speed)
+                val img = rememberClipThumb(clip.uri, at, clip.id, gs)
+                Box(Modifier.weight(1f).fillMaxHeight().background(K.SurfaceHighest)) {
+                    img?.let { androidx.compose.foundation.Image(it, null, Modifier.matchParentSize(), contentScale = androidx.compose.ui.layout.ContentScale.Crop) }
                 }
             }
-            // what has already played/passed is dimmed a bit, so the playhead position is visible at a glance
-            Box(Modifier.matchParentSize().drawBehind { drawRect(Color(0x33000000), size = androidx.compose.ui.geometry.Size(size.width * frac(), size.height)) })
-            // tracking range
-            if (track != null) {
-                val sp = kotlin.math.abs(clip.speed).coerceAtLeast(1e-6)
-                val a = (((track.start - clip.srcIn) / sp) / len).toFloat().coerceIn(0f, 1f)
-                val b = (((track.endInclusive - clip.srcIn) / sp) / len).toFloat().coerceIn(0f, 1f)
-                if (b > a) Box(Modifier.align(Alignment.BottomStart).offset(x = maxWidth * a).width(maxWidth * (b - a)).height(4.dp).background(K.Teal).testTag("scrub:track"))
-            }
-            // playhead
-            Box(Modifier.matchParentSize().drawBehind {
-                val x = size.width * frac()
-                val line = 3.dp.toPx()
-                // (the playhead looks as it does on the timeline: the same whatever the accent)
-                drawRect(K.Mark, androidx.compose.ui.geometry.Offset((x - line / 2).coerceIn(0f, size.width - line), 0f), androidx.compose.ui.geometry.Size(line, size.height))
-                val kw = 14.dp.toPx(); val kh = 8.dp.toPx(); val r = 7.dp.toPx()
-                val kx = (x - kw / 2).coerceIn(0f, size.width - kw)
-                val knob = androidx.compose.ui.geometry.RoundRect(kx, 0f, kx + kw, kh,
-                    bottomLeftCornerRadius = androidx.compose.ui.geometry.CornerRadius(r), bottomRightCornerRadius = androidx.compose.ui.geometry.CornerRadius(r))
-                drawPath(androidx.compose.ui.graphics.Path().apply { addRoundRect(knob) }, K.Mark)
-            })
         }
+        // what has already played/passed is dimmed a bit, so the playhead position is visible at a glance
+        Box(Modifier.matchParentSize().drawBehind { drawRect(Color(0x33000000), size = androidx.compose.ui.geometry.Size(size.width * frac(), size.height)) })
+        // tracking range
+        if (track != null) {
+            val sp = kotlin.math.abs(clip.speed).coerceAtLeast(1e-6)
+            val a = (((track.start - clip.srcIn) / sp) / len).toFloat().coerceIn(0f, 1f)
+            val b = (((track.endInclusive - clip.srcIn) / sp) / len).toFloat().coerceIn(0f, 1f)
+            if (b > a) Box(Modifier.align(Alignment.BottomStart).offset(x = maxWidth * a).width(maxWidth * (b - a)).height(4.dp).background(K.Teal).testTag("scrub:track"))
+        }
+        // playhead
+        Box(Modifier.matchParentSize().drawBehind {
+            val x = size.width * frac()
+            val line = 3.dp.toPx()
+            // (the playhead looks as it does on the timeline: the same whatever the accent)
+            drawRect(K.Mark, androidx.compose.ui.geometry.Offset((x - line / 2).coerceIn(0f, size.width - line), 0f), androidx.compose.ui.geometry.Size(line, size.height))
+            val kw = 14.dp.toPx(); val kh = 8.dp.toPx(); val r = 7.dp.toPx()
+            val kx = (x - kw / 2).coerceIn(0f, size.width - kw)
+            val knob = androidx.compose.ui.geometry.RoundRect(kx, 0f, kx + kw, kh,
+                bottomLeftCornerRadius = androidx.compose.ui.geometry.CornerRadius(r), bottomRightCornerRadius = androidx.compose.ui.geometry.CornerRadius(r))
+            drawPath(androidx.compose.ui.graphics.Path().apply { addRoundRect(knob) }, K.Mark)
+        })
     }
+}
+
+/** The time within the clip over the selected clip's card: a small dark chip (its own scope: only it redraws while playing). */
+@Composable
+fun ClipTimeChip(state: EditorState, clip: ColorClip, modifier: Modifier = Modifier) {
+    val len = (clip.end - clip.start).coerceAtLeast(FRAME)
+    Text(formatTc((state.playhead - clip.start).coerceIn(0f, len)), color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.SemiBold,
+        fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace, maxLines = 1,
+        modifier = modifier.clip(RoundedCornerShape(6.dp)).background(Color(0xB0000000)).padding(horizontal = 5.dp, vertical = 1.dp).testTag("scrub:tc"))
 }
 
 /** Time within the clip – its own function so only this text redraws when the playhead moves. */
@@ -394,20 +428,26 @@ private fun ScrubTc(state: EditorState, start: Float, len: Float) {
 private fun Float.roundToIntCompat(): Int = kotlin.math.round(this).toInt()
 
 /** Press and drag horizontally: [onPos] (x, width, first) – vertical is left to the page's scrolling. */
-private fun Modifier.scrubGesture(onPos: (Float, Float, Boolean) -> Unit): Modifier =
+private fun Modifier.scrubGesture(state: EditorState, onPos: (Float, Float, Boolean) -> Unit): Modifier =
     this.pointerInput(Unit) {
         awaitEachGesture {
             val down = awaitFirstDown()
             down.consume()
-            onPos(down.position.x, size.width.toFloat(), true)
-            while (true) {
-                val ev = awaitPointerEvent()
-                val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
-                if (!ch.pressed) break
-                if (ch.positionChanged()) {
-                    ch.consume()
-                    onPos(ch.position.x, size.width.toFloat(), false)
+            // (a finger held still wanders, and rolls as it lifts: see FingerLeash)
+            val leash = FingerLeash.of(this)
+            leash.start(down.position.x, down.uptimeMillis)
+            state.scrubFinger = true
+            try {
+                onPos(down.position.x, size.width.toFloat(), true)
+                while (true) {
+                    val ev = awaitPointerEvent()
+                    val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                    if (!ch.pressed) { if (leash.rolled(ch.uptimeMillis)) onPos(leash.lift(ch.uptimeMillis), size.width.toFloat(), false); break }
+                    if (ch.positionChanged()) {
+                        ch.consume()
+                        onPos(leash.at(ch.position.x, ch.uptimeMillis), size.width.toFloat(), false)
+                    }
                 }
-            }
+            } finally { state.scrubFinger = false }
         }
     }

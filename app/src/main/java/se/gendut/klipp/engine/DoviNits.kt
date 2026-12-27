@@ -10,40 +10,21 @@ import kotlin.math.max
 import kotlin.math.pow
 
 /**
- * Klipp Lab: the brightness a Dolby Vision clip says it holds, frame by frame - the L1 metadata (darkest, brightest and
- * average of the picture, in nits) in each frame's RPU, and the mastering display's range. The 17 Ultra writes it per
+ * The brightness a Dolby Vision clip says it holds, frame by frame - the L1 metadata (darkest, brightest and
+ * average of the picture, in nits) in each frame's RPU, and the mastering display's range. The Xiaomi 17 Ultra writes it per
  * frame (a walk from a dark room into the sun rose from 166 to 974 nits). Read from the file; Klipp's own Dolby Vision
  * export works its metadata out again from the edited frames. The RPU's syntax as dovi_tool (quietvoid, MIT) reads it.
  */
 object DoviNits {
-    /** A clip's L1 per frame: [timesUs] ascending, the nits of each frame alongside. */
-    class Info(
-        val profile: Int,
-        val masterMin: Float, val masterMax: Float,
-        val timesUs: LongArray, val minNits: FloatArray, val maxNits: FloatArray, val avgNits: FloatArray,
-    ) {
-        val peak: Float get() = maxNits.maxOrNull() ?: 0f
-        /** The frame shown at [sec] of the file (the last one starting at or before it). */
-        fun at(sec: Double): Int {
-            val us = (sec * 1e6).toLong()
-            var lo = 0; var hi = timesUs.size - 1
-            if (hi < 0) return -1
-            if (us <= timesUs[0]) return 0
-            while (lo < hi) { val m = (lo + hi + 1) / 2; if (timesUs[m] <= us) lo = m else hi = m - 1 }
-            return lo
-        }
-    }
-
-    /** A clip's brightness at a glance (for the import's cards): its brightest frame and the range of its averages, in nits. */
-    /** [every] = 1: every frame read; n: one frame in n (long clips). */
+    /**
+     * A clip's brightness at a glance: its brightest frame and the range of its averages, in nits; [every] = 1: every
+     * frame read, n: one frame in n (long clips).
+     */
     class Summary(val peak: Int, val avgLow: Int, val avgHigh: Int, val masterMax: Int, val frames: Int, val every: Int = 1)
 
-    /** From the cache only (null: not read yet, or no Dolby Vision). */
-    fun cachedSummary(uri: Uri): Summary? = cache["s:$uri"] as? Summary
-
     /**
-     * The clip's key frames only (about one a second: a long 4K clip reads in a moment) - the L1 of each, so the peak is
-     * the brightest key frame's. Null when there's no Dolby Vision. Call off the main thread.
+     * Every frame's L1 (one in n for a clip longer than about 3600 frames; at most 15 s of reading), without decoding.
+     * Null when there's no Dolby Vision. Cached. Call off the main thread.
      */
     fun summary(ctx: Context, uri: Uri): Summary? {
         cache["s:$uri"]?.let { return it as? Summary }
@@ -100,57 +81,6 @@ object DoviNits {
 
     private val cache = ConcurrentHashMap<String, Any>()
     private val NONE = Any()
-
-    /** From the cache only (null: not read yet, or no Dolby Vision). */
-    fun cached(uri: Uri): Info? = cache[uri.toString()] as? Info
-
-    /** Reads the clip once (a few seconds for a long 4K one); null when it carries no Dolby Vision RPU. Call off the main thread. */
-    fun of(ctx: Context, uri: Uri): Info? {
-        cache[uri.toString()]?.let { return it as? Info }
-        log("Dolby Vision nits of ${uri.lastPathSegment}: reading")
-        val r = runCatching { read(ctx, uri) }.onFailure { log("Dolby Vision nits of ${uri.lastPathSegment}: ${it.javaClass.simpleName}: ${it.message}") }.getOrNull()
-        cache[uri.toString()] = r ?: NONE
-        r?.let { log("Dolby Vision nits of ${uri.lastPathSegment}: ${it.timesUs.size} frames, peak ${it.peak.toInt()}, mastering ${it.masterMin}–${it.masterMax.toInt()}") }
-        return r
-    }
-
-    private fun read(ctx: Context, uri: Uri): Info? {
-        val ex = MediaExtractor()
-        try {
-            ex.setDataSource(ctx, uri, null)
-            val track = (0 until ex.trackCount).firstOrNull { ex.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true } ?: return null
-            ex.selectTrack(track)
-            val fmt = ex.getTrackFormat(track)
-            var buf = ByteBuffer.allocate(if (fmt.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) max(fmt.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE), 1 shl 20) else 8 shl 20)
-            val t = ArrayList<Long>(); val mn = ArrayList<Float>(); val mx = ArrayList<Float>(); val av = ArrayList<Float>()
-            var first: Rpu? = null
-            var n = 0
-            while (true) {
-                val size = try { ex.readSampleData(buf, 0) } catch (e: IllegalArgumentException) {
-                    buf = ByteBuffer.allocate(buf.capacity() * 2); continue
-                }
-                if (size < 0) break
-                val time = ex.sampleTime
-                val rpu = rpuIn(buf, size)
-                if (rpu?.l1 != null) {
-                    if (first == null) first = rpu
-                    t += time; mn += nits(rpu.l1[0]); mx += nits(rpu.l1[1]); av += nits(rpu.l1[2])
-                }
-                n++
-                // (no RPU in the first frames: not Dolby Vision - the rest isn't read)
-                if (first == null && n >= 30) {
-                    log("Dolby Vision nits of ${uri.lastPathSegment}: no L1 in the first 30 frames (${fmt.getString(MediaFormat.KEY_MIME)}, frame 30's units ${nalTypes(buf, size)})")
-                    return null
-                }
-                ex.advance()
-            }
-            val f = first ?: return null
-            val order = t.indices.sortedBy { t[it] }
-            return Info(f.profile, nits(f.srcMinPq), nits(f.srcMaxPq),
-                LongArray(order.size) { t[order[it]] }, FloatArray(order.size) { mn[order[it]] },
-                FloatArray(order.size) { mx[order[it]] }, FloatArray(order.size) { av[order[it]] })
-        } finally { ex.release() }
-    }
 
 
     @Volatile private var why = ""

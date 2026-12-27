@@ -228,10 +228,12 @@ fun PinOverlay(state: EditorState, gs: GradeState, modifier: Modifier = Modifier
                 var q = q0.copyOf()
                 // (a corner is only moved once the finger has: a tap on it saved a new pin without its tracking – F109)
                 var moved = false
-                while (true) {
+                // (taken away by the system, or the overlay gone mid-drag: the corner goes back, and the tracking with it)
+                var released = false
+                try { while (true) {
                     val ev = awaitPointerEvent()
                     val c = ev.changes.firstOrNull { it.id == down.id } ?: break
-                    if (!c.pressed) break
+                    if (!c.pressed) { released = !ev.isSystemCancel(); break }
                     if (!moved && (c.position - down.position).getDistance() <= viewConfiguration.touchSlop) { c.consume(); continue }
                     moved = true
                     q = q.copyOf().also { it[2 * i] = ((c.position.x + grab.x) / w).coerceIn(-0.5f, 1.5f); it[2 * i + 1] = ((c.position.y + grab.y) / h).coerceIn(-0.5f, 1.5f) }
@@ -239,10 +241,12 @@ fun PinOverlay(state: EditorState, gs: GradeState, modifier: Modifier = Modifier
                     dragAt = Offset(q[2 * i] * w, q[2 * i + 1] * h)
                     dragIdx = i
                     c.consume()
+                } } finally {
+                    dragAt = Offset.Unspecified
+                    dragIdx = -1
+                    if (moved && !released) gs.cancelPin(id, start)
                 }
-                dragAt = Offset.Unspecified
-                dragIdx = -1
-                if (!moved) return@awaitEachGesture
+                if (!moved || !released) return@awaitEachGesture
                 haptics.confirm()
                 gs.commitPin(id, CornerPin(q), start)
             }
@@ -282,13 +286,17 @@ fun PinOverlay(state: EditorState, gs: GradeState, modifier: Modifier = Modifier
             }
         }
         // at the top, beside the monitor's "Program" badge (titles' corners are often low in the frame)
-        Row(Modifier.align(Alignment.TopCenter).fillMaxWidth().padding(start = 110.dp, top = 8.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        // (a portrait picture has no room beside the badge: the hint became a column of single letters over the corners)
+        androidx.compose.foundation.layout.BoxWithConstraints(Modifier.align(Alignment.TopCenter).fillMaxWidth()) {
+        val narrow = maxWidth < 320.dp
+        Row(Modifier.fillMaxWidth().padding(start = if (narrow) 8.dp else 110.dp, top = 8.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             // the hint gives way (wraps) – the done button keeps its size
             Text(stringResource(R.string.titlepin_overlay_hint), color = Color.White, fontSize = 12.sp,
                 modifier = Modifier.weight(1f, fill = false).clip(RoundedCornerShape(8.dp)).background(Color(0xAA000000)).padding(horizontal = 8.dp, vertical = 4.dp))
             Text(stringResource(R.string.titlepin_done), color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold,
                 modifier = Modifier.padding(start = 6.dp).clip(RoundedCornerShape(8.dp)).background(Color(0xAA000000))
                     .clickable { state.pinEdit = null }.padding(horizontal = 8.dp, vertical = 4.dp).testTag("pin:done"))
+        }
         }
     }
 }

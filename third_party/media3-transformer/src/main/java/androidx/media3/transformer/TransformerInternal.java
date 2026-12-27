@@ -24,6 +24,7 @@ import static androidx.media3.effect.DebugTraceUtil.COMPONENT_TRANSFORMER_INTERN
 import static androidx.media3.effect.DebugTraceUtil.EVENT_START;
 import static androidx.media3.transformer.AssetLoader.SUPPORTED_OUTPUT_TYPE_DECODED;
 import static androidx.media3.transformer.AssetLoader.SUPPORTED_OUTPUT_TYPE_ENCODED;
+import static androidx.media3.transformer.Composition.HDR_MODE_KEEP_HDR;
 import static androidx.media3.transformer.Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_MEDIACODEC;
 import static androidx.media3.transformer.ExportException.ERROR_CODE_FAILED_RUNTIME_CHECK;
 import static androidx.media3.transformer.ExportException.ERROR_CODE_MUXING_FAILED;
@@ -335,7 +336,11 @@ import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
           .sendToTarget();
     }
     clock.onThreadBlocked();
-    canceledConditionVariable.blockUninterruptible();
+    // Klipp: a limit – an encoder that never lets go held the app's main thread for good (KlippCancel).
+    if (!KlippCancel.await(canceledConditionVariable)) {
+      Log.w(TAG, "Cancel: the release takes long, it goes on in the background");
+      return;
+    }
     canceledConditionVariable.close();
     if (cancelException != null) {
       throw cancelException;
@@ -457,6 +462,9 @@ import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
       // released below, ahead of the asset loaders (SequenceAssetLoader.closeConsumers).
       for (int i = 0; i < sequenceAssetLoaders.size(); i++) {
         sequenceAssetLoaders.get(i).closeConsumers();
+      }
+      if (forCancellation) {
+        KlippCancel.stall();
       }
       // VideoSampleExporter can hold buffers from the asset loader's decoder in a surface texture,
       // so we release the VideoSampleExporter first to avoid releasing the codec while its buffers
@@ -753,6 +761,20 @@ import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
               getDecoderOutputColor(
                   getValidColor(firstAssetLoaderInputFormat.colorInfo),
                   isMediaCodecToneMappingRequested);
+          // Klipp: the transfer the app chose for this file, not the first input's, and its static HDR
+          // metadata said unknown – the first input's mastering display and light levels don't describe the
+          // composition (see KlippHdrOutput)
+          @Nullable Integer klippTransfer = KlippHdrOutput.transferFor(muxerWrapper.klippOutputPath());
+          if (klippTransfer != null
+              && transformationRequest.hdrMode == HDR_MODE_KEEP_HDR
+              && ColorInfo.isTransferHdr(decoderOutputColor)) {
+            decoderOutputColor =
+                decoderOutputColor
+                    .buildUpon()
+                    .setColorTransfer(klippTransfer)
+                    .setHdrStaticInfo(KlippHdrOutput.staticInfoFor(klippTransfer))
+                    .build();
+          }
           firstFormat =
               firstAssetLoaderInputFormat.buildUpon().setColorInfo(decoderOutputColor).build();
         } else if (MimeTypes.isImage(assetLoaderOutputFormat.sampleMimeType)) {
@@ -783,8 +805,7 @@ import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
                   fallbackListener,
                   debugViewProvider,
                   videoSampleTimestampOffsetUs,
-                  /* hasMultipleInputs= */ assetLoaderInputTracker
-                      .hasMultipleConcurrentVideoTracks(),
+                  assetLoaderInputTracker.klippVideoInputIndices(),
                   allowedEncodingRotationDegrees,
                   maxFramesInEncoder,
                   logSessionId));
@@ -1079,23 +1100,17 @@ import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
       return (outputHasAudio ? 1 : 0) + (outputHasVideo ? 1 : 0);
     }
 
-    /**
-     * Returns whether more than one {@link EditedMediaItemSequence EditedMediaItemSequences} have
-     * video tracks.
-     */
-    public boolean hasMultipleConcurrentVideoTracks() {
-      if (sequencesMetadata.size() < 2) {
-        return false;
-      }
-
-      int numberOfVideoTracks = 0;
+    /** Klipp: all video inputs in primary-first order, preserving gaps for audio-only sequences. */
+    public ImmutableList<Integer> klippVideoInputIndices() {
+      checkState(hasRegisteredAllTracks());
+      ImmutableList.Builder<Integer> indices = ImmutableList.builder();
       for (int i = 0; i < sequencesMetadata.size(); i++) {
         if (contains(
             sequencesMetadata.get(i).trackTypeToFirstAssetLoaderInputFormat, TRACK_TYPE_VIDEO)) {
-          numberOfVideoTracks++;
+          indices.add(i);
         }
       }
-      return numberOfVideoTracks > 1;
+      return indices.build();
     }
 
     /** Registers a {@link SampleExporter} for the given {@link C.TrackType trackType}. */

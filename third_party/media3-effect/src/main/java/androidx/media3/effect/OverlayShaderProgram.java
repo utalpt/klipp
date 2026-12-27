@@ -145,13 +145,16 @@ import java.io.IOException;
                   glProgram, lastGainmaps.get(texUnitIndex), texUnitIndex);
             }
           } else if (hdrTypes[texUnitIndex - 1] == HDR_TYPE_TEXT) {
-            float[] luminanceMatrix = GlUtil.create4x4IdentityMatrix();
-            float multiplier =
-                overlay.getOverlaySettings(presentationTimeUs).getHdrLuminanceMultiplier();
-            // Klipp Lab: an SDR image's own conversion (primaries and white level), see KlippSdrOverlay
-            if (overlay instanceof KlippSdrOverlay) luminanceMatrix = ((KlippSdrOverlay) overlay).sdrToHdrMatrix();
-            else
-            Matrix.scaleM(luminanceMatrix, /* mOffset= */ 0, multiplier, multiplier, multiplier);
+            // Klipp: an SDR picture overlay's own matrix (KlippSdrOverlay)
+            float[] luminanceMatrix;
+            if (overlay instanceof KlippSdrOverlay) {
+              luminanceMatrix = ((KlippSdrOverlay) overlay).sdrToHdrMatrix();
+            } else {
+              luminanceMatrix = GlUtil.create4x4IdentityMatrix();
+              float multiplier =
+                  overlay.getOverlaySettings(presentationTimeUs).getHdrLuminanceMultiplier();
+              Matrix.scaleM(luminanceMatrix, /* mOffset= */ 0, multiplier, multiplier, multiplier);
+            }
             glProgram.setFloatsUniform(
                 formatInvariant("uLuminanceMatrix%d", texUnitIndex), luminanceMatrix);
           }
@@ -207,9 +210,9 @@ import java.io.IOException;
     int overlaySamplersAvailable = MAX_OVERLAY_SAMPLERS;
     for (int i = 0; i < overlays.size(); i++) {
       TextureOverlay overlay = overlays.get(i);
-      // Klipp Lab: SDR images marked as such go the text way (no gainmap needed), see KlippSdrOverlay
       if (overlay instanceof TextOverlay || overlay instanceof KlippSdrOverlay) {
         // TextOverlay must be checked first since they extend BitmapOverlay.
+        // Klipp: and SDR picture overlays (KlippSdrOverlay) are drawn as text is – they have no gain map.
         hdrTypes[i] = HDR_TYPE_TEXT;
         overlaySamplersAvailable -= 1;
       } else if (overlay instanceof BitmapOverlay) {

@@ -45,6 +45,19 @@ class MainActivity : ComponentActivity() {
         if (hasFocus) UiLook.applyBars(this)
     }
 
+    private val keys = HardwareKeys { HardwareKeys.playPause?.invoke() }
+
+    // (an Activity's own method, open to every app: lint takes androidx.core's restriction on its override for it)
+    @android.annotation.SuppressLint("RestrictedApi")
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean =
+        if (keys.take(event.keyCode, event.action == android.view.KeyEvent.ACTION_DOWN, event.repeatCount > 0, currentFocus?.onCheckIsTextEditor() == true)) true
+        else super.dispatchKeyEvent(event)
+
+    override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
+        if (ev.actionMasked == android.view.MotionEvent.ACTION_DOWN) keys.touched()
+        return super.dispatchTouchEvent(ev)
+    }
+
     override fun onResume() {
         super.onResume()
         se.gendut.klipp.engine.ExportJobs.watching = true
@@ -85,6 +98,7 @@ class MainActivity : ComponentActivity() {
         // video pipeline settings (float, 10-bit surface) before the player
         se.gendut.klipp.engine.VideoPipeline.init(applicationContext)
         se.gendut.klipp.engine.Proxies.init(applicationContext)
+        se.gendut.klipp.engine.CoverSizes.init(applicationContext)
         se.gendut.klipp.engine.NodeCache.init(applicationContext)
         // once per phone: may SDR video be sampled as YUV (super-whites kept)?
         se.gendut.klipp.engine.SdrYuvCheck.check(applicationContext)
@@ -135,6 +149,7 @@ class MainActivity : ComponentActivity() {
                     McpBridge.attach(state, ui, controller)
                     onDispose {
                         if (this@MainActivity.controller === controller) this@MainActivity.controller = null
+                        McpBridge.detach(state)
                         controller?.close()
                     }
                 }

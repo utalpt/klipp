@@ -1,5 +1,8 @@
 package se.gendut.klipp
 
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.ui.layout.onSizeChanged
+
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -70,9 +73,21 @@ private fun AddSheet(
     bottom: (@Composable ColumnScope.() -> Unit)? = null,
     /** The content's scroll (a sheet that shows different views keeps one per view). */
     scroll: androidx.compose.foundation.ScrollState? = null,
+    /**
+     * The sheet pinned to this height, its content's own (see [DockSheet]): the content then lays itself out in it –
+     * no scrolling column around it.
+     */
+    pinned: androidx.compose.ui.unit.Dp? = null,
+    /** In place of the title and [top]: the sheet's own, lower head (the caption style: its tabs and Done on one row). */
+    head: (@Composable ColumnScope.(close: () -> Unit) -> Unit)? = null,
+    onClosing: () -> Unit = {},
+    /** A phone held sideways: over the timeline on the right, from [timelineLeft] (see [DockSheet]). */
+    overTimeline: Boolean = false,
+    timelineLeft: Float? = null,
+    placement: Placement? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    DockSheet(tag, onDismiss, canClose, tall, low) { close ->
+    DockSheet(tag, onDismiss, canClose, tall, low, pinned, onClosing, overTimeline, timelineLeft, placement) { close ->
         // a low screen (landscape): everything scrolls as one – the tabs and the button kept in view would leave the
         // content a sliver, and with the keyboard up the field being typed in no room at all
         val compact = tall && LocalConfiguration.current.screenHeightDp < COMPACT_SHEET_HEIGHT
@@ -80,15 +95,14 @@ private fun AddSheet(
         val sc = scroll ?: ownScroll
         Box(Modifier.fillMaxWidth().then(if (tall) Modifier.weight(1f) else Modifier).upwardStaysInside()) {
             if (compact) Column(Modifier.fillMaxSize().verticalScroll(sc)) {
-                SheetHeader(title) { close() }
-                top?.invoke(this)
+                if (head != null) head(close) else { SheetHeader(title) { close() }; top?.invoke(this) }
                 content()
                 bottom?.invoke(this)
                 Spacer(Modifier.height(16.dp))
             } else Column((if (tall) Modifier.fillMaxHeight() else Modifier).fillMaxWidth()) {
-                SheetHeader(title) { close() }
-                top?.invoke(this)
-                Column(if (tall) Modifier.weight(1f).verticalScroll(sc) else Modifier) {
+                if (head != null) head(close) else { SheetHeader(title) { close() }; top?.invoke(this) }
+                if (pinned != null) Column(if (tall) Modifier.weight(1f) else Modifier) { content() }
+                else Column(if (tall) Modifier.weight(1f).verticalScroll(sc) else Modifier) {
                     content()
                     Spacer(Modifier.height(24.dp))
                 }
@@ -102,10 +116,21 @@ private fun AddSheet(
 
 /** A voice-over: the timeline plays from the playhead while it records; the sheet stays low so the picture shows. */
 @Composable
-internal fun VoiceSheet(vo: VoiceOverUi, onDismiss: () -> Unit) {
+internal fun VoiceSheet(vo: VoiceOverUi, editor: EditorState? = null, onDismiss: () -> Unit) {
     // (closable during the countdown – which closing calls off – not while it records: Stop places the take, R05)
-    AddSheet(stringResource(R.string.panels_voice_over), "voiceSheet", { if (vo.phase > 0) vo.onStop(); onDismiss() }, canClose = { vo.phase >= 0 }, tall = false) {
-        VoiceOverCard(vo)
+    AddSheet(stringResource(R.string.panels_voice_over), "voiceSheet", { if (vo.phase > 0) vo.onStop(); onDismiss() }, canClose = { vo.phase >= 0 }, tall = false,
+        placement = editor?.let { Placement(it, PanelTask.VOICE, audioIndex = vo.track, recording = vo.phase != 0, voice = vo) }) {
+        // Countdown and recording keep the height measured before starting. Long lists of
+        // recovered takes scroll instead of pushing the start/stop control off the screen.
+        val density = androidx.compose.ui.platform.LocalDensity.current
+        val config = LocalConfiguration.current
+        val max = (config.screenHeightDp.dp * 0.44f).coerceAtLeast(116.dp)
+        var idleHeight by remember(config.screenHeightDp, config.screenWidthDp) { mutableStateOf(0) }
+        val fixed = if (vo.phase != 0 && idleHeight > 0) Modifier.height(with(density) { idleHeight.toDp() }) else Modifier
+        val scroll = rememberScrollState()
+        androidx.compose.runtime.LaunchedEffect(vo.phase) { if (vo.phase != 0) scroll.scrollTo(0) }
+        Column(fixed.heightIn(max = max).onSizeChanged { if (vo.phase == 0) idleHeight = it.height }
+            .verticalScroll(scroll)) { VoiceOverCard(vo) }
     }
 }
 
@@ -117,18 +142,28 @@ internal fun VoiceSheet(vo: VoiceOverUi, onDismiss: () -> Unit) {
 internal fun TitleSheet(state: EditorState, onDismiss: () -> Unit) {
     val backend = state.props ?: return
     var tab by remember { mutableStateOf(0) }
+    var timing by remember { mutableStateOf(false) }
+    val focus = androidx.compose.ui.platform.LocalFocusManager.current
     val list = tab == 1 && state.clips.any { it.kind == ClipKind.TITLE }
     AddSheet(
-        stringResource(if (state.simple) R.string.simple_text else R.string.design_add_title), "titleSheet", onDismiss,
+        stringResource(if (state.simple) R.string.simple_text else R.string.design_add_title), "titleSheet", onDismiss, low = timing && !list,
+        placement = if (timing && !list) Placement(state, PanelTask.TITLE) else null,
         top = {
             // simple mode: captions from the speech are text too (the mockup's Text sheet) – the captions sheet
-            if (state.simple) SimpleCaptionsEntry { onDismiss(); state.onAddAction?.invoke(AddAction.CAPTIONS) }
-            TitleTabs(state, tab) { tab = it }
+            if (state.simple && !timing) SimpleCaptionsEntry { onDismiss(); state.onAddAction?.invoke(AddAction.CAPTIONS) }
+            if (!timing || list) TitleTabs(state, tab) { tab = it; timing = false }
         },
-        bottom = if (list) null else if (state.simple) ({ SimpleTitleAddButton(state, backend, onDismiss) }) else ({ TitleAddButton(state, backend, onDismiss) }),
+        bottom = if (list) null else ({
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                PlacementToggle(timing) { focus.clearFocus(); timing = !timing }
+                Box(Modifier.weight(1f)) {
+                    if (state.simple) SimpleTitleAddButton(state, backend, onDismiss) else TitleAddButton(state, backend, onDismiss)
+                }
+            }
+        }),
     ) {
         // simple mode: the mockup's text, style cards and length (SimpleText.kt)
-        if (list) TitlesOnTimeline(state, onDismiss) else if (state.simple) SimpleTitleNew(state) else TitleNew(state)
+        if (list) TitlesOnTimeline(state, onDismiss) else if (state.simple) SimpleTitleNew(state, timing) else TitleNew(state, timing)
     }
 }
 
@@ -159,12 +194,37 @@ private fun SimpleCaptionsEntry(onClick: () -> Unit) {
 internal fun CaptionsSheet(state: EditorState, onDismiss: () -> Unit) {
     val backend = state.props ?: return
     var part by remember { mutableStateOf(firstCaptionsPart(state)) }
+    // the style shows in the picture's captions: the sheet is as high as the style's controls only, with a low head (its
+    // tabs and Done on one row), and the picture fits itself into the room above it – a portrait picture's captions,
+    // at its bottom, were under the sheet
+    val style = part == CaptionsPart.STYLE && backend.captionTracks.isNotEmpty()
+    // (a low screen: the sheet takes all of it, as every tall sheet there – nothing to fit the picture above)
+    val lowScreen = LocalConfiguration.current.screenHeightDp < COMPACT_SHEET_HEIGHT
+    androidx.compose.runtime.DisposableEffect(style && !lowScreen) {
+        if (style && !lowScreen) state.pinnedSheet = CAPTION_STYLE_SHEET.value
+        onDispose { state.pinnedSheet = null }
+    }
+    // a phone held sideways: the style lies over the timeline on the right – over the picture on the left, where the
+    // other parts lie, what it changes couldn't be seen
+    val sideways = LocalConfiguration.current.let { it.screenWidthDp > it.screenHeightDp }
+    val over = (style || part == CaptionsPart.WRITE) && sideways
+    androidx.compose.runtime.DisposableEffect(over) {
+        state.sheetOverTimeline = over
+        onDispose { state.sheetOverTimeline = false }
+    }
     AddSheet(
         stringResource(R.string.design_add_captions), "captionsSheet", onDismiss,
-        // the style shows in the picture's captions: the sheet leaves the picture in view while it is chosen
-        low = part == CaptionsPart.STYLE,
+        // (no captions to style yet: the smaller state, as before)
+        low = part == CaptionsPart.WRITE || (part == CaptionsPart.STYLE && !style),
+        placement = if (part == CaptionsPart.WRITE) Placement(state, PanelTask.CAPTION,
+            captionTrack = captionEditTrack(state, backend.captionTracks)) else null,
         top = { CaptionTabs(state, part) { part = it } },
         bottom = if (part == CaptionsPart.WRITE) ({ CaptionWriteButton(state, backend) }) else null,
+        pinned = if (style) CAPTION_STYLE_SHEET else null,
+        head = if (style || (part == CaptionsPart.WRITE && !lowScreen)) ({ close -> CaptionStyleHead(part, { part = it }, close) }) else null,
+        // (the picture goes back to its height as the sheet starts to leave, not after it has gone)
+        onClosing = { state.pinnedSheet = null; state.sheetOverTimeline = false },
+        overTimeline = over, timelineLeft = if (over) state.timelineLeftPx else null,
     ) {
         CaptionsPartContent(state, backend, part, { part = it }, onDismiss)
     }

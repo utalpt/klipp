@@ -95,23 +95,76 @@ object AudioStreams {
     fun probe(context: Context, uri: Uri): List<Int>? {
         val k = uri.toString()
         counts[k]?.let { return it }
-        probeForTest?.let { f -> return f(uri)?.also { counts[k] = it } }
-        val r = runCatching {
-            val ex = MediaExtractor()
-            try {
-                ex.setSource(context, uri)
-                val formats = (0 until ex.trackCount).map { ex.getTrackFormat(it) }.filter { it.getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true }
-                formats.map { f -> if (f.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) f.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 2 }.also { n ->
-                    // (a stream's layout, when its format names it; else its decoder is asked in the background – F15)
-                    for ((s, f) in formats.withIndex()) if (n[s] > 2 && f.containsKey(MediaFormat.KEY_CHANNEL_MASK))
-                        ChannelLayouts.fromMask(f.getInteger(MediaFormat.KEY_CHANNEL_MASK), n[s])?.let { ChannelLayouts.learned(uri, s, it) }
-                }
-            } finally { ex.release() }
-        }.getOrNull() ?: return null
+        probeForTest?.let { f -> return f(uri)?.also { counts[k] = it; byPlayer.remove(k) } }
+        // both extractors' audio tracks: Android's misses some streams the player's reads (PCM in a .mov: a OnePlus 7 Pro
+        // lists one of two, a OnePlus 12 the second as application/octet-stream) – the stand-ins are then decoded by the
+        // extractor that numbered the streams ([streamSrc]), never by another whose numbering differs
+        fun read(player: Boolean): List<MediaFormat>? = runCatching {
+            val s = Src(context, uri, player)
+            try { (0 until s.trackCount).map { s.getTrackFormat(it) }.filter { it.getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true } }
+            finally { s.release() }
+        }.getOrNull()
+        val device = read(player = false)
+        val player = read(player = true)
+        val usePlayer = numberedByPlayer(device?.size, player?.size) ?: return null
+        val formats = if (usePlayer) player!! else device!!
+        val r = formats.map { f -> if (f.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) f.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 2 }
+        // (a stream's layout, when its format names it; else its decoder is asked in the background – F15)
+        for ((s, f) in formats.withIndex()) if (r[s] > 2 && f.containsKey(MediaFormat.KEY_CHANNEL_MASK))
+            ChannelLayouts.fromMask(f.getInteger(MediaFormat.KEY_CHANNEL_MASK), r[s])?.let { ChannelLayouts.learned(uri, s, it) }
+        if (usePlayer) byPlayer.add(k) else byPlayer.remove(k)
         counts[k] = r
         ChannelLayouts.probe(context, uri, r)
         return r
     }
+
+    /** The files whose audio streams are numbered by the player's extractor (it reads more of them than Android's). */
+    private val byPlayer = ConcurrentHashMap.newKeySet<String>()
+
+    /**
+     * Whose audio-track list numbers a file's streams, from how many each extractor lists (null = it can't open the file):
+     * Android's as before, the player's only where it reads more streams (or Android's can't open the file); null when
+     * neither can read it.
+     */
+    internal fun numberedByPlayer(device: Int?, player: Int?): Boolean? = when {
+        device == null && player == null -> null
+        device == null -> true
+        player == null -> false
+        else -> player > device
+    }
+
+    /**
+     * The extractor a stream ≥ 1's stand-in is decoded with: the one that numbered the file's streams ([probe]), and only
+     * while it still lists as many as it did – a stream is never taken from a list numbered otherwise (another stream's
+     * sound under its name).
+     */
+    private fun streamSrc(c: Context, uri: Uri, stream: Int): Src {
+        val k = uri.toString()
+        val n = counts[k]?.size ?: throw NoStream("the file's audio can't be read")
+        if (stream >= n) throw NoStream("the file has no audio stream ${stream + 1} the phone can read")
+        val s = Src(c, uri, player = k in byPlayer)
+        val have = try { s.audioTracks().size } catch (e: Throwable) { s.release(); throw e }
+        if (have != n) { s.release(); error(streamsChanged(n, have)) }
+        return s
+    }
+
+    /**
+     * The file's audio opened for reading stream [stream] ≥ 1 itself (a reversed clip's range): by the extractor that
+     * numbered the streams, as its stand-in is ([streamSrc]). Android's alone missed Dmulti.mov's second PCM stream
+     * ("the file has no audio stream 1"). Blocking: probes the file when it isn't yet.
+     */
+    internal fun openStream(c: Context, uri: Uri, stream: Int): AudioExtractor {
+        val n = probe(c, uri)?.size ?: error("the file's audio can't be read")
+        if (stream >= n) error("the file has no audio stream ${stream + 1} the phone can read")
+        val ex = AudioExtractor.openBy(c, uri, player = uri.toString() in byPlayer)
+        val have = try { (0 until ex.trackCount).count { ex.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true } }
+            catch (e: Throwable) { ex.release(); throw e }
+        if (have != n) { ex.release(); error(streamsChanged(n, have)) }
+        return ex
+    }
+
+    /** Why a stream can't be decoded: its extractor now lists [have] audio streams, not the [had] they were numbered by. */
+    internal fun streamsChanged(had: Int, have: Int) = "the file's audio streams don't match ($had when checked, $have now)"
 
     /** A stream's key: the address, its generation ([SourceIds], F08) and the stream. */
     private fun key(uri: Uri, stream: Int) = "$uri|${SourceIds.tag(uri)}#$stream"
@@ -334,6 +387,9 @@ object AudioStreams {
 
     private val timings = ConcurrentHashMap<String, Checked>()
     private val checking = ConcurrentHashMap.newKeySet<String>()
+    // Guarded by checking. Remember the exact provisional result that prompted a retry.
+    private val rechecks = HashMap<String, Checked>()
+    @Volatile internal var publishedForTest: ((Uri) -> Unit)? = null
 
     /** [uri]'s first stream's verdict, null while it isn't checked yet. */
     fun timing(uri: Uri): Timing? = timings[uri.toString()]?.timing ?: timingForTest?.invoke(uri)
@@ -350,10 +406,20 @@ object AudioStreams {
         val k = uri.toString()
         if (name != null) names.putIfAbsent(k, name)
         if (!again && timings.containsKey(k)) return
-        if (!checking.add(k)) return
         val c = context.applicationContext
-        looker.execute {
+        synchronized(checking) {
+            if (!checking.add(k)) {
+                if (again) timings[k]?.takeIf { !it.keep || it.timing == Timing.FAILED }?.let { rechecks[k] = it }
+                return
+            }
+        }
+        enqueueCheck(c, uri, k)
+    }
+
+    private fun enqueueCheck(c: Context, uri: Uri, k: String) {
+        val lookup = Runnable {
             var queued = false
+            var interrupted = false
             try {
                 val id = identity(c, uri)
                 val before = timings[k]
@@ -361,29 +427,47 @@ object AudioStreams {
                 if (id.startsWith("-1:")) {
                     // (a verdict not kept isn't used in its place either)
                     if (before == null || before.timing == Timing.FAILED || !before.keep) apply(c, uri, before, Checked(before?.identity ?: id, Timing.FAILED, Str.t(R.string.audio_timing_unreadable), keep = false), stored = true)
-                    return@execute
+                    return@Runnable
                 }
                 // (a verdict not kept – one reader couldn't open the file – is read again, in this run too)
                 val kept = if (before != null && before.keep && before.identity == id && before.timing != Timing.FAILED) before
                     else TimingStore.get(c, "$k|$id")?.let { (t, ok, why) -> Checked(id, t, why, ok) }
                 if (kept != null) apply(c, uri, before, kept, stored = true)
                 else {
-                    queued = true
                     // (the chip shows a full read of a file the timeline plays; a kept verdict is instant)
                     if (k in onTimeline) showProgress("$k#check", -1)
                     checker.execute {
-                        try { apply(c, uri, timings[k], judge(c, uri, id), stored = false) } catch (e: InterruptedException) { } finally { done(k) }
+                        var cancelled = false
+                        try { apply(c, uri, timings[k], judge(c, uri, id), stored = false) }
+                        catch (_: InterruptedException) { cancelled = true }
+                        finally { done(c, uri, k, cancelled) }
                     }
+                    queued = true
                 }
             } catch (e: Throwable) {
+                interrupted = e is InterruptedException || e is java.util.concurrent.RejectedExecutionException
                 se.gendut.klipp.CrashReport.note("audio timing of ${uri.lastPathSegment}: ${e.message}")
             } finally {
-                if (!queued) done(k)
+                if (!queued) done(c, uri, k, interrupted)
             }
+        }
+        try { looker.execute(lookup) }
+        catch (e: java.util.concurrent.RejectedExecutionException) {
+            done(c, uri, k, true)
+            throw e
         }
     }
 
-    private fun done(k: String) { checking.remove(k); hideProgress("$k#check") }
+    private fun done(c: Context, uri: Uri, k: String, cancelled: Boolean) {
+        // Keep waiters blocked through a requested retry, unless this read already replaced its result.
+        val retry = synchronized(checking) {
+            val asked = rechecks.remove(k)
+            val repeat = !cancelled && asked != null && timings[k] === asked
+            if (!repeat) checking.remove(k)
+            repeat
+        }
+        if (retry) enqueueCheck(c, uri, k) else hideProgress("$k#check")
+    }
 
     /** A verdict reached ([stored]: one kept from before): kept, and the player told when it changes what it plays. */
     private fun apply(c: Context, uri: Uri, before: Checked?, now: Checked, stored: Boolean) {
@@ -393,6 +477,7 @@ object AudioStreams {
         if (before != null && before.identity != now.identity) { forget(k); probe(c, uri) }
         identities[k] = now.identity
         timings[k] = now
+        publishedForTest?.invoke(uri)
         if (!stored && now.keep && now.timing != Timing.FAILED) TimingStore.put(c, "$k|${now.identity}", now.timing, now.derivedOk, now.why)
         val shown = k in onTimeline
         when (now.timing) {
@@ -402,7 +487,8 @@ object AudioStreams {
                 if (shown) start(c, uri, 0)
             }
             Timing.FAILED -> {
-                se.gendut.klipp.CrashReport.note("audio timing of ${uri.lastPathSegment}: not checked (${now.why})")
+                // (once: it is read again every half minute)
+                if (before?.timing != Timing.FAILED || before.why != now.why) se.gendut.klipp.CrashReport.note("audio timing of ${uri.lastPathSegment}: not checked (${now.why})")
                 val name = names[k] ?: uri.lastPathSegment ?: k
                 if (shown && told.add("$k#failed")) main.post { onMessage?.invoke(Str.t(R.string.audio_timing_failed, name, now.why)) }
                 // read again later (a card mounted, a grant back) – also while nothing on the timeline changes
@@ -575,6 +661,7 @@ object AudioStreams {
     private fun forget(k: String) {
         told.removeIf { it.startsWith("$k#") }
         counts.remove(k)
+        byPlayer.remove(k)
         ready.keys.removeIf { it.startsWith("$k#") || it.startsWith("$k|") }
         failed.keys.removeIf { it.startsWith("$k#") || it.startsWith("$k|") }
     }
@@ -673,7 +760,12 @@ object AudioStreams {
 
     /** Stand-ins the export needs that couldn't be made: (the media's name, the stream, why). */
     class MissingStreamsException(val missing: List<Triple<String, Int, String>>) : IllegalStateException(
-        Str.t(R.string.audio_streams_missing, missing.joinToString("; ") { (name, k, why) ->
+        // files whose sound neither reader can read (a format the phone doesn't read): space or another try won't help –
+        // the clip's sound muted, or no sound, will
+        if (missing.isNotEmpty() && missing.all { (_, k, why) -> k < 0 && why == Str.t(R.string.audio_timing_unreadable) })
+            Str.t(R.string.audio_unreadable_export, ExportPlan.clipList(missing.map { it.first }.distinct()))
+        // (a sound track the phone can't read stays unread whatever space is freed: muting or converting helps)
+        else Str.t(if (missing.isNotEmpty() && missing.all { (_, _, why) -> why == Str.t(R.string.audio_stream_unreadable) }) R.string.audio_streams_missing_read else R.string.audio_streams_missing, missing.joinToString("; ") { (name, k, why) ->
             // (stream 0 needs a stand-in only when its timing is off: the sound of the file, put in time; −1: a file
             // whose sound couldn't be checked)
             when {
@@ -805,12 +897,16 @@ object AudioStreams {
     internal fun whyNot(e: Throwable): String = when {
         e is StandInException -> e.message ?: ""
         e.message == PcmPlacer.TOO_LONG -> Str.t(R.string.audio_standin_too_long, "%.1f".format(PcmPlacer.MAX_DATA / (2.0 * 2 * 48_000 * 3600)))
-        e.message?.contains("ENOSPC") == true -> Str.t(R.string.audio_standin_full)
+        generateSequence(e) { it.cause }.take(6).any { it.message?.contains("ENOSPC") == true } -> Str.t(R.string.audio_standin_full)
+        e is NoStream -> Str.t(R.string.audio_stream_unreadable)
         else -> e.message ?: e.javaClass.simpleName
     }
 
     /** The file changed under its address while its stand-in was made ([make]). */
     private class FileChanged : Exception("the file changed while its sound was prepared")
+
+    /** The phone doesn't list, or can't read, this sound track of the file. */
+    internal class NoStream(message: String) : Exception(message)
 
     /** A stand-in that can't be made, said in the user's words (too long for a WAV, too little space). */
     class StandInException(message: String) : java.io.IOException(message)
@@ -828,17 +924,27 @@ object AudioStreams {
     /** Space left over after a stand-in. */
     private const val SPARE = 64L * 1_000_000
 
+    /** Whether the phone has any decoder for [mime] (one that is only busy is another matter: trying again helps). */
+    private fun hasDecoder(mime: String): Boolean = runCatching {
+        android.media.MediaCodecList(android.media.MediaCodecList.ALL_CODECS).codecInfos.any { !it.isEncoder && it.supportedTypes.any { t -> t.equals(mime, ignoreCase = true) } }
+    }.getOrDefault(true)
+
     /** Audio track [stream] (counted among the audio tracks) decoded into a 16-bit WAV that starts at the file's time 0. */
     private fun decodeToWav(c: Context, uri: Uri, stream: Int, out: File, onProgress: (Int) -> Unit = {}) {
         // the first stream by the player's reading (Media3's: the times it plays the file by, F90/F91), the device's when
-        // the player can't read it; a stream ≥ 1 by the device's (whose order numbers the streams)
-        val ex = if (stream == 0) playerSrc(c, uri) ?: Src(c, uri, player = false) else Src(c, uri, player = false)
-        var dec: MediaCodec? = null
+        // the player can't read it; a stream ≥ 1 by the extractor whose order numbered the streams ([streamSrc])
+        val ex = if (stream == 0) playerSrc(c, uri) ?: Src(c, uri, player = false) else streamSrc(c, uri, stream)
+        var dec: MediaDecoder? = null
         try {
-            val track = ex.audioTrack(stream) ?: error("the file has no audio stream $stream")
+            val track = ex.audioTrack(stream) ?: throw NoStream("the file has no audio stream ${stream + 1}")
             ex.selectTrack(track)
             val fmt = ex.getTrackFormat(track)
-            val codec = MediaCodec.createDecoderByType(fmt.getString(MediaFormat.KEY_MIME)!!).also { dec = it }
+            // uncompressed: read in the input's encoding whatever the decoder says (24-bit, big-endian – PcmSamples.RawPassthrough)
+            val rawIn = if (fmt.getString(MediaFormat.KEY_MIME) == MediaFormat.MIMETYPE_AUDIO_RAW) PcmSamples.RawPassthrough(fmt) else null
+            var said: Int? = null
+            val mime = fmt.getString(MediaFormat.KEY_MIME)!!
+            val codec = try { MediaDecoder.audio(mime) } catch (e: Exception) { throw if (hasDecoder(mime)) e else NoStream("no decoder for $mime") }
+            dec = codec
             // every channel of the stream (a decoder may otherwise fold 6 down to 2, and a clip's channel pick then misses)
             if (android.os.Build.VERSION.SDK_INT >= 32) fmt.setInteger(MediaFormat.KEY_MAX_OUTPUT_CHANNEL_COUNT, (if (fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 2).coerceIn(1, 8))
             codec.configure(fmt, null, null, 0)
@@ -858,6 +964,7 @@ object AudioStreams {
             var lastPct = -1
             var float = false
             val info = MediaCodec.BufferInfo()
+            val feed = CodecInput(codec)
             var inDone = false
             var idle = 0
             RandomAccessFile(out, "rw").use { raf ->
@@ -869,9 +976,9 @@ object AudioStreams {
                     if (!inDone) {
                         val i = codec.dequeueInputBuffer(10_000)
                         if (i >= 0) {
-                            val n = ex.readSampleData(codec.getInputBuffer(i)!!, 0)
+                            val n = ex.readSampleData(feed.buffer(i), 0)
                             if (n < 0) { codec.queueInputBuffer(i, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM); inDone = true }
-                            else { codec.queueInputBuffer(i, 0, n, ex.sampleTime, 0); ex.advance() }
+                            else { val t = ex.sampleTime; rawIn?.queued(t, n); feed.queue(i, n, t, 0); ex.advance() }
                         }
                     }
                     val o = codec.dequeueOutputBuffer(info, 10_000)
@@ -881,13 +988,19 @@ object AudioStreams {
                         val f = codec.outputFormat
                         rate = f.getInteger(MediaFormat.KEY_SAMPLE_RATE); channels = f.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
                         float = f.containsKey(MediaFormat.KEY_PCM_ENCODING) && f.getInteger(MediaFormat.KEY_PCM_ENCODING) == android.media.AudioFormat.ENCODING_PCM_FLOAT
+                        said = if (f.containsKey(MediaFormat.KEY_PCM_ENCODING)) f.getInteger(MediaFormat.KEY_PCM_ENCODING) else null
                         continue
                     }
                     if (o < 0) continue
                     val ob = codec.getOutputBuffer(o)!!
                     if (info.size > 0) {
                         ob.position(info.offset); ob.limit(info.offset + info.size)
-                        val pcm: ByteArray = if (float) {
+                        val how = rawIn?.encodingOf(info.presentationTimeUs, info.size, channels, said)
+                        val pcm: ByteArray = if (how != null) {
+                            // (16-bit little-endian as it is; anything else converted – the stand-in is 16-bit)
+                            if (how.encoding == android.media.AudioFormat.ENCODING_PCM_16BIT && how.order == ByteOrder.LITTLE_ENDIAN) ByteArray(info.size).also { ob.get(it) }
+                            else PcmSamples.to16(PcmSamples.floats(ob.order(how.order), info.size, how.encoding))
+                        } else if (float) {
                             val fb = ob.order(ByteOrder.nativeOrder()).asFloatBuffer()
                             val s = ByteArray(fb.remaining() * 2)
                             var k = 0
@@ -933,7 +1046,7 @@ object AudioStreams {
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     private class Src(c: Context, uri: Uri, player: Boolean) {
         private val a: MediaExtractor? = if (player) null else MediaExtractor().also { e -> try { e.setSource(c, uri) } catch (t: Throwable) { e.release(); throw t } }
-        private val m = if (!player) null else androidx.media3.inspector.MediaExtractorCompat(androidx.media3.extractor.DefaultExtractorsFactory(),
+        private val m = if (!player) null else androidx.media3.inspector.MediaExtractorCompat(se.gendut.klipp.engine.PlayerExtractors.factory(),
             androidx.media3.datasource.DefaultDataSource.Factory(c)).also { e -> try { e.setDataSource(uri, 0) } catch (t: Throwable) { e.release(); throw t } }
         val trackCount: Int get() = a?.trackCount ?: m!!.trackCount
         fun getTrackFormat(i: Int): MediaFormat = a?.getTrackFormat(i) ?: m!!.getTrackFormat(i)
@@ -943,7 +1056,9 @@ object AudioStreams {
         fun advance(): Boolean = a?.advance() ?: m!!.advance()
         fun release() { a?.release(); m?.release() }
         /** The [stream]th audio track's index, null when there is none. */
-        fun audioTrack(stream: Int): Int? = (0 until trackCount).filter { getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true }.getOrNull(stream)
+        fun audioTrack(stream: Int): Int? = audioTracks().getOrNull(stream)
+        /** The audio tracks' indices, in file order (the streams' numbering). */
+        fun audioTracks(): List<Int> = (0 until trackCount).filter { getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true }
     }
 
     /**
@@ -1013,7 +1128,7 @@ object AudioStreams {
         val t0 = System.currentTimeMillis()
         while ((checking.isNotEmpty() || pending.isNotEmpty()) && System.currentTimeMillis() - t0 < 5000) Thread.sleep(10)
         scansForTest.set(0); onTimeline = emptySet(); revalidated.clear(); timingForTest = null
-        counts.clear(); ready.clear(); failed.clear(); pending.clear(); decodeForTest = null; swept = false
-        timings.clear(); checking.clear(); identities.clear(); names.clear(); told.clear(); inUse = emptySet(); TimingStore.clear()
+        counts.clear(); byPlayer.clear(); ready.clear(); failed.clear(); pending.clear(); decodeForTest = null; swept = false
+        publishedForTest = null; timings.clear(); synchronized(checking) { checking.clear(); rechecks.clear() }; identities.clear(); names.clear(); told.clear(); inUse = emptySet(); TimingStore.clear()
     }
 }

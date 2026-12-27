@@ -45,6 +45,8 @@ import org.checkerframework.checker.nullness.qual.RequiresNonNull;
 
   private @MonotonicNonNull SefSlowMotionFlattener sefVideoSlowMotionFlattener;
   private int maxDecoderPendingFrameCount;
+  /** Klipp (test builds' trace, KlippTimeTrace): the identity of the item this renderer reads. */
+  /* package */ int klippTraceItem;
   private long nextDecoderOutputExpectedTimestampUs;
 
   public ExoAssetLoaderVideoRenderer(
@@ -193,6 +195,20 @@ import org.checkerframework.checker.nullness.qual.RequiresNonNull;
     if (presentationTimeUs < 0 || isDecodeOnlyBuffer(decoderOutputBufferInfo.presentationTimeUs)) {
       decoder.releaseOutputBuffer(/* render= */ false);
       return true;
+    }
+    // Klipp (test builds): the frame's decoder time and the item's own time (see KlippTimeTrace)
+    if (KlippTimeTrace.on()) {
+      KlippTimeTrace.log(
+          "dec export renderer="
+              + System.identityHashCode(this)
+              + " item="
+              + klippTraceItem
+              + " decoderPts="
+              + decoderOutputBufferInfo.presentationTimeUs
+              + " streamStart="
+              + streamStartPositionUs
+              + " local="
+              + presentationTimeUs);
     }
 
     if (shouldDropFrameToMaintainTargetFrameRate(

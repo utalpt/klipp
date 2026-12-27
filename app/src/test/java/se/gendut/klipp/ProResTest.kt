@@ -367,6 +367,20 @@ class ProResTest {
         assertEquals(OpenDrt.Input.VLOG, CameraLog.of(same))
     }
 
+    /** The key a conversion stores holds the source's generation: compared without it, each start threw the file away. */
+    @Test fun aConversionIsKeptOverARestart() {
+        val ctx = org.robolectric.RuntimeEnvironment.getApplication()
+        val dir = File(ctx.filesDir, "prores").apply { mkdirs() }
+        val src = File(ctx.cacheDir, "gen${System.nanoTime()}.mov").apply { writeBytes(panasonicFile()) }
+        val uri = Uri.fromFile(src)
+        val inter = File(dir, "g${System.nanoTime()}.mov").apply { writeBytes(ByteArray(16)) }
+        val item = org.json.JSONObject().put("f", inter.name).put("key", ProRes.keyOf(uri, src.length())).put("note", "")
+        File(dir, "index.json").writeText(org.json.JSONObject().put("version", ProRes.VERSION).put("items", org.json.JSONObject().put(uri.toString(), item)).toString())
+        ProRes.clearForTest(); ProRes.init(ctx)
+        assertTrue(ProRes.probe(ctx, uri))
+        assertTrue(inter.exists())
+    }
+
     /** The size says nothing when another file of the very same size has taken the place: the file's own mark does. */
     @Test fun anotherFileOfTheSameSizeLosesTheOldIntermediateToo() {
         val ctx = org.robolectric.RuntimeEnvironment.getApplication()
@@ -414,5 +428,14 @@ class ProResTest {
         assertEquals(Str.t(R.string.prores_ready, "a.mov"), ProRes.readyMessage("a.mov", listOf(ProResPlan.Slot(0, 2))))
         val m = ProRes.readyMessage("a.mov", listOf(ProResPlan.Slot(0, 2), null, null))
         assertTrue(m, m.contains("2") && m != Str.t(R.string.prores_ready, "a.mov"))
+    }
+
+    /** Another encoder is tried for the encoder's own failure – not for a full disk or a file that can't be read. */
+    @Test fun onlyTheEncodersOwnFailureTriesTheNextEncoder() {
+        org.junit.Assert.assertTrue(se.gendut.klipp.engine.ProRes.encoderFailed(se.gendut.klipp.engine.ProRes.EncoderStopped("gave nothing")))
+        val state = IllegalStateException("Error 0x80001001").apply { stackTrace = arrayOf(StackTraceElement("android.media.MediaCodec", "native_dequeueOutputBuffer", null, 1)) }
+        org.junit.Assert.assertTrue(se.gendut.klipp.engine.ProRes.encoderFailed(state))
+        org.junit.Assert.assertFalse(se.gendut.klipp.engine.ProRes.encoderFailed(IllegalStateException("the file has no picture")))
+        org.junit.Assert.assertFalse(se.gendut.klipp.engine.ProRes.encoderFailed(java.io.IOException("No space left on device")))
     }
 }

@@ -106,6 +106,9 @@ object Ic {
     /** More for one item in a list (the dots stand on each other). */
     val MoreVert = stroke("morevert", "M12 5h.01", "M12 12h.01", "M12 19h.01")
     /** Export: out of the box, upwards. */
+    /** Three points joined: send a finished file on. */
+    val Share = stroke("share", "M18 8a2.6 2.6 0 1 0 0-5.2 2.6 2.6 0 0 0 0 5.2z", "M6 14.6a2.6 2.6 0 1 0 0-5.2 2.6 2.6 0 0 0 0 5.2z", "M18 21.2a2.6 2.6 0 1 0 0-5.2 2.6 2.6 0 0 0 0 5.2z", "M8.3 10.7l7.4-4", "M8.3 13.3l7.4 4")
+    val File = stroke("file", "M6 3h8l4 4v14H6z", "M14 3v5h4")
     val Export = shifted("export", 0f, 0.5f, "M12 15V4", "M7 9l5-5 5 5", "M5 19h14")
     val Speed = stroke("speed", "M12 5a8 8 0 1 0 0.01 0", "M12 13l4-4", "M10 3h4")
     val Sliders = stroke("sliders", "M4 7h10", "M18 7h2", "M16 5v4", "M4 17h4", "M12 17h8", "M10 15v4")
@@ -117,6 +120,16 @@ object Ic {
     val KfPrev = shifted("kfprev", 0.5f, 0f, "M14 7l-5 5 5 5")
     val KfNext = shifted("kfnext", -0.5f, 0f, "M10 7l5 5-5 5")
     val Diamond = stroke("diamond", "M12 5l7 7-7 7-7-7z")
+    /** The keyframe before: back to a diamond. */
+    val KeyPrev = stroke("keyprev", "M9 7l-5 5 5 5", "M16.5 9l3 3-3 3-3-3z")
+    /** The keyframe after: on to a diamond. */
+    val KeyNext = stroke("keynext", "M15 7l5 5-5 5", "M7.5 9l3 3-3 3-3-3z")
+    /** Fit the view to the keyframes: a curve between two brackets (not corners – those are for a bigger view). */
+    val FitKeys = stroke("fitkeys", "M4 5v14", "M20 5v14", "M8 16c4 0 4-8 8-8")
+    /** The curve over the whole sheet: arrows out to two corners. */
+    val FillSheet = stroke("fillsheet", "M14 4h6v6", "M10 20H4v-6", "M20 4l-6 6", "M4 20l6-6")
+    /** A curve: the graph of a property's values. */
+    val Curve = stroke("curve", "M4 18c8 0 8-12 16-12")
     /** Sync by sound: two waveforms lined up on a common line. */
     val SyncAudio = stroke("syncaudio", "M4 9v-2", "M7 10v-6", "M10 9v-2", "M14 17v-2", "M17 18v-6", "M20 17v-2", "M12 3v18")
     /** The volume line: a level line with two keyframes. */
@@ -124,6 +137,10 @@ object Ic {
     /** Pre-render (lightning bolt). */
     val Bolt = shifted("bolt", 0.5f, 0f, "M13 3L5 14h6l-1 7 8-11h-6z")
     val Center = stroke("center", "M12 3v18", "M6 9l-3 3 3 3", "M18 9l3 3-3 3", "M9 3h6")
+    /** Lines of text set to the left, the middle and the right. */
+    val AlignLeft = stroke("alignleft", "M4 6h16", "M4 12h10", "M4 18h16")
+    val AlignCenter = stroke("aligncenter", "M4 6h16", "M7 12h10", "M4 18h16")
+    val AlignRight = stroke("alignright", "M4 6h16", "M10 12h10", "M4 18h16")
     // color mode
     val Wheels = stroke("wheels", "M12 3a9 9 0 1 0 0.01 0", "M14.5 9.5a1.5 1.5 0 1 0 0.01 0")
     val Graph = stroke("graph", "M3 4v16h18", "M6 16c5 0 5-9 12-9")
@@ -142,6 +159,8 @@ object Ic {
     val Parade = stroke("parade", "M3 5v14h18", "M7 9v7", "M12 7v9", "M17 11v5")
     val Vectorscope = stroke("vectorscope", "M12 3a9 9 0 1 0 0.01 0", "M12 7v10", "M7 12h10")
     val ChevronDown = stroke("chevdown", "M6 9l6 6 6-6")
+    val ChevronRight = stroke("chevright", "M9 6l6 6-6 6")
+    val Minus = stroke("minus", "M5 12h14")
     val Download = shifted("download", 0f, 0.5f, "M12 4v11", "M7 10l5 5 5-5", "M5 19h14")
     val Freeze = stroke("freeze", "M12 3v18", "M4.2 7.5l15.6 9", "M4.2 16.5l15.6-9", "M9.5 4.5L12 6l2.5-1.5", "M9.5 19.5L12 18l2.5 1.5")
     val Reverse = shifted("reverse", -1f, 0f, "M19 7l-5 5 5 5", "M12 7l-5 5 5 5")
@@ -165,7 +184,7 @@ object Ic {
     val ListView = stroke("listview", "M9 6h11", "M9 12h11", "M9 18h11", "M4.5 6h0.01", "M4.5 12h0.01", "M4.5 18h0.01")
     /** A picture split in two: compare. */
     val Compare = stroke("compare", "M5 5h14a2 2 0 012 2v10a2 2 0 01-2 2H5a2 2 0 01-2-2V7a2 2 0 012-2z", "M12 3v18")
-    /** Klipp Lab: a circled i - a clip's details. */
+    /** A circled i: a clip's details. */
     val Info = stroke("info", "M12 3a9 9 0 110 18a9 9 0 010-18z", "M12 11v6", "M12 7.5h0.01")
     /** A wave: the scopes. */
     val Scope = shifted("scope", 0f, -1f, "M3 18c3 0 3-10 6-10s3 7 6 7 3-4 6-4")

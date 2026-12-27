@@ -2,6 +2,16 @@
 <resources>
     <string name="help_tap_to_close">Tap to close</string>
     <string name="help_loop">At the film\'s end, playback starts again from the start. The button is lit while it\'s on.</string>
+    <string name="help_prev_frame">Stops and goes one frame back.</string>
+    <string name="help_next_frame">Stops and goes one frame forward.</string>
+    <string name="help_prev_edit">Goes back to the nearest place where a clip begins or ends.</string>
+    <string name="help_next_edit">Goes on to the next place where a clip begins or ends.</string>
+    <string name="help_view_transcript">The film as text: what is said on the timeline. Words you strike out are cut from the film.</string>
+    <string name="help_mode_magnet">While you drag, clips, edges and the playhead catch on each other, on markers and on edit points. Turn it off to place things freely.</string>
+    <string name="help_mode_link">A clip and its own sound are selected, moved and cut together. Turn it off to move or trim only one of them.</string>
+    <string name="help_marker_add">Puts a marker where the playhead stands – a place to find again and to snap to. On a marker, it takes it away.</string>
+    <string name="help_undo">Takes back the last change. A tap with two fingers on the timeline does the same.</string>
+    <string name="help_redo">Makes the change you took back again.</string>
     <!-- color page: the tools -->
     <string name="help_editor_hjul">The color wheels. Primaries: Lift for the darks, Gamma for the midtones, Gain for the brights and Offset for every tone at once. Log: shadows, midtones and highlights with ranges you set – made for log footage.</string>
     <string name="help_editor_kurvor">Curves for brightness and for red, green and blue, and the hue and saturation curves (such as Hue vs Sat) to change one color range. The dropper finds a color from the picture on the curve.</string>
@@ -62,7 +72,7 @@
     <string name="help_film_grain_blur">Softens the grain, in pixels. Lower gives crisper grain, higher smoother.</string>
     <string name="help_film_grain_amount">Makes the grain stronger or weaker. 1× is the film\'s own grain; 0 turns it off.</string>
     <string name="help_film_clouds">Adds grain as soft color clouds of 10–25 µm, like the dye clouds of color film. 0 is off.</string>
-    <string name="help_film_grain_color">How colored the grain is. 100 %: each color layer has its own grain; 0 %: brightness grain only.</string>
+    <string name="help_film_grain_color" formatted="false">How colored the grain is. 100 %: each color layer has its own grain; 0 %: brightness grain only.</string>
     <string name="help_film_print">How much light the paper gets in the enlarger: more makes the print darker, less makes it lighter.</string>
     <string name="help_film_y">The enlarger\'s yellow filter, in CC units: shifts the print\'s color between yellow and blue, as when color-balancing a print in the darkroom.</string>
     <string name="help_film_m">The enlarger\'s magenta filter, in CC units: shifts the print\'s color between magenta and green.</string>
@@ -94,7 +104,7 @@
     <string name="help_prop_tab_motion">Where the clip sits: position, size and rotation, and Follow face or Follow person to keep someone in the frame.</string>
     <string name="help_prop_tab_crop">Cuts away the clip\'s edges, or crops it to a format such as 9:16 or 1:1.</string>
     <string name="help_prop_tab_blend">How the clip lies over the tracks below: its opacity and blend mode.</string>
-    <string name="help_prop_tab_key">Removes a green or blue background (green screen) so the tracks below show through.</string>
+    <string name="help_prop_tab_key">Removes a background of one color – a green or blue screen, or any color you choose – so the tracks below show through.</string>
     <string name="help_prop_tab_mask">Shows only part of the clip, inside an ellipse or rectangle. The mask can track an object through the clip.</string>
     <string name="help_prop_tab_stab">Steadies shaky handheld footage. The picture is zoomed in a little so the edges don\'t show; Tripod holds the camera completely still.</string>
     <string name="help_prop_tab_mblur">Smears each part of the picture along its own movement, as a film camera\'s shutter does. The clip\'s motion is analysed first.</string>
@@ -110,12 +120,12 @@
     <string name="help_y">Moves the clip up or down, in pixels of the project\'s frame. You can also drag it in the picture.</string>
     <string name="help_scale">Makes the clip bigger or smaller (0–400 %). Pinching in the picture does the same.</string>
     <string name="help_rotation">Turns the clip around its center (±180°). Twisting two fingers in the picture does the same.</string>
-    <string name="help_opacity">How see-through the clip is: 100 % is solid, 0 % invisible. What is on the tracks below shows through.</string>
+    <string name="help_opacity" formatted="false">How see-through the clip is: 100 % is solid, 0 % invisible. What is on the tracks below shows through.</string>
     <string name="help_volume">The clip\'s own volume, in dB (−40 to +15). The tracks\' volumes are set in the mixer.</string>
     <string name="help_level">The selected clip\'s volume in dB, heard while you drag; for a video clip it sets its sound. With volume keyframes it sets the keyframe at the playhead.</string>
     <string name="help_key_tol">How far from the key color a color may be and still be removed. Raise it until the background is gone, but not into the subject.</string>
     <string name="help_key_soft">Softens the edge between what is kept and what is removed – for hair and motion blur.</string>
-    <string name="help_key_spill">Removes the green or blue glow that the screen casts onto the subject.</string>
+    <string name="help_key_spill">Removes the glow of the key color that the background casts onto the subject.</string>
     <string name="help_crop_l">Cuts away part of the clip from its left edge.</string>
     <string name="help_crop_r">Cuts away part of the clip from its right edge.</string>
     <string name="help_crop_t">Cuts away part of the clip from its top edge.</string>
@@ -145,11 +155,13 @@
     <string name="help_sh_spread">Makes the shadow thicker than the letters, before it is softened.</string>
     <!-- captions -->
     <string name="help_cap_tab_styles">Ready-made caption styles. A style changes only the look, and your own look is kept under Own.</string>
-    <string name="help_cap_tab_look">The captions\' font, size, color, outline and background, for the whole caption track.</string>
-    <string name="help_cap_tab_place">Where the captions sit – top, middle, below the middle or bottom – and their alignment, distance from the edge and line width.</string>
+    <string name="help_cap_tab_text">The captions\' font – every font and your own imported ones behind All – and their size, for the whole caption track.</string>
+    <string name="help_cap_tab_color">The colors of the text, of the outline around the letters (with its thickness) and the plate behind the text. The plus opens any color.</string>
+    <string name="help_cap_tab_place">Where the captions sit – top, middle, below the middle or bottom – and their alignment, line width and distance from the edge. The caption under the playhead can also be dragged in the picture, and its side handles set the line width.</string>
     <string name="help_cap_tab_words">Marks the word being spoken in a color of its own, and sets how many words show at once. Needs word times from the speech.</string>
     <string name="help_caps_part_existing">The captions that are already in the project, line by line.</string>
-    <string name="help_caps_part_write">Type captions yourself: each line goes in at the playhead and the next follows on. An SRT or VTT file can be imported here too.</string>
+    <string name="help_caps_part_write">Type captions yourself: each line goes in at the playhead and the next follows on.</string>
+    <string name="help_caps_part_file">Import captions from an SRT or VTT file, or save a caption track as an SRT file.</string>
     <string name="help_caps_part_speech">Makes captions from the speech in the clips, transcribed on the phone. Pick the spoken language for the best result.</string>
     <string name="help_caps_part_style">How the captions look and where they sit, for the whole caption track.</string>
     <string name="help_cap_size">The captions\' text size in pixels (16–160), for every line on the caption track.</string>
@@ -162,6 +174,8 @@
     <string name="help_cap_redigera">Type the selected caption\'s text. The playhead moves into it, so you see it in the picture.</string>
     <string name="help_cap_dela">Splits the caption in two at the playhead (the playhead must be inside it).</string>
     <string name="help_cap_ny">Adds a new caption at the playhead and opens it for typing.</string>
+    <string name="help_cap_delete">Takes the caption away. The others stay where they are.</string>
+    <string name="help_transition_remove">Takes the transition away. The clips stay as they are, with an ordinary cut between them.</string>
     <string name="help_safe_zone_alpha">How clearly the safe zones show over the picture. They are only a guide in the preview, never in the export.</string>
     <!-- audio -->
     <string name="help_audio_tab_mixer">Faders for each audio track\'s volume and for the whole mix. A clip\'s own volume is set on the clip.</string>
@@ -209,7 +223,7 @@
     <string name="help_sync_audio">Lines up the selected clips by their sound – for example a camera and a separate recorder. The lowest video stays put.</string>
     <!-- media, sounds and speech -->
     <string name="help_media_tab_1">Edit by text: a file is transcribed once, then you mark the sentences you want and they go onto the timeline at the playhead.</string>
-    <string name="help_sfx_tab_0">Packs of sound effects, all free to use in any film without credit. Your own sound files are imported in Media.</string>
+    <string name="help_sfx_tab_0">Packs of sound effects. Klipp\'s own are free to use in any film without credit, and you can import your own as a ZIP or as audio files. They are there in every project.</string>
     <string name="help_sfx_tab_1">Type what the voice should say, and it is read aloud as a sound clip.</string>
     <string name="help_speech_lang">The language spoken in the clips. Swedish and English have speech models of their own; with automatic detection the model works it out itself.</string>
     <!-- export -->
@@ -277,4 +291,60 @@
     <string name="guide_tip3">Copy grade on one clip, then Paste grade on the others: clips from the same shoot usually need the same base.</string>
     <string name="help_videopicker_files">Opens the phone\'s files app, for anything this list doesn\'t show: files on a memory card, in the cloud or in other folders.</string>
     <string name="help_raw_quick">Quick first: a half-size develop goes in at once to edit with, and the full size replaces it in the background. Full size at once takes longer before the clip is there.</string>
+    <string name="help_q_hue_range">The selected hues on the color bar. Drag the window to move it, its edges to widen or narrow it; a double tap selects every hue. The dropper sets it from the picture.</string>
+    <string name="help_q_sat_range">The saturation that is selected, from the palest to the strongest color. Drag an edge, or the range from its middle; a double tap selects all of it.</string>
+    <string name="help_q_lum_range">The tones that are selected, from the darkest to the brightest. Drag an edge, or the range from its middle; a double tap selects all of it.</string>
+    <string name="help_play">Plays the film from the playhead, or pauses it. At the film\'s end it starts again from the beginning.</string>
+    <string name="help_timecode">Where the playhead is, with the film\'s length under it. Tap to type a time to go to.</string>
+    <string name="help_projects_open">Your projects: open another one, start a new one, or copy, rename and delete them.</string>
+    <string name="help_export_btn">Makes a video file of the film. You choose the size, the quality and the format first.</string>
+    <string name="help_mode_edit">The timeline: cut, move and put the clips together, with titles, captions and sound.</string>
+    <string name="help_mode_color">The colours of the selected video clip, or else of the one at the playhead: exposure, wheels, curves, LUTs and film looks.</string>
+    <string name="help_mode_audio">The film\'s sound: each track\'s level, effects, and how loud the whole film is.</string>
+    <string name="help_app_settings">Klipp\'s own settings, the same for all your projects.</string>
+    <string name="help_tool_menu">What a finger does on the clips: move them, trim them in different ways, or cut. The menu names each tool.</string>
+    <string name="help_modes_menu">More for the timeline: how it is shown and how it behaves, and the project\'s settings.</string>
+    <string name="help_ctx_more">More that can be done with this clip.</string>
+    <string name="help_dock_back">Back to the clip\'s other tools. What you have changed stays.</string>
+    <string name="help_ctx_freeze">Holds the frame at the playhead still for as long as you choose; then the clip goes on.</string>
+    <string name="help_ctx_reverse">Plays the clip backwards, its sound too. Press again to play it forwards.</string>
+    <string name="help_track_eye">Hides the track, or shows it again. A hidden track is not in the exported film.</string>
+    <string name="help_track_mute">Mutes the track, or turns its sound on again. A muted track is not heard in the exported film.</string>
+    <string name="help_add_track">Adds an empty track: video tracks go on top of the picture, audio tracks below the others.</string>
+    <string name="help_add_node">Adds a step to the clip\'s colours. Each step works on the picture the one before it made.</string>
+    <string name="help_color_more">More for the colours: saved stills, copying a grade, and a look for the whole timeline.</string>
+    <string name="help_color_fullscreen">Shows the picture as large as the screen allows.</string>
+    <string name="help_color_compare">Splits the picture: your colours on one side, the clip without them on the other. Drag the line to move it.</string>
+    <string name="help_scopes">Shows the picture\'s levels as a graph, to see what is too dark, too bright or tinted.</string>
+    <string name="help_wheels_primary">Lift, Gamma and Gain: one wheel each for the dark, middle and bright parts of the picture.</string>
+    <string name="help_wheels_log">Wheels that keep closer to shadows, midtones and highlights. You set where one ends and the next begins.</string>
+    <string name="help_wheels_copy">Copies this clip\'s colours. On another clip the button pastes them.</string>
+    <string name="help_tool_reset">Takes this tool back to where it started. Undo brings your changes back.</string>
+    <string name="help_range_lift">The dark parts of the picture. Drag in the wheel to tint them; the slider makes them darker or lighter.</string>
+    <string name="help_range_gamma">The middle tones, such as faces. Drag in the wheel to tint them; the slider makes them darker or lighter.</string>
+    <string name="help_range_gain">The bright parts of the picture. Drag in the wheel to tint them; the slider makes them darker or lighter.</string>
+    <string name="help_range_offset">The whole picture at once, dark and bright alike.</string>
+    <string name="help_range_log_shadow">Only the shadows, up to the low limit.</string>
+    <string name="help_range_log_mid">Only the tones between the low and the high limit.</string>
+    <string name="help_range_log_high">Only the highlights, from the high limit up.</string>
+    <string name="help_curve_ch">Which curve you draw: Y is the brightness, R, G and B are red, green and blue on their own.</string>
+    <string name="help_curve_custom">Your own curve for brightness and for red, green and blue. Dark tones are on the left, bright ones on the right.</string>
+    <string name="help_curve_hh">Changes one colour into another: pick a hue along the line and drag it up or down.</string>
+    <string name="help_curve_hs">Makes one colour stronger or paler and leaves the others.</string>
+    <string name="help_curve_hl">Makes one colour lighter or darker and leaves the others.</string>
+    <string name="help_curve_ls">How strong the colours are in dark and in bright parts of the picture.</string>
+    <string name="help_curve_ss">Makes pale colours stronger without touching those that are strong already, or the other way round.</string>
+    <string name="help_curve_sl">Makes strong colours lighter or darker and leaves the pale ones.</string>
+    <string name="help_qual_on">The node\'s colours change only the chosen colour in the picture.</string>
+    <string name="help_show_key">Shows the choice as a mask: white is changed, black is not, and grey is in between. Only for you to see – it is not exported.</string>
+    <string name="help_invert">Turns the choice round: everything but what you chose is changed.</string>
+    <string name="help_qual_pick">Tap a colour in the picture to choose it.</string>
+    <string name="help_win_shape">A part of the picture that the node\'s colours work in: a circle or a rectangle.</string>
+    <string name="help_win_effect">Blurs or pixelates what is inside the window, to hide a face or a sign for example.</string>
+    <string name="help_win_tracking">Lets the window follow what it lies on through the clip.</string>
+    <string name="help_win_pick">The window\'s shape. Drag it in the picture to move it, and its handles to size it.</string>
+    <string name="help_win_vignette">Darkens the edges of the picture softly, so the eye stays in the middle.</string>
+    <string name="help_win_track">Follows what is in the window through the clip, both ways from the playhead.</string>
+    <string name="help_film_switch">Turns the film look on or off in the chosen node.</string>
+    <string name="timecode_help_title">Time</string>
 </resources>

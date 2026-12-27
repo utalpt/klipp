@@ -51,7 +51,8 @@ fun <T> DropField(
     val haptics = rememberHaptics()
     val cur = options.firstOrNull { it.value == selected }
     val help = Help17uText.of(tag) // Klipp Lab: long-press help
-    Column(modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
+    // (the page's own inset for its controls: 16 dp, none in the color page's tools)
+    Column(modifier.fillMaxWidth().padding(horizontal = LocalSliderInset.current, vertical = 4.dp)) {
         if (label != null) Text(label, color = K.OnSurfaceVar, fontSize = 13.sp, fontWeight = FontWeight.Bold,
             modifier = (if (help != null) Modifier.help17u(label, help) else Modifier).padding(top = 6.dp, bottom = 4.dp))
         Box {
@@ -66,8 +67,8 @@ fun <T> DropField(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Column(Modifier.weight(1f)) {
-                    Text(cur?.label ?: "–", color = K.OnSurface, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    cur?.hint?.let { Text(it, color = K.OnSurfaceVar, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                    Text(cur?.label ?: "–", color = K.OnSurface, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    cur?.hint?.let { Text(it, color = K.OnSurfaceVar, fontSize = 11.sp, maxLines = 3, overflow = TextOverflow.Ellipsis) }
                 }
                 Icon(Ic.ChevronDown, null, tint = K.OnSurfaceVar, modifier = Modifier.size(18.dp).graphicsLayer { rotationZ = if (open) 180f else 0f })
             }

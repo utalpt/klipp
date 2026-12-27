@@ -41,10 +41,10 @@ object GpuGrade {
      */
     fun apply(src: Bitmap, grade: ClipGrade?, look: Look, keyOf: Int? = null, filmColorOnly: Boolean = false,
               /** The short side of the clip's original (the film's sizes in pixels, see [FilmFx.Frame]); 0 = unknown. */
-              filmRef: Int = 0): Bitmap? {
+              filmRef: Int = 0, filmUs: Long = 0L): Bitmap? {
         // a film node: the whole chain through playback's own GPU programs, so the still is the played picture (the
         // film's couplers, halation and sharpening work across neighbouring pixels – a LUT was a few code values off)
-        if (keyOf == null && grade != null && GlStill.wants(grade)) GlStill.apply(src, grade, look, filmRef)?.let { return it }
+        if (keyOf == null && grade != null && GlStill.wants(grade)) GlStill.apply(src, grade, look, filmRef, filmUs)?.let { return it }
         if (android.os.Build.VERSION.SDK_INT < 33 || !supported || broken) return null
         // the full film (grain, halation, diffusion) only exists on the CPU and in playback's GL path
         if (!filmColorOnly && grade?.chain?.any { !it.isNeutral && it.film != null } == true) return null
@@ -496,8 +496,10 @@ uniform float3 uLutMax;
 uniform float uLutMix;
 
 float3 fetchLut(float3 i) {
-  float tx = mod(i.b, uLutTiles);
-  float ty = floor(i.b / uLutTiles);
+  // (half a tile in: a division that should come out whole may land just under it – the Galaxy S22 Ultra's GPU read the
+  // wrong tile at every row's first, and any LUT or OpenDRT looked like a negative)
+  float ty = floor((i.b + 0.5) / uLutTiles);
+  float tx = i.b - ty * uLutTiles;
   return lut.eval(float2(tx * uLutSize + i.r + 0.5, ty * uLutSize + i.g + 0.5)).rgb;
 }
 

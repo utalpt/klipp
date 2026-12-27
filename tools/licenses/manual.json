@@ -29,7 +29,7 @@
   {
    "id": "craw-decoder",
    "component": "Cinematic RAW Studio Decoder",
-   "version": "cff9a90d7ce76daaa190652f9800495a0ce0905e",
+   "version": "dbfe0d1da98b7fc0b853325c9e7f12bdb31d9cbf",
    "kind": "native",
    "category": "native",
    "origin": "https://github.com/matthew777777/CinematicRAWStudio-Decoder",
@@ -169,8 +169,25 @@
    "notes": "Same build id as the NDK's sysroot copy (the APK's copy is stripped by the build). Shipped as its own shared library, so the LLVM exception for code embedded in object files does not apply: the notice ships."
   },
   {
+   "id": "lame",
+   "component": "LAME MP3 encoder",
+   "version": "3.100",
+   "kind": "vendored-source",
+   "category": "code",
+   "origin": "https://lame.sourceforge.io/",
+   "license": "LGPL-2.0-or-later",
+   "copyright": "© The LAME Project and contributors",
+   "notices": [
+    "LICENSES/third-party/lame/COPYING"
+   ],
+   "changes": "Unmodified LAME 3.100. Klipp supplies a separate JNI wrapper.",
+   "included_in": "lib/arm64-v8a/libklipp_lame.so",
+   "status": "verified",
+   "notes": "Optional. To rebuild with a modified encoder, edit third_party/lame-3.100 and run tools/lame/build.sh before rebuilding the APK."
+  },
+  {
    "id": "ffmpeg",
-   "component": "FFmpeg (ProRes and CineForm decoders, PCM decoders, MOV demuxer and muxer)",
+   "component": "FFmpeg (ProRes, CineForm, PCM, AC-3 and E-AC-3 decoders, MOV demuxer and muxer)",
    "version": "9.0.2",
    "kind": "vendored-source",
    "category": "code",

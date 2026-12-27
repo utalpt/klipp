@@ -96,6 +96,10 @@ class GestureCancelReviewTest {
         rule.setContent { KlippTheme { Box(Modifier.fillMaxSize().background(K.Bg)) { PropertiesPanel(st) { } } } }
         rule.waitForIdle()
         rule.onNodeWithTag("propTab:motion").performClick(); rule.waitForIdle()
+        // (the lanes are in the sheet's graph)
+        rule.onNodeWithTag("propMode:graph").performClick(); rule.waitForIdle()
+        // (scale's curve open has its keyframes: closed, they are on its lane)
+        rule.onNodeWithTag("kfgraph:scale").performClick(); rule.waitForIdle()
         val before = fake.log.size
         rule.onNodeWithTag("lane:scale").performTouchInput {
             val x4 = width * 4f / 8f

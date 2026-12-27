@@ -44,14 +44,18 @@ import kotlin.math.floor
  */
 @OptIn(UnstableApi::class)
 object NodeCache {
-    /** A finished cache file: source time [start, end] (s) in the file. */
-    class Entry(val file: File, val start: Double, val end: Double, val tenBit: Boolean)
+    /**
+     * A finished cache file: source time [start, end] (s) in the file. [source]: the address it was made from (null: from
+     * before it was kept, and not asked for since – whose it is can't be told).
+     */
+    class Entry(val file: File, val start: Double, val end: Double, val tenBit: Boolean, val source: String? = null)
 
     /** What a cache file should contain. */
     class Req(val clip: Long, val uri: Uri, val start: Double, val end: Double, val point: Int, val nodes: List<GradeNode>, val key: String, val headroom: Boolean = false)
 
     // 10: files written while a node kept the values of a LUT imported again under its name hold the old table under the new key
-    private const val VERSION = 10
+    // 11: LUTs read from the wrong tile on some GPUs (Lut.kt, Grade.kt)
+    private const val VERSION = 11
     private const val HANDLE = 2.0
 
     private val ready = java.util.concurrent.ConcurrentHashMap<String, Entry>()
@@ -77,15 +81,16 @@ object NodeCache {
         if (app != null) return
         app = context.applicationContext
         DecodeCalibration.init(context)
-        // an export goes first: the file under way stops (made again afterwards), nothing new starts meanwhile
-        BackgroundWork.listen { on -> if (on) holdForExport() else next() }
+        // an export goes first, and a preview short of codecs: the file under way stops (made again afterwards), nothing
+        // new starts meanwhile
+        BackgroundWork.listen { on -> if (on) stopHeld() else next() }
         runCatching {
             val o = JSONObject(index(app!!).readText())
             o.optJSONObject("files")?.let { f ->
                 for (k in f.keys()) {
                     val e = f.getJSONObject(k)
                     val file = File(e.getString("f"))
-                    if (file.exists() && file.length() > 0) ready[k] = Entry(file, e.getDouble("a"), e.getDouble("b"), e.optBoolean("ten"))
+                    if (file.exists() && file.length() > 0) ready[k] = Entry(file, e.getDouble("a"), e.getDouble("b"), e.optBoolean("ten"), e.optString("src").ifEmpty { null })
                 }
             }
             o.optJSONObject("clips")?.let { c -> for (k in c.keys()) k.toLongOrNull()?.let { byClip[it] = c.getString(k) } }
@@ -95,7 +100,7 @@ object NodeCache {
     private fun save(c: Context) {
         runCatching {
             val f = JSONObject()
-            ready.forEach { (k, e) -> f.put(k, JSONObject().put("f", e.file.absolutePath).put("a", e.start).put("b", e.end).put("ten", e.tenBit)) }
+            ready.forEach { (k, e) -> f.put(k, JSONObject().put("f", e.file.absolutePath).put("a", e.start).put("b", e.end).put("ten", e.tenBit).put("src", e.source ?: "")) }
             val cl = JSONObject()
             byClip.forEach { (id, k) -> cl.put(id.toString(), k) }
             index(c).writeText(JSONObject().put("files", f).put("clips", cl).toString())
@@ -110,7 +115,7 @@ object NodeCache {
         // same grade object, same part of the file and the same surroundings: same answer (the key hashes all node values).
         // The surroundings are what compute() reads beside the grade – the LUTs' contents, the headroom, the decoding, the
         // 10-bit profile: without them a LUT imported again under its name, or the decoding changed, kept the old file
-        val memoKey = "${clip.id}|$uri|${clip.sourceIn}|${clip.duration}|${clip.speed}|$mediaDur|${environment()}"
+        val memoKey = "${clip.id}|$uri|${SourceIds.tag(uri)}|${clip.sourceIn}|${clip.duration}|${clip.speed}|$mediaDur|${environment()}"
         synchronized(memo) { memo[g]?.let { (k, r) -> if (k == memoKey) return r } }
         val r = compute(clip, uri, mediaDur, g)
         synchronized(memo) { if (memo.size > 128) memo.clear(); memo[g] = memoKey to r }
@@ -121,7 +126,7 @@ object NodeCache {
 
     /** What [compute] reads beside the grade, as a stamp for the memo. */
     internal fun environment(): String =
-        "${LutStore.generation}|${Headroom.active}|${androidx.media3.effect.KlippPrecision.sdrYuv}|${VideoPipeline.tenBitProfile(MimeTypes.VIDEO_H265) != null}"
+        "${LutStore.generation}${VideoPipeline.curveTag}|${Headroom.active}|${androidx.media3.effect.KlippPrecision.sdrYuv}|${VideoPipeline.tenBitProfile(MimeTypes.VIDEO_H265) != null}"
 
     private fun compute(clip: ClipSnap, uri: Uri, mediaDur: Double?, g: ClipGrade): Req? {
         val point = g.cachePoint
@@ -133,7 +138,7 @@ object NodeCache {
         if (mediaDur != null && mediaDur > 0) b = b.coerceAtMost(mediaDur)
         if (b <= a + 0.05) return null
         val sb = StringBuilder()
-        sb.append(VERSION).append('|').append(uri).append('|').append(SourceIds.tag(uri)).append('|').append(a).append('|').append(b).append('|')
+        sb.append(VERSION).append(VideoPipeline.curveTag).append('|').append(uri).append('|').append(SourceIds.tag(uri)).append('|').append(a).append('|').append(b).append('|')
         sb.append(VideoPipeline.tenBitProfile(MimeTypes.VIDEO_H265) != null).append('|')
         // stored with headroom (super-whites kept, see Headroom)
         val headroom = Headroom.active
@@ -200,6 +205,7 @@ object NodeCache {
             wanted[c.id] = r
         }
         lastWanted = wanted
+        noteSources(context)
         // stale: a render or a queued job that is no longer requested
         running?.let { (r, t) -> if (wanted[r.clip]?.key != r.key) { t.cancel(); running = null; progress.remove(r.clip) } }
         queue.removeAll { r -> (wanted[r.clip]?.key != r.key).also { if (it) progress.remove(r.clip) } }
@@ -243,14 +249,14 @@ object NodeCache {
     /** The color check is running (before the first cache in a format); the queue waits. */
     private var calibrating = false
 
-    private fun holdForExport() {
+    private fun stopHeld() {
         val (r, t) = running ?: return
         running = null
         runCatching { t.cancel() }
         app?.let { c -> File(fileOf(c, r).path + ".tmp").delete() }
         progress.remove(r.clip)
         queue.addFirst(r)
-        se.gendut.klipp.CrashReport.note("node cache stopped for the export: clip ${r.clip}")
+        se.gendut.klipp.CrashReport.note("node cache stopped for the ${if (BackgroundWork.exporting) "export" else "preview"}: clip ${r.clip}")
     }
 
     /** The job taken from the queue and being prepared (its file probed, a colour check) – not yet [running]. */
@@ -260,7 +266,7 @@ object NodeCache {
 
     private fun next() {
         val c = app ?: return
-        if (running != null || preparing != null || calibrating || BackgroundWork.exporting) return
+        if (running != null || preparing != null || calibrating || BackgroundWork.held) return
         val r = queue.removeFirstOrNull() ?: return
         val out = fileOf(c, r)
         val tmp = File(out.path + ".tmp")
@@ -305,7 +311,7 @@ object NodeCache {
             if (lastWanted[r.clip]?.key != r.key) progress.remove(r.clip)
             next(); return
         }
-        if (running != null || calibrating || BackgroundWork.exporting) { if (preparing === r) preparing = null; queue.addFirst(r); return }
+        if (running != null || calibrating || BackgroundWork.held) { if (preparing === r) preparing = null; queue.addFirst(r); return }
         val (mime, ten) = cacheMime()
         // first (once per phone and format): check that encode → decode gives the same colors
         if (!DecodeCalibration.isChecked(c, mime, ten != null)) {
@@ -351,7 +357,7 @@ object NodeCache {
                     // one the clip wants, which was deleted as the "old" one)
                     if (lastWanted[r.clip]?.key != r.key) { tmp.delete(); next(); return }
                     if (tmp.renameTo(out)) {
-                        ready[r.key] = Entry(out, r.start, r.end, ten != null)
+                        ready[r.key] = Entry(out, r.start, r.end, ten != null, originalOf(r.uri))
                         val old = byClip.put(r.clip, r.key)
                         save(c)
                         // playback needs the file's duration (MediaProbe) before it is rebuilt
@@ -406,6 +412,71 @@ object NodeCache {
         dir(context).listFiles()?.forEach { it.delete() }
         revision++
     }
+
+    /** [uri]'s address, or that of the ProRes original when it is an intermediate – the one a project links. */
+    private fun originalOf(uri: Uri) = (ProRes.originalOf(uri) ?: uri).toString()
+
+    /**
+     * Files made before their source was kept: told by the clips asking for them now (a key is a hash of the address and
+     * the rest, so a clip asking for exactly that key proves the source).
+     */
+    private fun noteSources(c: Context) {
+        var changed = false
+        for (r in lastWanted.values) {
+            val e = ready[r.key]?.takeIf { it.source == null } ?: continue
+            ready[r.key] = Entry(e.file, e.start, e.end, e.tenBit, originalOf(r.uri)); changed = true
+        }
+        if (changed) save(c)
+    }
+
+    /** The size of the cache files made from [sources] (addresses). */
+    internal fun sizeOf(context: Context, sources: Set<String>): Long {
+        init(context)
+        return ready.values.filter { it.source in sources }.sumOf { it.file.length() }
+    }
+
+    /**
+     * Clears the cache files made from [sources] (addresses) only – one project's ([ProjectCaches]) – and the jobs under
+     * way or queued for them. Files whose source isn't known are kept. Main thread. The bytes freed.
+     */
+    internal suspend fun clearFor(context: Context, sources: Set<String>): Long {
+        init(context)
+        fun mine(r: Req) = originalOf(r.uri) in sources
+        running?.takeIf { mine(it.first) }?.let { (r, t) ->
+            running = null
+            runCatching { t.cancel() }
+            File(fileOf(context, r).path + ".tmp").delete()
+            progress.remove(r.clip)
+        }
+        // (one being prepared: its thread's start finds it is no longer the one prepared)
+        preparing?.takeIf(::mine)?.let { preparing = null; progress.remove(it.clip) }
+        queue.removeAll { r -> mine(r).also { if (it) progress.remove(r.clip) } }
+        lastWanted.values.filter(::mine).forEach { failed.remove(it.key) }
+        lastWanted = lastWanted.filterValues { !mine(it) }
+        val gone = HashMap<String, Entry>()
+        for ((k, e) in ready.entries.toList()) if (e.source in sources) ready.remove(k)?.let { gone[k] = it }
+        if (gone.isNotEmpty()) revision++
+        var freed = 0L
+        val left = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val home = dir(context).canonicalFile
+            for (e in gone.values) {
+                if (runCatching { e.file.canonicalFile.parentFile }.getOrNull() != home) continue
+                val n = e.file.length()
+                if (e.file.delete()) freed += n
+            }
+            gone.filterValues { it.file.exists() }
+        }
+        for ((k, e) in left) ready.putIfAbsent(k, e)
+        byClip.entries.removeIf { it.value in gone && it.value !in left }
+        save(context)
+        if (left.isNotEmpty()) revision++
+        next()
+        return freed
+    }
+
+    /** Tests: [file] is the finished cache file for [key], made from [source]. */
+    internal fun putReadyForTest(key: String, file: File, source: String?) { ready[key] = Entry(file, 0.0, 1.0, false, source) }
+    internal fun hasForTest(key: String) = ready.containsKey(key)
 
     fun describe(): String = "node cache: ${ready.size} files" + (if (progress.isNotEmpty()) ", ${progress.size} rendering" else "") + "\n"
 }

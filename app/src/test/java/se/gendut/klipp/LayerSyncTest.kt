@@ -8,6 +8,72 @@ import org.junit.Test
 
 /** Layer players: no time stretch, no needless seeks (that was what stuttered in 0.9). */
 class LayerSyncTest {
+    @Test fun failedLayerGetsOneAttemptEvenBeforeItBecomesVisible() {
+        val f = LayerFault()
+        assertEquals(LayerFault.Action.RETRY, f.poll(0, false, 0))
+        assertEquals(LayerFault.Action.WAIT, f.poll(0, false, 0))
+        assertEquals(LayerFault.Action.STOP, f.poll(0, true, 10))
+        assertEquals(LayerFault.Action.RETRY, f.poll(1, true, 10))
+        assertEquals(LayerFault.Action.STOP, f.poll(0, true, 10))
+        f.rendered(0, 0)
+        assertEquals(LayerFault.Action.STOP, f.poll(0, true, 1000))
+        assertEquals(LayerFault.Action.RETRY, f.poll(0, true, 2000))
+        assertEquals(LayerFault.Action.STOP, f.poll(0, true, 5000))
+        f.effectsChanged(5000)
+        assertEquals(true, f.settling(5399))
+        assertEquals(false, f.settling(5400))
+        f.playing(true)
+        assertEquals(LayerFault.Action.RETRY, f.poll(0, true, 5500))
+        f.playing(true)
+        assertEquals(LayerFault.Action.STOP, f.poll(0, true, 5501))
+        f.playing(false)
+        f.playing(true)
+        assertEquals(LayerFault.Action.RETRY, f.poll(0, true, 5600))
+    }
+
+    @Test fun onlyFreshLayerTexturesCanCoverTheMainPicture() {
+        val p = LayerPicture()
+        p.reset(123)
+        assertFalse(p.matches(1, 123, true, true))
+        assertFalse(p.matches(1, 124, false, false))
+        p.first(1)
+        assertTrue(p.matches(1, 124, false, false))
+        assertFalse(p.matches(2, 124, false, false))
+        assertFalse(p.matches(1, 124, false, true))
+        assertTrue(p.matches(1, 125, true, true))
+        assertTrue(p.inRange(100000, 33333, 100, 100))
+        assertFalse(p.inRange(600000, 33333, 100, 100))
+        assertFalse(p.inRange(0, 33333, 100, 100))
+        p.reset(125)
+        assertFalse(p.matches(1, 126, false, false))
+    }
+
+    @Test fun missingTextureAndErrorShareOneRetry() {
+        val r = LayerRecovery()
+        assertEquals(LayerRecovery.Action.WAIT, r.poll(0, true, false))
+        assertEquals(LayerRecovery.Action.WAIT, r.poll(500, true, false))
+        assertEquals(LayerRecovery.Action.RETRY, r.poll(1500, true, false))
+        assertEquals(LayerRecovery.Action.STOP, r.poll(1510, true, true))
+        r.reset()
+        assertEquals(LayerRecovery.Action.RETRY, r.poll(2000, false, true))
+        assertEquals(LayerRecovery.Action.WAIT, r.poll(2200, true, false))
+        assertEquals(LayerRecovery.Action.STOP, r.poll(3700, true, false))
+    }
+
+    @Test fun leavingAPausedPickAtTheCuePointForcesARealFlush() {
+        assertEquals(LayerSync.Prepare.FLUSH, LayerSync.prepare(true, 0, 0, 0, 0))
+        assertEquals(LayerSync.Prepare.FLUSH, LayerSync.prepare(true, 1, 23, 1, 23))
+        assertEquals(LayerSync.Prepare.SEEK, LayerSync.prepare(true, 0, 1, 0, 0))
+        assertEquals(LayerSync.Prepare.SEEK, LayerSync.prepare(true, 0, 0, 1, 0))
+    }
+
+    @Test fun preparedLayersWithoutAPickKeepTheirDecoderRunning() {
+        assertEquals(LayerSync.Prepare.READY, LayerSync.prepare(false, 0, 0, 0, 0))
+        assertEquals(LayerSync.Prepare.READY, LayerSync.prepare(false, 0, 10, 0, 0))
+        assertEquals(LayerSync.Prepare.READY, LayerSync.prepare(false, 0, 100, -1, 0))
+        assertEquals(LayerSync.Prepare.SEEK, LayerSync.prepare(false, 0, 550, 0, 0))
+    }
+
     private fun d(cur: Long, want: Long, running: Boolean = true, ready: Boolean = true, since: Long = 5000, idx: Int = 0) =
         LayerSync.decide(idx, cur, 0, want, running, ready, since)
 
@@ -28,6 +94,29 @@ class LayerSyncTest {
     }
 
     @Test fun wrongPieceSeeks() { assertEquals(1000L + LayerSync.SEEK_LEAD_MS, d(0, 1000, idx = 3).seekMs) }
+
+    /** Test 589: paused, a layer is sought down to the millisecond – the slot's frame lies just before the rounded time. */
+    @Test fun aPausedLayerIsSoughtToItsSlotsFrame() {
+        val seg = se.gendut.klipp.engine.Seg(6.0, 4.0, se.gendut.klipp.engine.SegSrc.Media(1, 0.0, 1.0), null)
+        val slot = 269 / 30.0
+        val frame89 = 89 / 30.0 * 1000 // 2966.67 ms: the slot's frame
+        // rounded, the seek lies after it: the player showed frame 90
+        assertTrue(LayerSync.targetMs(slot, seg, 0) > frame89)
+        val ms = LayerSync.pausedMs(slot, seg, 0)
+        assertTrue(ms <= frame89 && ms > 88 / 30.0 * 1000)
+        // a frame on a whole millisecond is still its own (3.0 s: frame 90 at slot 270)
+        assertEquals(3000L, LayerSync.pausedMs(270 / 30.0, seg, 0))
+        // with a pre-roll (the item begins 250 ms before an in point of 1 s): 3 s into the segment
+        val later = se.gendut.klipp.engine.Seg(6.0, 4.0, se.gendut.klipp.engine.SegSrc.Media(1, 1.0, 1.0), null)
+        assertEquals(3250L, LayerSync.pausedMs(270 / 30.0, later, 250))
+        // an in point between milliseconds (a piece taken up mid-clip): the item begins at its rounded in point less the
+        // pre-roll – the seek lands on the slot's frame in the file all the same (review round 4)
+        val mid = se.gendut.klipp.engine.Seg(6.0, 4.0, se.gendut.klipp.engine.SegSrc.Media(1, 2 / 30.0, 1.0), null)
+        val inFile = clipStartMs(mid, 1) + LayerSync.pausedMs(6.0 + 30 / 30.0, mid, 1)
+        assertTrue("$inFile", inFile <= 32 / 30.0 * 1000 && inFile > 31 / 30.0 * 1000)
+        // before the segment (the edit point layer's pre-roll): never before the item
+        assertEquals(0L, LayerSync.pausedMs(5.5, mid, 1))
+    }
 
     @Test fun thePrerollTargetGrowsBeforeTheSegment() {
         val seg = se.gendut.klipp.engine.Seg(50.0, 1.0, se.gendut.klipp.engine.SegSrc.Media(1, 60.0, 1.0), null)

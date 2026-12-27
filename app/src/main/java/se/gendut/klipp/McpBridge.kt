@@ -55,11 +55,25 @@ object McpBridge {
     @Volatile var gradeState: GradeState? = null
     /** Test builds: the timeline look (Look panel), for the lut_import tool's look option. */
     @Volatile var timelineLook: ColorGrade? = null
+    /** Test builds: the program monitor's playback (scrub hooks). */
+    @Volatile var playbackRef: se.gendut.klipp.engine.ProgramPlayback? = null
     @Volatile private var server: LocalServerSocket? = null
     private val conns = java.util.Collections.synchronizedSet(HashSet<LocalSocket>())
 
     fun attach(state: EditorState, ui: AppUi, controller: ProjectController?) {
         this.state = state; this.ui = ui; this.controller = controller
+    }
+
+    /** Drop the closed editor even if the process stays alive. A replacement
+     * activity may already have attached its own editor before disposal. */
+    fun detach(owner: EditorState) {
+        if (state !== owner) return
+        controller = null
+        state = null
+        ui = null
+        gradesOf = null
+        gradeState = null
+        timelineLook = null
     }
 
     /** Listen (the setting "let the computer control Klipp" is on). */
@@ -209,7 +223,7 @@ object McpBridge {
                 fun tv(v: TrimView) = JSONObject().put("item", v.item).put("sec", v.sec).put("ending", v.ending)
                 JSONObject().put("version", BuildConfigShim.version)
                     .put("mode", MODE_NAMES.getOrNull(ui?.page?.value?.let { kotlin.math.round(it).toInt() } ?: 0))
-                    .put("playhead", s.playhead.toDouble()).put("playing", s.playing)
+                    .put("playhead", s.playhead.toDouble()).put("playing", s.playing).put("scrubbing", s.scrubbing).put("holdStill", s.holdStill)
                     .put("selected", s.selected).put("multi", JSONArray(s.multi.toList())).put("inspecting", s.inspecting)
                     .put("projectEnd", s.projectEnd.toDouble())
                     .put("trim", s.trimView?.let { v -> tv(v).put("pair", v.pair?.let(::tv) ?: JSONObject.NULL) } ?: JSONObject.NULL)
@@ -328,7 +342,7 @@ object McpBridge {
             JSONObject().put("op", prop("string", "list | open | new | export_package | import_package | files")).put("id", prop("string", "project id (open, export_package)"))
                 .put("name", prop("string", "new")).put("width", prop("number", "new")).put("height", prop("number", "new")).put("fps", prop("number", "new"))
                 .put("path", prop("string", "export_package, import_package")).put("media", prop("boolean", "export_package"))
-                .put("cancel_ms", prop("number", "import_package")),
+                .put("cancel_ms", prop("number", "import_package")).put("first_clip", prop("boolean", "new: mono, its sequence made by the first import")),
             listOf("op")) { a ->
             val c = ctl()
             when (a.getString("op")) {
@@ -341,7 +355,8 @@ object McpBridge {
                     texts(JSONObject().put("current", c.currentId).put("opened", c.currentId == id).toString())
                 }
                 "new" -> {
-                    runBlocking { c.newProject(a.optString("name"), a.optInt("width", 1920), a.optInt("height", 1080), a.optDouble("fps", 25.0)).join() }
+                    if (a.optBoolean("first_clip")) runBlocking { c.newProject(name = a.optString("name"), fps = a.optDouble("fps", 24.0), mono = true).join() }
+                    else runBlocking { c.newProject(a.optString("name"), a.optInt("width", 1920), a.optInt("height", 1080), a.optDouble("fps", 25.0)).join() }
                     texts(JSONObject().put("current", c.currentId).toString())
                 }
                 "export_package" -> {
@@ -457,6 +472,8 @@ object McpBridge {
                 // the timeline live: nothing rendered and nothing being rendered, until "resume"
                 "live" -> { se.gendut.klipp.engine.RenderCache.hold = true; se.gendut.klipp.engine.RenderCache.clear(); texts("live: renders deleted, rendering held") }
                 "resume" -> { se.gendut.klipp.engine.RenderCache.hold = false; texts("rendering resumed") }
+                // (test runs: the whole timeline rendered – as the project settings' "Render timeline")
+                "all" -> { onMain { se.gendut.klipp.engine.RenderCache.halted = false; se.gendut.klipp.engine.RenderCache.renderAll = true }; texts("rendering the timeline") }
                 // (test runs: hold rendering without deleting anything – the renders of every project stay)
                 // (test runs: what is still being made – the pre-render, proxies, node caches)
                 "status" -> texts(onMain {
@@ -489,7 +506,7 @@ object McpBridge {
                     val passes = if (count) " passes ${se.gendut.klipp.engine.PassTimes.counts().toSortedMap()}" else ""
                     texts(r.fold({ "rendered ${out.path} (${out.length()} bytes) in $ms ms$passes" }, { "failed: ${it.message}" + generateSequence(it.cause) { c -> c.cause }.take(6).joinToString("") { c -> "\n  caused by ${c.javaClass.name}: ${c.message}\n    at " + c.stackTrace.take(6).joinToString("\n    at ") } }))
                 }
-                else -> error("op is live, resume, chunks, copy or render")
+                else -> error("op is live, resume, all, hold, status, rebuild, chunks, copy or render")
             }
         },
         Tool("gpu_grade", "The preview's GPU grading (GpuGrade): a clip's grade on a test image through the GPU and the CPU, the whole " +
@@ -503,11 +520,19 @@ object McpBridge {
         Tool("cut_trace","Edit point diagnostics (CutTrace): configure it (trace, mode 0–3, stab), or read and clear its lines.",
             JSONObject().put("trace", prop("boolean", "turn the trace on/off")).put("mode", prop("number", "0 normal, 1 no edit point layer, 2 layer without takeover, 3 layer marked red"))
                 .put("read", prop("boolean", "return the lines collected since the last read and clear them"))
+                .put("warm_codec", prop("boolean", "prepare the next playback decoder during drain (default true)"))
+                .put("before588", prop("boolean", "diagnostics: the paused landing as before test 588")).put("player_scrub", prop("string", "drag preview: auto, off (stills), on (player)")).put("grabber_colors", prop("boolean", "test: the frame grabber's stills with too strong colours")).put("stall_window", prop("number", "diagnostics: how long before a piece's end (s) a start is moved back (0.5; 0 = never)")).put("only", prop("string", "comma-separated kinds logged without turning the trace on (e.g. pick,firstFrame); empty = none"))
                 .put("stab", prop("boolean", "diagnostics: stabilized clips get the edit point layer too"))) { a ->
+            if (a.has("warm_codec")) androidx.media3.transformer.KlippPlayerOptions.setWarmCodec(a.getBoolean("warm_codec"))
             if (a.has("stab")) se.gendut.klipp.engine.CutTrace.stabHandoff = a.getBoolean("stab")
             if (a.has("trace") || a.has("mode")) se.gendut.klipp.engine.CutTrace.configure(a.optBoolean("trace", se.gendut.klipp.engine.CutTrace.on), a.optInt("mode", se.gendut.klipp.engine.CutTrace.mode))
+            if (a.has("player_scrub")) se.gendut.klipp.engine.CutTrace.playerScrub = a.getString("player_scrub").also { require(it in listOf("auto", "off", "on")) }
+            if (a.has("grabber_colors")) se.gendut.klipp.engine.CutTrace.grabberColors = a.getBoolean("grabber_colors")
+            if (a.has("stall_window")) se.gendut.klipp.engine.CutSeek.stallWindow = a.optDouble("stall_window", se.gendut.klipp.engine.CutSeek.STALL_WINDOW)
+            if (a.has("before588")) se.gendut.klipp.engine.CutTrace.before588 = a.optBoolean("before588")
+            if (a.has("only")) se.gendut.klipp.engine.CutTrace.only = a.optString("only").split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
             if (a.optBoolean("read")) texts(se.gendut.klipp.engine.CutTrace.drain())
-            else texts("trace=${se.gendut.klipp.engine.CutTrace.on} mode=${se.gendut.klipp.engine.CutTrace.mode} stab=${se.gendut.klipp.engine.CutTrace.stabHandoff}")
+            else texts("trace=${se.gendut.klipp.engine.CutTrace.on} mode=${se.gendut.klipp.engine.CutTrace.mode} stab=${se.gendut.klipp.engine.CutTrace.stabHandoff} warm_codec=${androidx.media3.transformer.KlippPlayerOptions.warmCodec()}")
         },
         Tool("export_status", "The export job: the one running or waiting to be said (id, phase starting/running/saved/failed/cancelled/denied, " +
             "percent, message, reason), the last one ended, whether its foreground service runs, and the notice waiting for the editor.") {
@@ -529,8 +554,12 @@ object McpBridge {
     ) + listOfNotNull(if (!BuildConfig.TEST_HOOKS) null else
         Tool("export_latch", "Test build only (TEST_HOOKS): op=arm holds the next export's copy into Movies halfway (at=copy) or right after its file is published, before the export has noted it (at=published) – until op=release, " +
             "a cancel or seconds (default 60); op=status: idle, armed, held <bytes>, released, cancelled or timed out; op=fail_encode: the next export's encoder fails at 5 %; op=deny_start: the next " +
-            "export's foreground start is refused; op=timeout: Android's time limit reached now for the running export service.",
-            JSONObject().put("op", prop("string", "arm | release | status | fail_encode | deny_start | timeout")).put("seconds", prop("number", "how long arm holds at most")).put("at", prop("string", "copy | published")), listOf("op")) { a ->
+            "export's foreground start is refused; op=timeout: Android's time limit reached now for the running export service; op=grab_holds (on): freeze frames taken from now on " +
+            "come from Android's frame grabber, as when the video chain fails; op=no_hdr_encoder (on): Media3 finds no encoder that keeps HDR, as on a phone whose encoders answer otherwise than the dialog's check; op=fail_first_hold_read (on): every freeze frame's first read from now on is skipped – no job runs, a simulated missing result – so the second read takes it; " +
+            "op=hold_short_wait (on, ms, tries): the first `tries` reads of every freeze frame wait only `ms` – a real timeout with the job running (film_test op=holds lists the reads); " +
+            "op=hold_stop (ms, reads): the next `reads` (default 1) chain reads' stops are posted `ms` late (0 = at once) – a stop that doesn't come in time; op=cancel_fails (on): every chain read's cancel is reported failed (the job is cancelled all the same) – the reads stay refused until the app restarts; op=hold_start (ms, reads): the first start of the next `reads` (default 1) chain reads is posted `ms` late – a read let through whose job starts after another read's stop began.",
+            JSONObject().put("op", prop("string", "arm | release | status | fail_encode | deny_start | timeout | grab_holds | no_hdr_encoder | fail_first_hold_read | hold_short_wait | hold_stop | cancel_fails | hold_start")).put("seconds", prop("number", "how long arm holds at most")).put("at", prop("string", "copy | published")).put("on", prop("boolean", "grab_holds: on or off"))
+                .put("ms", prop("number", "hold_short_wait: the wait (ms); hold_stop, hold_start: how late (ms)")).put("reads", prop("number", "hold_stop, hold_start: how many reads")).put("tries", prop("number", "hold_short_wait: how many first reads")), listOf("op")) { a ->
             val l = se.gendut.klipp.engine.ExportLatch
             when (a.getString("op")) {
                 "arm" -> l.arm(a.optLong("seconds", 60), a.optString("at", "copy"))
@@ -538,8 +567,30 @@ object McpBridge {
                 "status" -> Unit
                 "fail_encode" -> { se.gendut.klipp.engine.ExportTestPoints.failNextEncode(); return@Tool texts("the next export's encoder fails at 5 %") }
                 "deny_start" -> { se.gendut.klipp.engine.ExportTestPoints.refuseNextStart(); return@Tool texts("the next foreground start is refused") }
+                "stall_cancel" -> { androidx.media3.transformer.KlippCancel.stallForTest = a.optLong("ms", 0L); return@Tool texts("the next cancelled export's release takes ${a.optLong("ms", 0L)} ms more") }
                 "timeout" -> { onMain { se.gendut.klipp.engine.ExportTestPoints.timeout() }; return@Tool texts("onTimeout called") }
-                else -> error("op is arm, release, status, deny_start or timeout")
+                "grab_holds" -> { se.gendut.klipp.engine.FrameHolds.grabberForTest = a.optBoolean("on", true); return@Tool texts("freeze frames from the frame grabber: ${se.gendut.klipp.engine.FrameHolds.grabberForTest}") }
+                "no_hdr_encoder" -> { androidx.media3.transformer.KlippHdrOutput.noHdrEncoderForTest = a.optBoolean("on", true); return@Tool texts("no HDR encoder for Media3: ${androidx.media3.transformer.KlippHdrOutput.noHdrEncoderForTest}") }
+                "fail_first_hold_read" -> { se.gendut.klipp.engine.FrameHolds.failFirstReadForTest = a.optBoolean("on", true); return@Tool texts("every freeze frame's first read is skipped (no job, a simulated missing result): ${se.gendut.klipp.engine.FrameHolds.failFirstReadForTest}") }
+                "hold_short_wait" -> {
+                    se.gendut.klipp.engine.FrameHolds.shortWaitForTest = if (a.optBoolean("on", true)) a.optLong("ms", 40L) to a.optInt("tries", 1) else null
+                    return@Tool texts("freeze frames' first reads wait only: ${se.gendut.klipp.engine.FrameHolds.shortWaitForTest}")
+                }
+                "hold_stop" -> {
+                    se.gendut.klipp.engine.VideoStill.holdStopForTest = a.optLong("ms", 0L).coerceAtLeast(0L)
+                    se.gendut.klipp.engine.VideoStill.holdStopReads.set(a.optInt("reads", 1))
+                    return@Tool texts("the next ${se.gendut.klipp.engine.VideoStill.holdStopReads.get()} chain reads' stops posted late by: ${se.gendut.klipp.engine.VideoStill.holdStopForTest} ms")
+                }
+                "hold_start" -> {
+                    se.gendut.klipp.engine.VideoStill.holdStartForTest = a.optLong("ms", 0L).coerceAtLeast(0L)
+                    se.gendut.klipp.engine.VideoStill.holdStartReads.set(a.optInt("reads", 1))
+                    return@Tool texts("the next ${se.gendut.klipp.engine.VideoStill.holdStartReads.get()} chain reads' first starts posted late by: ${se.gendut.klipp.engine.VideoStill.holdStartForTest} ms")
+                }
+                "cancel_fails" -> {
+                    se.gendut.klipp.engine.VideoStill.cancelFailsForTest = a.optBoolean("on", true)
+                    return@Tool texts("chain reads' cancel reported failed: ${se.gendut.klipp.engine.VideoStill.cancelFailsForTest}")
+                }
+                else -> error("op is arm, release, status, fail_encode, deny_start, timeout, grab_holds, no_hdr_encoder, fail_first_hold_read, hold_short_wait, hold_stop, cancel_fails, stall_cancel or hold_start")
             }
             texts(l.state)
         },
@@ -609,6 +660,79 @@ object McpBridge {
             }
         },
         // (each test tool behind its own TEST_HOOKS: listOfNotNull's arguments are separate – an if covers only the first)
+        if (!BuildConfig.TEST_HOOKS) null else Tool("stall_test", "Test build only (TEST_HOOKS): the preview's sound stops coming from seconds on, so the player " +
+            "stalls: mode seek (until the next seek), keep (until the player is built anew) or off; times: how often in a row.",
+            JSONObject().put("mode", prop("string", "seek | keep | off")).put("seconds", prop("number", "")).put("times", prop("number", "default 1")), listOf("mode")) { a ->
+            val t = se.gendut.klipp.engine.mix.StallTest
+            t.times = 0
+            t.atUs = (a.optDouble("seconds", 0.0) * 1e6).toLong()
+            t.mode = when (a.getString("mode")) { "seek" -> t.SEEK; "keep" -> t.KEEP; else -> t.OFF }
+            if (t.mode != t.OFF) t.times = a.optInt("times", 1)
+            texts("stall test: mode ${t.mode} from ${t.atUs / 1000} ms, ${t.times} times")
+        },
+        if (!BuildConfig.TEST_HOOKS) null else Tool("app_edit", "Test build only (TEST_HOOKS): the app's own edits, as its gestures make them. op=trim (clip, " +
+            "edge: in|out, delta s; ripple, or the magnetic trim), speed (clip, percent), ramp (clip, name), group (clips, captions, delta, insert), " +
+            "copy (clips), paste (at, insert), delete_track (row), magnetic (on), duck (track, db), unduck (track), fade (clip, edge, seconds), transition_type (transition, effect), undo, redo, app_undo, app_redo (the buttons' history), simple (on), simple_trim (clip, edge, delta), pinned, look_exposure (value), scrub_block (delta s), remove_media (items), link (item, path: a missing file linked as the relink question does).",
+            JSONObject().put("op", prop("string", "")).put("clip", prop("number", "")).put("edge", prop("string", "")).put("delta", prop("number", "s")), listOf("op")) { a ->
+            val c = ctl(); val s = st()
+            fun ids(k: String) = a.optJSONArray(k)?.let { arr -> (0 until arr.length()).map { arr.getLong(it) } }.orEmpty()
+            val id = a.optLong("clip")
+            var said = "done"
+            val job: kotlinx.coroutines.Job? = runBlocking(Dispatchers.Main) {
+                val d = a.optDouble("delta", 0.0).toFloat()
+                when (a.getString("op")) {
+                    "trim" -> {
+                        val inEdge = a.optString("edge") == "in"
+                        if (s.magnetic) { s.magTrim(id, inEdge, d); null }
+                        else s.clips.first { it.id == id }.let { o -> c.trim(o, if (inEdge) o.copy(srcIn = o.srcIn + d, length = o.length - d) else o.copy(length = o.length + d), true); null }
+                    }
+                    "speed" -> c.setSpeed(id, a.getDouble("percent"))
+                    "ramp" -> c.speedRamp(id, se.gendut.klipp.engine.SpeedRamp.valueOf(a.getString("name")))
+                    "group" -> { s.multi = ids("clips").toSet(); s.multiCaptions = ids("captions").toSet(); s.moveGroup(d, a.optBoolean("insert")); null }
+                    "copy" -> c.copyClips(ids("clips"))
+                    "paste" -> c.pasteClips(a.getDouble("at"), a.optBoolean("insert"))
+                    "delete_track" -> { c.deleteTrack(a.getInt("row")); null }
+                    "magnetic" -> { s.magnetic = a.optBoolean("on", true); null }
+                    "undo" -> { c.undo(); null }
+                    "redo" -> { c.redo(); null }
+                    // the Undo/Redo buttons' own way (the app's history: its own steps and the engine's together)
+                    "app_undo" -> { s.undo(); null }
+                    "app_redo" -> { s.redo(); null }
+                    "simple" -> { s.switchMode(a.optBoolean("on", true)); null }
+                    "simple_trim" -> { s.clips.firstOrNull { it.id == id }?.let { se.gendut.klipp.SimpleStripModel.trim(s, it, a.optString("edge") == "in", d) }; null }
+                    "pinned" -> { said = "pinned ${s.magSide.disconnected.sorted()}"; null }
+                    // the plan the playing composition was built from: which player plays which piece (StackCover)
+                    "shown_plan" -> {
+                        said = playbackRef?.shownPlan?.let { p ->
+                            JSONObject().put("layers", org.json.JSONArray(p.layers.map { l ->
+                                JSONObject().put("name", l.name).put("segs", org.json.JSONArray(l.segs.map { sg ->
+                                    JSONObject().put("item", sg.src.item).put("clip", sg.clip?.id ?: -1).put("start", sg.start).put("dur", sg.dur).put("cut", sg.cut)
+                                        .put("srcIn", (sg.src as? se.gendut.klipp.engine.SegSrc.Media)?.srcIn ?: -1.0)
+                                }))
+                            })).toString()
+                        } ?: "none"
+                        null
+                    }
+                    // the player's frames are no scrub receipts for [delta] s (a player that doesn't show the scrub's frame)
+                    // as if a proxy had just been finished (the layers' items set again, then sought at once)
+                    "proxy_bump" -> { se.gendut.klipp.engine.Proxies.bumpForTest(); null }
+                    "scrub_block" -> { playbackRef?.blockReceiptsUntil = android.os.SystemClock.uptimeMillis() + (d * 1000).toLong(); null }
+                    // the timeline look's exposure as its slider sets it (snapTo), and what it is now
+                    "look_exposure" -> { timelineLook?.let { g -> if (a.has("value")) g.exposure.snapTo(a.getDouble("value").toFloat()); said = "exposure ${g.exposure.value}" }; null }
+                    "remove_media" -> c.deleteMedia(ids("items"), emptyList())
+                    "duck", "unduck" -> {
+                        val r = if (a.getString("op") == "duck") c.autoDuck(a.getInt("track"), a.optDouble("db", -12.0)) else c.removeDucking(a.getInt("track"), onlyDucking = true)
+                        said = r.fold({ "clips $it" }, { "failed: ${it.message}" }); null
+                    }
+                    "fade" -> { c.setFade(id, a.optString("edge") == "in", a.optDouble("seconds", 1.0).toFloat()); null }
+                    "transition_type" -> { c.setTransitionType(a.getLong("transition"), a.getString("effect"), a.optBoolean("reverse")); null }
+                    "link" -> c.linkForTest(a.getLong("item"), android.net.Uri.fromFile(java.io.File(a.getString("path"))))
+                    else -> error("no such op")
+                }
+            }
+            runBlocking { job?.join(); kotlinx.coroutines.delay(700) }
+            texts("$said; magnetic ${s.magnetic}")
+        },
         if (!BuildConfig.TEST_HOOKS) null else Tool("font_import", "Test build only (TEST_HOOKS): imports the font file at path as the caption " +
             "style's font import does, under name (its file name as the picker would give it, e.g. Acme.ttf); returns the name it got.",
             JSONObject().put("path", prop("string", "absolute path")).put("name", prop("string", "display name")), listOf("path", "name")) { a ->
@@ -733,7 +857,30 @@ object McpBridge {
                 else -> error("op: status, run")
             }
         },
-        if (!BuildConfig.TEST_HOOKS) null else Tool("lut_import", "Test build only (TEST_HOOKS): imports the .cube files at paths as the LUT picker " +
+        if (!BuildConfig.TEST_HOOKS) null else Tool("encoder_keys", "Test build only (TEST_HOOKS): extra MediaFormat keys on the next exports' video encoders " +
+            "(ints, floats, strings by their JSON type); keys null clears. The encoder's whole format is logged under KlippEnc.",
+            JSONObject().put("keys", prop("object", "key → value, or null")).put("media3_rate", prop("boolean", "true: keep Media3's operating rate (compare)")), listOf()) { a ->
+            se.gendut.klipp.engine.EncoderTuning.testKeys = a.optJSONObject("keys")
+            if (a.has("media3_rate")) androidx.media3.transformer.DefaultEncoderFactory.klippKeepOperatingRate = a.getBoolean("media3_rate")
+            texts((se.gendut.klipp.engine.EncoderTuning.testKeys?.toString() ?: "none") + " media3_rate=" + androidx.media3.transformer.DefaultEncoderFactory.klippKeepOperatingRate)
+        },
+        if (!BuildConfig.TEST_HOOKS) null else Tool("export_settings", "Test build only (TEST_HOOKS): the open project's saved export settings " +
+            "(what the export dialog opens with), as JSON (ExportSettings.toJson's keys). op=get, op=set (settings: the keys to change, the rest kept). " +
+            "float: turns the floating point pipeline setting on or off. Always returns the settings and the float setting.",
+            JSONObject().put("op", prop("string", "get | set")).put("settings", prop("object", "keys to change (h, fps, codec, mbps, hdr, bits, hlg, dv, audio, …)"))
+                .put("float", prop("boolean", "the floating point pipeline setting")), listOf("op")) { a ->
+            val ctx = activity ?: error("no activity")
+            val id = ctl().currentId
+            val vp = se.gendut.klipp.engine.VideoPipeline
+            if (a.has("float")) vp.setHighPrecision(ctx, a.getBoolean("float"))
+            if (a.getString("op") == "set") {
+                val o = se.gendut.klipp.engine.ExportSettings.load(ctx, id).toJson()
+                a.optJSONObject("settings")?.let { s -> s.keys().forEach { k -> o.put(k, s.get(k)) } }
+                se.gendut.klipp.engine.ExportSettings.save(ctx, id, se.gendut.klipp.engine.ExportSettings.fromJson(o))
+            }
+            texts(JSONObject().put("settings", se.gendut.klipp.engine.ExportSettings.load(ctx, id).toJson()).put("float", vp.highPrecision).toString())
+        },
+        if (!BuildConfig.TEST_HOOKS) null else Tool("lut_import","Test build only (TEST_HOOKS): imports the .cube files at paths as the LUT picker " +
             "does (LutStore.importAll; a file's name comes from its path here, so import under the same name to replace one); returns the names, " +
             "the LUT generation and each name's cache id (its content).",
             JSONObject().put("paths", JSONObject().put("type", "array").put("items", prop("string", "absolute path"))).put("look", prop("boolean", "the first into the timeline look")), listOf("paths")) { a ->
@@ -757,7 +904,7 @@ object McpBridge {
             JSONObject().put("op", prop("string", "reframe | follow_look | follow | window | mask | pin | title | status | cancel | compute")).put("clip", prop("number", "clip id"))
                 .put("mode", prop("string", "compute: auto | cpu")).put("fault", prop("string", "compute: init | run:N | none"))
                 .put("title", prop("number", "pin: title clip id")).put("node", prop("number", "window: node id")).put("at", prop("number", "s"))
-                .put("seconds", prop("number", "title length")), listOf("op")) { a ->
+                .put("seconds", prop("number", "title length")).put("text", prop("string", "title: its text")).put("look", prop("string", "title: its look")), listOf("op")) { a ->
             val ctx = activity ?: error("no activity")
             val gs = gradeState ?: error("the app isn't showing yet")
             val c = ctl()
@@ -789,7 +936,7 @@ object McpBridge {
                 }
                 "title" -> {
                     val done = java.util.concurrent.CompletableFuture<Long>()
-                    onMain { c.addTitle("Pin", at, "", a.optDouble("seconds", 3.0)) { done.complete(it) } }
+                    onMain { c.addTitle(a.optString("text", "Pin"), at, a.optString("look", ""), a.optDouble("seconds", 3.0)) { done.complete(it) } }
                     return@Tool texts(JSONObject().put("title", done.get(10, java.util.concurrent.TimeUnit.SECONDS)).toString())
                 }
                 "status" -> Unit
@@ -914,11 +1061,15 @@ object McpBridge {
         if (!BuildConfig.TEST_HOOKS) null else Tool("film_test", "Test build only (TEST_HOOKS): op=unscaled with on=true plays the film unscaled (as before N1: reference 0) " +
             "and rebuilds the player; on=false back to normal. op=preview with short sets the preview size for this session only (0 = full). " +
             "op=proxies with on turns proxies on/off for this session only. op=late with clip and delay_ms forgets the clip's source size and gives it back after the delay. " +
-            "op=holds: the freeze frames' pictures (16-bit, how many full/quick) and the values' range of the latest one a player read (below 0 / above 1 = kept); " +
+            "op=holds: the freeze frames' pictures (16-bit, how many full/quick) and the values' range of the latest one a player read (below 0 / above 1 = kept), the pictures taken lately (taken), " +
+            "the chain's reads (attempts: job started, timed out, stopped, late frames refused) and read files left (temp_files); with clip and explain=true the rule's frames for that freeze frame; " +
+            "op=tau_start / tau_stop / tau_read (from, max): the frame rule's trace (every frame into and out of it, with its segment and slot, and each build's plan and items); " +
+            "op=timemap: the frame choice on Klipp's item starts (prototype, off by default) – with on=true/false switched (takes effect at the next build: rebuild the player), " +
+            "always its status per build (play/export/render: supported or why not, frames mapped, missing, conflicts – failed if any is missing); " +
             "with clip (a freeze-frame clip): its picture's header (flags chain/tone-mapped/proxy/grabber, size) and value range. " +
             "op=look: where the timeline's look is applied in the preview (path NONE/MAIN/SCREEN/RENDERED, the program stack's tag, API level, the GPU path), " +
             "the stretches with an upper layer and those still waiting for their render (RENDERED: shown only rendered).",
-            JSONObject().put("op", prop("string", "unscaled | preview | proxies | late | holds | look | lookunit")).put("on", prop("boolean", "")).put("short", prop("number", "")).put("clip", prop("number", "op=late"))
+            JSONObject().put("op", prop("string", "unscaled | preview | proxies | late | holds | look | lookunit | tau_start | tau_stop | tau_read | timemap")).put("on", prop("boolean", "")).put("short", prop("number", "")).put("clip", prop("number", "op=late"))
                 .put("delay_ms", prop("number", "op=late")), listOf("op")) { a ->
             when (a.getString("op")) {
                 "unscaled" -> {
@@ -943,16 +1094,67 @@ object McpBridge {
                     Thread({ Thread.sleep(a.optLong("delay_ms", 4000)); se.gendut.klipp.engine.SourceSizes.probed(u, m.width, m.height) }, "late-size").start()
                     texts("size of ${u.lastPathSegment} forgotten; back in ${a.optLong("delay_ms", 4000)} ms")
                 }
+                // 522: the frame rule's trace (TauTrace) – start (clears), stop, read lines from a number on
+                "tau_start" -> { se.gendut.klipp.engine.TauTrace.start(); texts("tau trace on") }
+                // 526: the prototype's switch and status (TimeMap); 527: its test hooks – "inject" {kind: miss|conflict|late,
+                // label: play|export|render, frame: n, current} for the label's next prototype run (current: its latest, from
+                // now), "invalidate": a label's latest run
+                "timemap" -> {
+                    if (a.has("on")) { if (a.optBoolean("on")) se.gendut.klipp.engine.TimeMap.on() else se.gendut.klipp.engine.TimeMap.off() }
+                    a.optJSONObject("inject")?.let { j ->
+                        val kind = j.getString("kind")
+                        require(kind in setOf("miss", "conflict", "late")) { "inject kind: miss, conflict or late" }
+                        se.gendut.klipp.engine.TimeMap.inject(se.gendut.klipp.engine.TimeMap.Inject(kind, j.getString("label"), j.optInt("frame", 1), j.optBoolean("current", false)))
+                    }
+                    if (a.has("invalidate")) se.gendut.klipp.engine.TimeMap.invalidateLatest(a.getString("invalidate"), "the bridge") ?: error("no run of ${a.getString("invalidate")}")
+                    texts(se.gendut.klipp.engine.TimeMap.status().toString())
+                }
+                "tau_stop" -> { se.gendut.klipp.engine.TauTrace.stop(); texts("tau trace off") }
+                "tau_read" -> {
+                    val (lines, next) = se.gendut.klipp.engine.TauTrace.read(a.optInt("from", 0), a.optInt("max", 5000))
+                    texts(JSONObject().put("next", next).put("lines", JSONArray(lines)).toString())
+                }
                 // A15-F23: what the freeze frames hold (device check: a clip with super-whites frozen → hi above 1)
                 "holds" -> {
                     val out = JSONObject().put("summary", se.gendut.klipp.engine.FrameHolds.describe().trim())
+                    // 521: the pictures taken lately – which frame (µs in the file), how it was chosen, how long it took
+                    out.put("taken", JSONArray(se.gendut.klipp.engine.FrameHolds.takenForTest().map { t ->
+                        JSONObject().put("name", t.name).put("sec", t.sec).put("pick", t.pick).put("target_us", t.targetUs).put("find_ms", t.findMs)
+                            .put("reads", t.reads).put("read_ms", t.readMs).put("tries", t.tries).put("chain", t.chain)
+                    }))
+                    // 522: every read through the chain – when its job started, whether it timed out with the job running, when
+                    // it was stopped and its file deleted, late frames refused – and the read files left
+                    out.put("attempts", JSONArray(se.gendut.klipp.engine.VideoStill.attemptsForTest().map { r ->
+                        JSONObject().put("id", r.id).put("thread", r.thread).put("name", r.name).put("from_us", r.fromUs).put("wait_ms", r.waitMs).put("created_ms", r.createdMs)
+                            .put("started_ms", r.startedMs).put("configured", r.configured).put("configured_ms", r.configuredMs).put("drawn", r.drawn.get())
+                            .put("ended_ms", r.endedMs).put("timed_out", r.timedOut).put("pts_us", r.ptsUs).put("progress_state", r.progressState)
+                            .put("cleaned_ms", r.cleanedMs).put("temp_left", r.tempLeft).put("late", r.late.get())
+                            // 523: refused at the gate, let through, the stop confirmed or why not, the frame given up
+                            .put("refused", r.refused ?: JSONObject.NULL).put("entered_ms", r.enteredMs).put("cancel_ok", r.cancelOk)
+                            .put("progress_after", r.progressAfter).put("stop_error", r.stopError ?: JSONObject.NULL).put("unconfirmed", r.unconfirmed).put("stop_held_ms", r.stopHeldMs)
+                            .put("start_rounds", r.startRounds).put("start_blocked", r.startBlocked).put("blocked_by", r.blockedBy ?: JSONObject.NULL).put("start_held_ms", r.startHeldMs)
+                    }))
+                    out.put("gate", se.gendut.klipp.engine.VideoStill.gateState()).put("now_ms", android.os.SystemClock.elapsedRealtime())
+                    out.put("temp_files", se.gendut.klipp.engine.VideoStill.tempFilesForTest(activity ?: error("no activity")))
                     if (a.has("clip")) {
                         val c = ctl()
-                        val cl = c.snapshot.sequence?.video?.flatMap { it.clips }?.firstOrNull { it.id == a.getLong("clip") } ?: error("no such clip")
+                        val track = c.snapshot.sequence?.video?.firstOrNull { t -> t.clips.any { it.id == a.getLong("clip") } } ?: error("no such clip")
+                        val cl = track.clips.first { it.id == a.getLong("clip") }
                         val sec = cl.hold ?: error("not a freeze frame")
                         val u = c.uriOf(cl.item) ?: error("no file")
-                        val full = se.gendut.klipp.engine.FrameHolds.fullFile(u, sec)
-                        val f = full ?: se.gendut.klipp.engine.FrameHolds.file(u, sec) ?: error("no picture yet")
+                        // (the test builds' prototype: the pick follows the plan's decision, as the plan's own)
+                        val decision = se.gendut.klipp.engine.CompositionBuilder.previewPlan(c.snapshot, c::uriOf)?.timeMap
+                        val pick = se.gendut.klipp.engine.HoldPicks.forClip(c.snapshot.fps, track.clips, cl, decision?.prototype == true)
+                        out.put("pick", pick.toString()).put("pick_tag", pick.tag).put("timemap", decision?.reason ?: JSONObject.NULL)
+                        // 522: the rule's frames for this freeze frame, relative to its segment's start (beside TauTrace)
+                        if (pick is se.gendut.klipp.engine.HoldPick.Shown && a.optBoolean("explain", false)) {
+                            val (inUs, ex) = se.gendut.klipp.engine.FrameHolds.explainForTest(activity ?: error("no activity"), u, sec, pick)
+                            out.put("rule", JSONObject().put("in_us", inUs).put("slot_rel_us", ex.second)
+                                .put("chosen_us", (ex.third as? se.gendut.klipp.engine.HoldTarget.ShownRule.Choice.Frame)?.us ?: JSONObject.NULL)
+                                .put("rows", JSONArray(ex.first.map { r -> JSONArray().put(r.sourceUs).put(r.tauRelUs).put(r.outRelUs ?: JSONObject.NULL) })))
+                        }
+                        val full = se.gendut.klipp.engine.FrameHolds.fullFile(u, sec, pick = pick)
+                        val f = full ?: se.gendut.klipp.engine.FrameHolds.file(u, sec, pick = pick) ?: error("no picture yet")
                         val info = f.inputStream().use { se.gendut.klipp.engine.HoldImage.info(it) } ?: error("not a 16-bit freeze frame: ${f.name}")
                         val range = f.inputStream().buffered().use { se.gendut.klipp.engine.HoldImage.decode(it, factor = 4) }?.range()
                         out.put("file", f.name).put("full", full != null).put("width", info.width).put("height", info.height)
@@ -975,13 +1177,15 @@ object McpBridge {
                     val chunks = se.gendut.klipp.engine.CompositionBuilder.previewPlan(snap, c::uriOf)
                         ?.let { p -> se.gendut.klipp.engine.RenderCache.chunks(p, { id -> grades[id] }, c::uriOf, snap.fps, se.gendut.klipp.engine.VideoPipeline.renderShortFor(p.width, p.height)) }.orEmpty()
                     val windows = se.gendut.klipp.engine.RenderCache.transitionWindows(snap)
+                    val coverOf = { item: Long -> se.gendut.klipp.engine.CoverSizes.of(c.uriOf(item)) }
                     fun spans(l: List<ClosedFloatingPointRange<Double>>) = org.json.JSONArray(l.map { "%.3f–%.3f".format(java.util.Locale.ROOT, it.start, it.endInclusive) })
                     texts(JSONObject().put("sdk", android.os.Build.VERSION.SDK_INT)
                         .put("gpuSupported", se.gendut.klipp.engine.GpuGrade.supported).put("gpuBroken", se.gendut.klipp.engine.GpuGrade.broken)
                         .put("path", path.name).put("tag", se.gendut.klipp.engine.LookOrder.tag(path)).put("describe", se.gendut.klipp.engine.LookOrder.describe(path))
                         .put("upperLayersLook", "none").put("stackOnlyRendered", se.gendut.klipp.engine.LookOrder.stackOnlyRendered(path))
-                        .put("stacked", spans(cuts?.let { se.gendut.klipp.engine.RenderCache.stackWindows(it) }.orEmpty()))
-                        .put("waiting", spans(cuts?.let { se.gendut.klipp.engine.RenderCache.waitingStacks(it, chunks, windows, snap.fps) }.orEmpty()))
+                        .put("stacked", spans(cuts?.let { se.gendut.klipp.engine.RenderCache.stackWindows(se.gendut.klipp.engine.RenderCache.covered(it, { id -> grades[id] }, coverOf)) }.orEmpty()))
+                        .put("stackedUncovered", spans(cuts?.let { se.gendut.klipp.engine.RenderCache.stackWindows(it) }.orEmpty()))
+                        .put("waiting", spans(cuts?.let { se.gendut.klipp.engine.RenderCache.waitingStacks(it, chunks, windows, snap.fps, gradeOf = { id -> grades[id] }, pictureOf = coverOf) }.orEmpty()))
                         .toString())
                 }
                 else -> error("op is unscaled, preview, proxies, late, holds or look")
@@ -1009,6 +1213,24 @@ object McpBridge {
         var res = PixelCopy.ERROR_UNKNOWN
         PixelCopy.request(w, bmp, { r -> res = r; done.countDown() }, Handler(Looper.getMainLooper()))
         if (!done.await(5, TimeUnit.SECONDS) || res != PixelCopy.SUCCESS) error("the screenshot failed ($res)")
+        // the video surfaces lie under the window, which only has holes for them: each one's own picture behind it (the main
+        // player and the clip viewer were black)
+        val surfaces = onMain {
+            val out = ArrayList<Triple<android.view.SurfaceView, Int, Int>>(); val base = view.screenPos()
+            fun find(v: View) {
+                if (v is android.view.SurfaceView && v.isShown && v.width > 0 && v.height > 0 && v.holder.surface.isValid) v.screenPos().let { p -> out += Triple(v, p[0] - base[0], p[1] - base[1]) }
+                if (v is ViewGroup) for (i in 0 until v.childCount) find(v.getChildAt(i))
+            }
+            find(view); out
+        }
+        for ((sv, x, y) in surfaces) {
+            val pic = Bitmap.createBitmap(sv.width, sv.height, Bitmap.Config.ARGB_8888)
+            val got = CountDownLatch(1); var r = PixelCopy.ERROR_UNKNOWN
+            // (a surface with no picture yet, or going away: left as the window has it)
+            runCatching { PixelCopy.request(sv, pic, { c -> r = c; got.countDown() }, Handler(Looper.getMainLooper())) }.onFailure { got.countDown() }
+            if (got.await(2, TimeUnit.SECONDS) && r == PixelCopy.SUCCESS) android.graphics.Canvas(bmp).drawBitmap(pic, x.toFloat(), y.toFloat(),
+                android.graphics.Paint().apply { xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.DST_OVER) })
+        }
         // dialogs and sheets are windows of their own: drawn over it where they are (they hold no video surfaces)
         onMain {
             val base = view.screenPos()

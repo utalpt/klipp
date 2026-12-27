@@ -59,6 +59,20 @@ class ExportJobsTest {
         return id
     }
 
+    @Test fun postedStagesCannotOverwriteTheNextJob() {
+        val gate = CompletableDeferred<Unit>()
+        val first = startAndRun("First", { _, _ -> gate.await(); Result.success(file) })
+        ExportJobs.checking(42)
+        ExportJobs.mixing(77)
+        gate.complete(Unit)
+        ExportJobs.ack(first)
+        startAndRun("Next", { _, _ -> awaitCancellation() })
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(Phase.RUNNING, ExportJobs.status?.phase)
+        assertNull(ExportJobs.status?.checking)
+        assertNull(ExportJobs.status?.mixing)
+    }
+
     @Test fun aJobRunsToSavedAndCleansUp() {
         var ended = false
         val gate = CompletableDeferred<Unit>()
@@ -173,7 +187,7 @@ class ExportJobsTest {
         startAndRun("I bakgrunden", { _, _ -> gate.await(); Result.success(file) })
         gate.complete(Unit)
         assertNull("nothing for a screen that isn't there", ExportJobs.status)
-        assertEquals(ExportGuard.Notice("I bakgrunden", saved = true, place = Str.t(R.string.exportui_place_default)), ExportGuard.notice)
+        assertEquals(ExportGuard.Notice("I bakgrunden", saved = true, place = Str.t(R.string.exportui_place_default), fileUri = file, fileMime = "video/mp4"), ExportGuard.notice)
         assertEquals(Phase.SAVED, ExportJobs.last?.phase)
     }
 

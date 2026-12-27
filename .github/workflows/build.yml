@@ -8,7 +8,9 @@ on:
 jobs:
   android:
     name: App (unit tests, lint, release APK)
-    runs-on: ubuntu-latest
+    # Pinned: ubuntu-latest became 26.04 (GCC 15), whose headers refuse abseil's direct <bmi2intrin.h> include when
+    # MediaPipe's Bazel build compiles its host tools – 24.04 has GCC 13. Move on when MediaPipe's abseil is newer.
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
@@ -50,6 +52,11 @@ jobs:
         run: |
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865"
           tools/ffmpeg/build.sh
+      - name: Build the MP3 encoder
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865"
+          bash tools/lame/fetch.sh
+          bash tools/lame/build.sh
       # Klipp's MediaPipe (face following, Follow person: third_party/mediapipe/out/mediapipe-tasks-klipp.aar, not in the
       # repository) – built from MediaPipe's public tag by tools/mediapipe/build.sh (Bazel, NDK r28c). The AAR is cached
       # per build script, patches and module lock; Bazel's repository cache (every archive by SHA-256) too
@@ -63,6 +70,12 @@ jobs:
         with:
           path: third_party/mediapipe/work/repocache
           key: mediapipe-repocache-${{ hashFiles('tools/mediapipe/build.sh', 'tools/mediapipe/patches/**', 'tools/mediapipe/MODULE.bazel.lock') }}
+      - name: MediaPipe from the cache
+        if: steps.mediapipe.outputs.cache-hit == 'true'
+        # The cache key hashes exactly the files the release build's freshness check compares by date
+        # (tools/mediapipe, *.md excepted), so a hit was built from these sources; the checkout gave them today's
+        # date and the restored AAR kept its own – give the AAR a date after them.
+        run: touch third_party/mediapipe/out/*
       - name: Build MediaPipe
         if: steps.mediapipe.outputs.cache-hit != 'true'
         run: |
@@ -70,6 +83,8 @@ jobs:
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
           # (the module lock was made on macOS: module extensions may resolve differently on Linux)
           KLIPP_MP_LOCKFILE=update KLIPP_MP_JOBS=4 tools/mediapipe/build.sh
+          # (Bazel leaves its output base read-only: make it writable before removing it for disk space)
+          chmod -R u+w third_party/mediapipe/work/bazel third_party/mediapipe/work/src
           rm -rf third_party/mediapipe/work/bazel third_party/mediapipe/work/src
       # v5: Node 24 and MIT throughout (v6 moved its caching into a separately licensed, proprietary component)
       - uses: gradle/actions/setup-gradle@v5

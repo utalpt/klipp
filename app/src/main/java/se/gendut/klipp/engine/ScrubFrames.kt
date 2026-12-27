@@ -31,7 +31,7 @@ import kotlin.math.roundToInt
  * rests or lifts. Without a cache (yet) the nearest keyframe is used as before.
  */
 object ScrubFrames {
-    const val SIZE = 320
+    const val SIZE = 640
     const val PER_SEC = 6
     /** Files longer than this aren't built (it takes too long; keyframes will have to do). */
     private const val MAX_SEC = 30 * 60
@@ -48,11 +48,14 @@ object ScrubFrames {
     private val skipped = ConcurrentHashMap.newKeySet<String>()
     /** Playback is running: building waits (the decoder is needed for the picture being played). */
     @Volatile var paused = false
+    private fun waits() = paused || BackgroundWork.previewFirst
+    /** Ends a decode that is to go on later ([build]). */
+    private class LetGo : Exception()
     private val building = ConcurrentHashMap<String, Job>()
     /** Scrub frames whose file couldn't be read (missing, damaged). */
     private val unreadable = ConcurrentHashMap.newKeySet<String>()
     private val memory = object : LinkedHashMap<String, ImageBitmap>(64, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ImageBitmap>?) = size > 72
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ImageBitmap>?) = size > 32
     }
     private val builder = Executors.newSingleThreadExecutor { r -> Thread(r, "scrub-build").apply { isDaemon = true; priority = Thread.MIN_PRIORITY } }.asCoroutineDispatcher()
     private val reader = Executors.newSingleThreadExecutor { r -> Thread(r, "scrub-read").apply { isDaemon = true } }.asCoroutineDispatcher()
@@ -64,8 +67,15 @@ object ScrubFrames {
      * The folder name of [key]'s frames. It was the key's String.hashCode and length, which two addresses can share:
      * the second file was shown the first one's frames (or its build filled the first one's folder with its own).
      */
-    internal fun dirName(key: String) = "s_" + CacheNames.id(key)
+    internal fun dirName(key: String) = PREFIX + CacheNames.id(key)
+    private const val PREFIX = "s2_"
     private fun dirOf(key: String) = File(root, dirName(key))
+
+    /**
+     * What [media]'s frames are kept under, on disk and in memory: its address and generation. Building and looking up
+     * must ask the same way: the lookup went by the address alone, found nothing, and every scrub waited for the decoder.
+     */
+    internal fun keyOf(media: Uri) = media.toString() + "|" + SourceIds.tag(media)
 
     /** The file in a folder that names whose frames they are (written before the first frame). */
     private const val KEY_FILE = "key"
@@ -83,12 +93,9 @@ object ScrubFrames {
     /** Whether [key]'s frames are all built (read from the folder by [indexOf]). */
     internal fun isDone(key: String) = key in done
 
-    /**
-     * Removes the folders named the old way (by the hash code): they can't be told apart from another file's, so their
-     * frames are built again instead of read.
-     */
+    /** Drop earlier sizes and the original hash-code folders. */
     internal fun sweep() {
-        root?.listFiles()?.forEach { if (it.isDirectory && !it.name.startsWith("s_")) it.deleteRecursively() }
+        root?.listFiles()?.forEach { if (it.isDirectory && !it.name.startsWith(PREFIX)) it.deleteRecursively() }
     }
 
     /** Delete old files' frames when the cache gets too big (least recently used first). */
@@ -120,7 +127,7 @@ object ScrubFrames {
     fun ensure(context: Context, media: Uri) {
         init(context)
         // (with the source's generation, F08: frames of an older file are never shown for the new one)
-        val key = media.toString() + "|" + SourceIds.tag(media)
+        val key = keyOf(media)
         if (key in done || building.containsKey(key)) return
         val attempt = key + "|" + Proxies.videoUri(media)
         if (attempt in skipped) return
@@ -159,19 +166,30 @@ object ScrubFrames {
             val step = 1.0 / PER_SEC
             val yuv = Yuv.of(v.format)
             var next = 0.0
-            WindowTracker.decode(v, 0.0, dur) { pts, img ->
-                // during playback building waits (the decoder and CPU are needed for the picture being played)
-                while (paused) kotlinx.coroutines.delay(200)
-                if (pts + 1e-4 < next) return@decode
-                next = (Math.floor(pts / step + 1e-6) + 1) * step
-                val ms = (pts * 1000).roundToInt().toLong()
-                if (m.containsKey(ms)) return@decode
-                val bmp = Headroom.fix(src, small(img, v.rotation, yuv)) ?: return@decode
-                val f = File(d, "$ms.jpg")
-                val tmp = File(d, "$ms.tmp")
-                tmp.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 72, it) }
-                bmp.recycle()
-                if (tmp.renameTo(f)) m[ms] = true
+            // during playback building waits (the decoder and CPU are needed for the picture being played) – without its
+            // decoder: it waited in the middle of a frame and kept one through the whole playback, and the phone took one
+            // back from the players (F0928). Then on from the frame it had come to
+            var from = 0.0
+            while (true) {
+                while (waits()) kotlinx.coroutines.delay(200)
+                try {
+                    WindowTracker.decode(v, from, dur) { pts, img ->
+                        if (waits()) throw LetGo()
+                        from = pts
+                        if (pts + 1e-4 < next) return@decode
+                        next = (Math.floor(pts / step + 1e-6) + 1) * step
+                        val ms = Math.round(pts * 1e6) / 1000 // FilmGl seeds with truncated milliseconds
+                        if (m.containsKey(ms)) return@decode
+                        val bmp = Headroom.fix(src, small(img, v.rotation, yuv)) ?: return@decode
+                        val f = File(d, "$ms.jpg")
+                        val tmp = File(d, "$ms.tmp")
+                        tmp.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 85, it) }
+                        bmp.recycle()
+                        if (tmp.renameTo(f)) m[ms] = true
+                    }
+                    break
+                } catch (_: LetGo) {
+                }
             }
             File(d, "klar").createNewFile()
             done += key
@@ -181,7 +199,7 @@ object ScrubFrames {
         }
     }
 
-    /** YUV → RGB conversion per the file's color standard and range (BT.709/BT.601, limited/full). */
+    /** YUV → RGB conversion per the file's color standard and range (BT.709/BT.601/BT.2020, limited/full). */
     internal class Yuv(val full: Boolean, val rv: Float, val gu: Float, val gv: Float, val bu: Float) {
         companion object {
             fun of(f: android.media.MediaFormat): Yuv {
@@ -189,7 +207,11 @@ object ScrubFrames {
                 val std = if (f.containsKey(android.media.MediaFormat.KEY_COLOR_STANDARD)) f.getInteger(android.media.MediaFormat.KEY_COLOR_STANDARD) else -1
                 val bt601 = std == android.media.MediaFormat.COLOR_STANDARD_BT601_NTSC || std == android.media.MediaFormat.COLOR_STANDARD_BT601_PAL
                 // the Kr/Kb coefficients, scaled for the range (limited: 224/255 for chroma)
-                val (kr, kb) = if (bt601) 0.299f to 0.114f else 0.2126f to 0.0722f
+                val (kr, kb) = when {
+                    bt601 -> 0.299f to 0.114f
+                    std == android.media.MediaFormat.COLOR_STANDARD_BT2020 -> 0.2627f to 0.0593f
+                    else -> 0.2126f to 0.0722f
+                }
                 val kg = 1f - kr - kb
                 val c = if (full) 1f else 255f / 224f
                 return Yuv(full, 2f * (1f - kr) * c, 2f * (1f - kb) * kb / kg * c, 2f * (1f - kr) * kr / kg * c, 2f * (1f - kb) * c)
@@ -197,10 +219,42 @@ object ScrubFrames {
         }
     }
 
-    /**
-     * The YUV image from the decoder → small ARGB image: luma as the mean of 2×2 samples, color from the nearest
-     * chroma sample (the file's color standard and range), rotated the way the file should be displayed.
-     */
+    // Each output pixel integrates its own footprint, including fractional edge samples.
+    // In a 4:2:0 plane one sample spans two luma pixels in each direction.
+    private class Axis(offset: Int, extent: Int, count: Int, scale: Int) {
+        val first = IntArray(count)
+        val weights = Array(count) { i ->
+            val start = (offset + i.toDouble() * extent / count) / scale
+            val end = (offset + (i + 1.0) * extent / count) / scale
+            first[i] = start.toInt()
+            FloatArray(Math.ceil(end).toInt() - first[i]) { j ->
+                val x = first[i] + j
+                ((minOf(x + 1.0, end) - maxOf(x.toDouble(), start)) / (end - start)).toFloat()
+            }
+        }
+    }
+
+    private class Samples(plane: Image.Plane, val x: Axis, val y: Axis) {
+        private val data = plane.buffer
+        private val base = data.position()
+        private val row = plane.rowStride
+        private val step = plane.pixelStride
+
+        fun at(i: Int, j: Int): Float {
+            val wx = x.weights[i]
+            val wy = y.weights[j]
+            var offset = base + y.first[j] * row + x.first[i] * step
+            var sum = 0f
+            for (v in wy) {
+                var line = 0f
+                for (u in wx.indices) line += wx[u] * (data.get(offset + u * step).toInt() and 255)
+                sum += line * v
+                offset += row
+            }
+            return sum
+        }
+    }
+
     internal fun small(img: Image, rotation: Int, yuv: Yuv = Yuv(false, 1.793f, 0.213f, 0.533f, 2.112f)): Bitmap? {
         if (img.format != ImageFormat.YUV_420_888) return null
         val crop = img.cropRect
@@ -209,23 +263,19 @@ object ScrubFrames {
         val sc = SIZE.toFloat() / maxOf(w, h)
         val ow = (w * sc).roundToInt().coerceAtLeast(1)
         val oh = (h * sc).roundToInt().coerceAtLeast(1)
-        val yP = img.planes[0]; val uP = img.planes[1]; val vP = img.planes[2]
-        val yB = yP.buffer; val uB = uP.buffer; val vB = vP.buffer
-        val yRs = yP.rowStride; val yPs = yP.pixelStride
-        val uRs = uP.rowStride; val uPs = uP.pixelStride
-        val vRs = vP.rowStride; val vPs = vP.pixelStride
+        val planes = img.planes
+        val y = Samples(planes[0], Axis(crop.left, w, ow, 1), Axis(crop.top, h, oh, 1))
+        val cx = Axis(crop.left, w, ow, 2)
+        val cy = Axis(crop.top, h, oh, 2)
+        val u = Samples(planes[1], cx, cy)
+        val v = Samples(planes[2], cx, cy)
         val px = IntArray(ow * oh)
-        val fx = w.toFloat() / ow; val fy = h.toFloat() / oh
         for (oy in 0 until oh) {
-            val sy = crop.top + minOf(h - 2, (oy * fy).toInt())
             for (ox in 0 until ow) {
-                val sx = crop.left + minOf(w - 2, (ox * fx).toInt())
-                val y0 = sy * yRs + sx * yPs
-                val yy = ((yB.get(y0).toInt() and 255) + (yB.get(y0 + yPs).toInt() and 255) +
-                    (yB.get(y0 + yRs).toInt() and 255) + (yB.get(y0 + yRs + yPs).toInt() and 255)) / 4
-                val cu = (uB.get((sy / 2) * uRs + (sx / 2) * uPs).toInt() and 255) - 128
-                val cv = (vB.get((sy / 2) * vRs + (sx / 2) * vPs).toInt() and 255) - 128
-                val l = if (yuv.full) yy.toFloat() else 1.164f * (yy - 16)
+                val yy = y.at(ox, oy)
+                val cu = u.at(ox, oy) - 128
+                val cv = v.at(ox, oy) - 128
+                val l = if (yuv.full) yy else 1.164f * (yy - 16)
                 val r = (l + yuv.rv * cv).roundToInt().coerceIn(0, 255)
                 val g = (l - yuv.gu * cu - yuv.gv * cv).roundToInt().coerceIn(0, 255)
                 val b = (l + yuv.bu * cu).roundToInt().coerceIn(0, 255)
@@ -239,8 +289,12 @@ object ScrubFrames {
     }
 
     /** Time (s) of the nearest scrub frame within [lo]–[hi] and at most [maxGap] s from [sec]. */
-    fun nearestTime(media: Uri, sec: Double, lo: Double = 0.0, hi: Double = Double.MAX_VALUE, maxGap: Double = 0.5): Double? {
-        val m = index[media.toString()] ?: return null
+    fun nearestTime(media: Uri, sec: Double, lo: Double = 0.0, hi: Double = Double.MAX_VALUE, maxGap: Double = 0.5): Double? =
+        nearest(keyOf(media), sec, lo, hi, maxGap)
+
+    // (by the key: each lookup asks for it once – the file replaced halfway must not put its frame under the old one's name)
+    private fun nearest(key: String, sec: Double, lo: Double, hi: Double, maxGap: Double = 0.5): Double? {
+        val m = index[key] ?: return null
         val ms = (sec * 1000).toLong()
         val cands = listOfNotNull(m.floorKey(ms), m.ceilingKey(ms)).map { it / 1000.0 }
             .filter { it >= lo - 0.001 && it < hi && abs(it - sec) <= maxGap }
@@ -253,11 +307,12 @@ object ScrubFrames {
      * Without it the clip before's picture stayed for a moment under the titles of the new place.
      */
     fun peek(media: Uri, sec: Double, lo: Double = 0.0, hi: Double = Double.MAX_VALUE, read: Boolean = false): Pair<Double, ImageBitmap>? {
-        val t = nearestTime(media, sec, lo, hi) ?: return null
-        val k = "$media@${(t * 1000).roundToInt()}"
+        val key = keyOf(media)
+        val t = nearest(key, sec, lo, hi) ?: return null
+        val k = "$key@${(t * 1000).roundToInt()}"
         synchronized(memory) { memory[k] }?.let { return t to it }
         if (!read || k in unreadable) return null
-        val f = File(dirOf(media.toString()), "${(t * 1000).roundToInt()}.jpg")
+        val f = File(dirOf(key), "${(t * 1000).roundToInt()}.jpg")
         // (a file that can't be read is tried once, not at every frame drawn)
         val b = runCatching { BitmapFactory.decodeFile(f.path) }.getOrNull()?.asImageBitmap() ?: run { unreadable += k; return null }
         synchronized(memory) { memory[k] = b }
@@ -266,11 +321,12 @@ object ScrubFrames {
 
     /** The scrub frame nearest [sec] (from memory or disk, a few milliseconds). */
     suspend fun load(media: Uri, sec: Double, lo: Double = 0.0, hi: Double = Double.MAX_VALUE): Pair<Double, ImageBitmap>? {
-        val t = nearestTime(media, sec, lo, hi) ?: return null
-        val k = "$media@${(t * 1000).roundToInt()}"
+        val key = keyOf(media)
+        val t = nearest(key, sec, lo, hi) ?: return null
+        val k = "$key@${(t * 1000).roundToInt()}"
         synchronized(memory) { memory[k] }?.let { return t to it }
         return withContext(reader) {
-            val f = File(dirOf(media.toString()), "${(t * 1000).roundToInt()}.jpg")
+            val f = File(dirOf(key), "${(t * 1000).roundToInt()}.jpg")
             val b = runCatching { BitmapFactory.decodeFile(f.path) }.getOrNull()?.asImageBitmap() ?: return@withContext null
             synchronized(memory) { memory[k] = b }
             t to b
@@ -283,15 +339,16 @@ object ScrubFrames {
     fun prefetch(media: Uri, sec: Double, lo: Double, hi: Double) {
         // only the latest: the previous finger position's prefetch must not be queued ahead of the frame needed now
         prefetchJob?.cancel()
+        val key = keyOf(media)
         prefetchJob = scope.launch(prefetcher) {
             for (i in -3..6) {
                 if (!isActive) return@launch
                 val s = sec + i / PER_SEC.toDouble()
                 if (s < lo || s >= hi) continue
-                val t = nearestTime(media, s, lo, hi, 0.2) ?: continue
-                val k = "$media@${(t * 1000).roundToInt()}"
+                val t = nearest(key, s, lo, hi, 0.2) ?: continue
+                val k = "$key@${(t * 1000).roundToInt()}"
                 if (synchronized(memory) { memory.containsKey(k) }) continue
-                val f = File(dirOf(media.toString()), "${(t * 1000).roundToInt()}.jpg")
+                val f = File(dirOf(key), "${(t * 1000).roundToInt()}.jpg")
                 runCatching { BitmapFactory.decodeFile(f.path) }.getOrNull()?.let { b -> synchronized(memory) { memory[k] = b.asImageBitmap() } }
             }
         }

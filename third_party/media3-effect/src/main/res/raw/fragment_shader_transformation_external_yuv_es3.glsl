@@ -33,7 +33,9 @@
 
 #extension GL_OES_EGL_image_external : require
 #extension GL_EXT_YUV_target : require
-precision mediump float;
+// Klipp: highp throughout (upstream: mediump) – one half-precision step in pqEotf's temp is 10 % of the light at
+// 100 cd/m², and a GPU with real half floats may work there when what goes in is mediump.
+precision highp float;
 uniform __samplerExternal2DY2YEXT uTexSampler;
 uniform mat3 uYuvToRgbColorTransform;
 uniform mat4 uRgbMatrix;
@@ -41,6 +43,9 @@ uniform mat4 uRgbMatrix;
 // Only COLOR_TRANSFER_ST2084 and COLOR_TRANSFER_HLG are allowed.
 uniform int uInputColorTransfer;
 uniform int uApplyHdrToSdrToneMapping;
+// Klipp: 1 = PQ → HLG through the inverse HLG OOTF, 2 = HLG → PQ through the OOTF, 0 = none (see
+// DefaultShaderProgram.klippOotf)
+uniform int uKlippOotf;
 // C.java#ColorTransfer value.
 // Only COLOR_TRANSFER_LINEAR, COLOR_TRANSFER_GAMMA_2_2, COLOR_TRANSFER_ST2084,
 // and COLOR_TRANSFER_HLG are allowed.
@@ -119,97 +124,14 @@ highp vec3 applyEotf(highp vec3 electricalColor) {
   }
 }
 
-// Apply the HLG BT2020 to BT709 OOTF.
-highp vec3 applyHlgBt2020ToBt709Ootf(highp vec3 linearRgbBt2020) {
-  // Reference ("HLG Reference OOTF" section):
-  // https://www.itu.int/dms_pubrec/itu-r/rec/bt/R-REC-BT.2100-2-201807-I!!PDF-E.pdf
-  // hlgGamma is 1.2 + 0.42 * log10(nominalPeakLuminance/1000);
-  // nominalPeakLuminance was selected to use a 500 as a typical value, used
-  // in
-  // https://cs.android.com/android/platform/superproject/+/master:frameworks/native/libs/tonemap/tonemap.cpp;drc=7a577450e536aa1e99f229a0cb3d3531c82e8a8d;l=62,
-  // b/199162498#comment35, and
-  // https://www.microsoft.com/applied-sciences/uploads/projects/investigation-of-hdr-vs-tone-mapped-sdr/investigation-of-hdr-vs-tone-mapped-sdr.pdf.
-  const float hlgGamma = 1.0735674018211279;
-
-  vec3 linearXyz = RGB_BT2020_TO_XYZ * linearRgbBt2020;
-  linearXyz = linearXyz * pow(linearXyz[1], hlgGamma - 1.0);
-  vec3 linearRgbBt709 = clamp((XYZ_TO_RGB_BT709 * linearXyz), 0.0, 1.0);
-  return linearRgbBt709;
-}
-
-// Apply the PQ BT2020 to BT709 OOTF.
-highp vec3 applyPqBt2020ToBt709Ootf(highp vec3 linearRgbBt2020) {
-  // Reference implementation:
-  // https://cs.android.com/android/platform/superproject/main/+/main:frameworks/native/libs/renderengine/gl/ProgramCache.cpp;l=343-397;drc=1b988a4ee33de9cab9740ddc1ee70b1734c8e622
-  // Constants x0 and y0 from the reference implementation are set to 0 in this
-  // implementation.
-  const float pqMaxLuminance = 10000.0;
-  const float sdrMaxLuminance = 500.0;
-
-  // Default value mastering luminance based on experimentation, and as a common
-  // industry value.
-  // Also happens to match Netflix's minimum HDR mastering guidelines:
-  // https://partnerhelp.netflixstudios.com/hc/en-us/articles/360000599948-Dolby-Vision-HDR-Mastering-Guidelines
-  //
-  // TODO: b/314971953 - Use max_display_mastering_luminance from
-  //  ColorInfo.hdrStaticInfo in the bitstream instead.
-  const float maxMasteringLuminance = 1000.0;
-
-  const float maxInputLuminance = maxMasteringLuminance;
-  const float maxOutputLuminance = sdrMaxLuminance;
-
-  linearRgbBt2020 = linearRgbBt2020 * pqMaxLuminance;  // Scale luminance.
-  float nits = linearRgbBt2020.y;
-
-  nits = clamp(nits, 0.0, maxInputLuminance);
-
-  // Two control points.
-  float x1 = maxOutputLuminance * 0.75;
-  float y1 = x1;
-  float x2 = x1 + (maxInputLuminance - x1) / 2.0;
-  float y2 = y1 + (maxOutputLuminance - y1) * 0.75;
-
-  // Horizontal distances between the last three control points.
-  float h12 = x2 - x1;
-  float h23 = maxInputLuminance - x2;
-  // Tangents at the last three control points.
-  float m1 = (y2 - y1) / h12;
-  float m3 = (maxOutputLuminance - y2) / h23;
-  float m2 = (m1 + m3) / 2.0;
-
-  if (nits < x1) {
-    // Scale [0, x1] to [0, y1] linearly.
-    float slope = y1 / x1;
-    nits = nits * slope;
-  } else if (nits < x2) {
-    // Scale [x1, x2] to [y1, y2] using Hermite interpolation.
-    float t = (nits - x1) / h12;
-    nits = (y1 * (1.0 + 2.0 * t) + h12 * m1 * t) * (1.0 - t) * (1.0 - t) +
-           (y2 * (3.0 - 2.0 * t) + h12 * m2 * (t - 1.0)) * t * t;
-  } else {
-    // Scale [x2, maxInputLuminance] to [y2, maxOutputLuminance] using
-    // Hermite interpolation.
-    float t = (nits - x2) / h23;
-    nits =
-        (y2 * (1.0 + 2.0 * t) + h23 * m2 * t) * (1.0 - t) * (1.0 - t) +
-        (maxOutputLuminance * (3.0 - 2.0 * t) + h23 * m3 * (t - 1.0)) * t * t;
-  }
-
-  // linearRgbBt2020.y is greater than 0 and is thus non-zero.
-  linearRgbBt2020 = linearRgbBt2020 * (nits / linearRgbBt2020.y);
-  linearRgbBt2020 = linearRgbBt2020 / sdrMaxLuminance;  // Normalize luminance.
-  vec3 linearRgbBt709 = XYZ_TO_RGB_BT709 * RGB_BT2020_TO_XYZ * linearRgbBt2020;
-  return linearRgbBt709;
-}
-
+// KLIPP_VIDEO_COLOR
 highp vec3 applyBt2020ToBt709Ootf(highp vec3 linearRgbBt2020) {
-  if (uInputColorTransfer == COLOR_TRANSFER_ST2084) {
-    return applyPqBt2020ToBt709Ootf(linearRgbBt2020);
-  } else if (uInputColorTransfer == COLOR_TRANSFER_HLG) {
-    return applyHlgBt2020ToBt709Ootf(linearRgbBt2020);
-  } else {
-    return ERROR_COLOR_GREEN;
-  }
+  // The EOTF returns PQ in units of 10000 nits and HLG as scene light.
+  highp float y = max(dot(linearRgbBt2020, videoLuma), 0.0);
+  highp vec3 display = uInputColorTransfer == COLOR_TRANSFER_HLG
+      ? linearRgbBt2020 * pow(y, 0.2) : linearRgbBt2020 * 10.0;
+  // Media3 applies its SDR gamma 2.2 OETF at the output of the linear stage.
+  return pow(videoSdr(display), vec3(2.2));
 }
 
 // BT.2100 / BT.2020 HLG OETF for one channel.
@@ -280,12 +202,18 @@ highp vec3 applyOetf(highp vec3 linearColor) {
   }
 }
 
+// Klipp: 1 = the input is full range. Upstream took the limited range's black (0.0625) off every input, also off a
+// full-range one with the full-range matrix – a full-range HDR file came out 64 codes (10-bit) too dark.
+uniform int uKlippFullRange;
+// Klipp: takes a 10-bit sample to P010's scale, which the matrix and offset are for (KlippYuv.hdrSampleScale)
+uniform float uKlippYuvScale;
+
 vec3 yuvToRgb(vec3 yuv) {
-  const vec3 yuvOffset = vec3(0.0625, 0.5, 0.5);
+  vec3 yuvOffset = vec3(uKlippFullRange == 1 ? 0.0 : 0.0625, 0.5, 0.5);
   return clamp(uYuvToRgbColorTransform * (yuv - yuvOffset), 0.0, 1.0);
 }
 
-vec3 scaleHdrLuminance(vec3 inputColor) {
+highp vec3 scaleHdrLuminance(highp vec3 inputColor) {
   const float PQ_MAX_LUMINANCE = 10000.0;
   const float HLG_MAX_LUMINANCE = 1000.0;
   if (uInputColorTransfer == COLOR_TRANSFER_ST2084) {
@@ -297,15 +225,26 @@ vec3 scaleHdrLuminance(vec3 inputColor) {
   }
 }
 
+// Klipp: BT.2100's HLG OOTF on a 1000 cd/m² display (system gamma 1.2), in the chain's linear light (1 = 1000 cd/m²):
+// display = scene · Ys^0.2; its inverse scene = display · Yd^(1/1.2 − 1). Y with BT.2020's luma weights.
+highp vec3 klippOotf(highp vec3 c) {
+  highp float y = max(dot(c, vec3(0.2627, 0.6780, 0.0593)), 0.0);
+  if (uKlippOotf == 1) return y > 0.0 ? c * pow(y, 1.0 / 1.2 - 1.0) : vec3(0.0);
+  if (uKlippOotf == 2) return c * pow(y, 0.2);
+  return c;
+}
+
 void main() {
-  vec3 srcYuv = texture(uTexSampler, vTexSamplingCoord).xyz;
-  vec3 opticalColorBt2020 = applyEotf(yuvToRgb(srcYuv));
-  vec4 opticalColor =
+  vec3 srcYuv = texture(uTexSampler, vTexSamplingCoord).xyz * uKlippYuvScale;
+  // Klipp: highp – PQ's linear light (1 = 10 000 cd/m²) is below mediump's smallest normal number under
+  // 0.6 cd/m² before the scale to 1 = 1000; Adreno made those shadows black.
+  highp vec3 opticalColorBt2020 = applyEotf(yuvToRgb(srcYuv));
+  highp vec4 opticalColor =
       (uApplyHdrToSdrToneMapping == 1)
           ? vec4(applyBt2020ToBt709Ootf(opticalColorBt2020), 1.0)
-          : vec4(scaleHdrLuminance(opticalColorBt2020), 1.0);
-  vec4 transformedColors = uRgbMatrix * opticalColor;
-  vec3 clampedColors = (uApplyHdrToSdrToneMapping == 1)
+          : vec4(klippOotf(scaleHdrLuminance(opticalColorBt2020)), 1.0);
+  highp vec4 transformedColors = uRgbMatrix * opticalColor;
+  highp vec3 clampedColors = (uApplyHdrToSdrToneMapping == 1)
                            ? clamp(transformedColors.rgb, 0.0, 1.0)
                            : max(transformedColors.rgb, 0.0);
   outColor = vec4(applyOetf(clampedColors), 1.0);

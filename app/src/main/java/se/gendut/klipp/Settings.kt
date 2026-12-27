@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -134,8 +135,14 @@ object AppPrefs {
 
     /** The picture's share of the width in landscape (the rest is the timeline). */
     const val LANDSCAPE_SPLIT = 0.46f
-    fun landscapeSplit(c: Context): Float = p(c).getFloat("landscapeSplit", LANDSCAPE_SPLIT).coerceIn(0.3f, 0.75f)
-    fun setLandscapeSplit(c: Context, f: Float) { p(c).edit().putFloat("landscapeSplit", f).apply() }
+    private fun splitKey(project: String?) = if (project == null) "landscapeSplit" else "split:$project"
+    fun landscapeSplit(c: Context, project: String? = null): Float =
+        p(c).getFloat(splitKey(project), LANDSCAPE_SPLIT).coerceIn(0.3f, 0.75f)
+    fun setLandscapeSplit(c: Context, f: Float, project: String? = null) {
+        val edit = p(c).edit()
+        if (f == LANDSCAPE_SPLIT) edit.remove(splitKey(project)) else edit.putFloat(splitKey(project), f)
+        edit.apply()
+    }
 
     /**
      * The program monitor's height in portrait (dp) per picture shape (key: width/height, 3 decimals); 0 = fit the
@@ -282,7 +289,9 @@ fun SettingsScreen(onClose: () -> Unit, onCenterDefault: (Boolean) -> Unit = {},
                                 .testTag("accent:${a.name}"),
                             contentAlignment = Alignment.Center,
                         ) { if (on) Icon(Ic.Check, null, tint = Color(a.onPrimary), modifier = Modifier.size(20.dp)) }
-                        Text(a.label, color = if (on) K.OnSurface else K.OnSurfaceVar, fontSize = 11.sp, maxLines = 1, modifier = Modifier.padding(top = 4.dp))
+                        Text(a.label, color = if (on) K.OnSurface else K.OnSurfaceVar, fontSize = 11.sp, maxLines = 1, softWrap = false,
+                            // (a long name in large text reaches a little past its circle, whole)
+                            modifier = Modifier.padding(top = 4.dp).wrapContentWidth(unbounded = true))
                     }
                 }
             }
@@ -364,11 +373,11 @@ fun SettingsScreen(onClose: () -> Unit, onCenterDefault: (Boolean) -> Unit = {},
                 Opt(0, "OpenGL", stringResource(R.string.settings_tonemap_gl_hint), key = "tmGl"),
                 Opt(1, stringResource(R.string.settings_tonemap_codec), stringResource(R.string.settings_tonemap_codec_hint), enabled = android.os.Build.VERSION.SDK_INT >= 33, key = "tmCodec"),
             ), vp.hdrToneMap, "set:toneMap") { vp.setHdrToneMap(ctx, it) }
-            // Klipp Lab: the curve Xiaomi log clips start from (the file doesn't say whether George Kiarie's mod was on)
+            // the curve Xiaomi log clips are read in (the file doesn't say whether the camera mod recorded it)
             var xLog by remember { mutableStateOf(AppPrefs.xiaomiLog(ctx)) }
-            DropField(stringResource(R.string.settings17u_xiaomi_log), listOf(
-                Opt(se.gendut.klipp.engine.OpenDrt.Input.SLOG3, se.gendut.klipp.engine.OpenDrt.Input.SLOG3.label, stringResource(R.string.settings17u_xiaomi_log_mod), key = "xlogSlog3"),
-                Opt(se.gendut.klipp.engine.OpenDrt.Input.MILOG, se.gendut.klipp.engine.OpenDrt.Input.MILOG.label, stringResource(R.string.settings17u_xiaomi_log_stock), key = "xlogMilog"),
+            DropField(stringResource(R.string.settings_xiaomi_log), listOf(
+                Opt(se.gendut.klipp.engine.OpenDrt.Input.SLOG3, se.gendut.klipp.engine.OpenDrt.Input.SLOG3.label, stringResource(R.string.settings_xiaomi_log_mod), key = "xlogSlog3"),
+                Opt(se.gendut.klipp.engine.OpenDrt.Input.MILOG, se.gendut.klipp.engine.OpenDrt.Input.MILOG.label, stringResource(R.string.settings_xiaomi_log_stock), key = "xlogMilog"),
             ), xLog, "set:xiaomiLog") { xLog = it; AppPrefs.setXiaomiLog(ctx, it) }
             Text(stringResource(R.string.settings_ten_bit_note), color = K.OnSurfaceVar, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
             // Klipp Lab: how fast this phone decodes MotionCam RAW (first step towards importing .mcraw)
@@ -488,7 +497,7 @@ private fun CategoryRow(title: String, hint: String, icon: androidx.compose.ui.g
         Box(Modifier.size(40.dp).clip(CircleShape).background(K.SurfaceHigh), contentAlignment = Alignment.Center) { Icon(icon, null, tint = K.OnSurface, modifier = Modifier.size(20.dp)) }
         Column(Modifier.weight(1f).padding(horizontal = 14.dp)) {
             Text(title, color = K.OnSurface, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-            Text(hint, color = K.OnSurfaceVar, fontSize = 12.sp, maxLines = 1)
+            Text(hint, color = K.OnSurfaceVar, fontSize = 12.sp, maxLines = 2)
         }
         Icon(Ic.ChevronDown, null, tint = K.OnSurfaceVar, modifier = Modifier.size(20.dp).graphicsLayer { rotationZ = -90f })
     }
@@ -588,7 +597,9 @@ private fun StorageSummary(ctx: android.content.Context) {
     Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
         Text(stringResource(R.string.settings_storage_warn), color = K.OnSurface, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
         Text(stringResource(R.string.settings_storage_warn_hint), color = K.OnSurfaceVar, fontSize = 12.sp)
-        Row(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        // (onto a second line where they don't fit: the last one read "50" without its GB)
+        @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+        androidx.compose.foundation.layout.FlowRow(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             for (v in se.gendut.klipp.engine.StorageUse.LIMITS_GB)
                 ToggleChip(if (v == 0) stringResource(R.string.properties_off) else "$v GB", lim == v, { lim = v; se.gendut.klipp.engine.StorageUse.setLimitGb(ctx, v) }, Modifier.testTag("set:warnGb$v"))
         }

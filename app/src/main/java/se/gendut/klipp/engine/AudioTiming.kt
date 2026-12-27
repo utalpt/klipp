@@ -316,7 +316,7 @@ object AudioTiming {
 
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     private fun media3(context: Context, uri: Uri): Reader {
-        val ex = androidx.media3.inspector.MediaExtractorCompat(androidx.media3.extractor.DefaultExtractorsFactory(), androidx.media3.datasource.DefaultDataSource.Factory(context))
+        val ex = androidx.media3.inspector.MediaExtractorCompat(se.gendut.klipp.engine.PlayerExtractors.factory(), androidx.media3.datasource.DefaultDataSource.Factory(context))
         try { ex.setDataSource(uri, 0) } catch (e: Exception) { ex.release(); throw CantOpen("the file can't be opened (${e.message ?: e.javaClass.simpleName})") }
         return object : Reader {
             override val trackCount get() = ex.trackCount
@@ -374,6 +374,9 @@ object AudioTiming {
                 if (n and 1023 == 0 && stop()) throw InterruptedException("the check was stopped")
                 if (!ex.advance()) break
             }
+            // (a track it lists and gives not one block of – Android 11's reader with PCM in a .mov: it can't read the stream,
+            // the other reader's word counts. Taken for a reading that ended at 0, the check failed and the clip was silent)
+            if (n == 0) throw Unreadable("the ${if (by == By.ANDROID) "device's" else "player's"} extractor gives no sound from the stream")
             val rate = rate0
             val channels = if (f.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) f.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 2
             if (rate <= 0) throw Unreadable("the audio stream has no sample rate")

@@ -41,6 +41,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -58,6 +59,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import se.gendut.klipp.engine.BinSnap
 import se.gendut.klipp.engine.MediaInfo
@@ -87,12 +89,14 @@ interface MediaLibrary {
     fun dropRelinkDoubt(item: Long) {}
     /** The clips at the end of the timeline, in this order. */
     fun appendToTimeline(items: List<Long>) {}
-    /** Some missing files came from Klipp's video picker: they need the videos read permission back, not a folder. */
-    val missingFromLibrary: Boolean get() = false
+    /** Request access only to the collections used by offline media. */
+    val missingLibraryKinds: Set<VideoLibrary.Kind> get() = emptySet()
     /** Opens those files again (after the permission was given). */
     fun reopenFromLibrary() {}
     /** A ProRes file's conversion (null = not ProRes): shown on its card. */
     fun proRes(item: Long): se.gendut.klipp.engine.ProRes.Status? = null
+    /** An APV file this phone has no decoder for (converted the ProRes way when allowed): its card says APV. */
+    fun isApv(item: Long): Boolean = false
 
     /** All media in a folder and its subfolders. */
     fun mediaInBin(bin: Long): List<Long> {
@@ -112,9 +116,11 @@ private data class NameAsk(val title: String, val initial: String, val done: (St
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun MediaSheet(
-    visible: Boolean, lib: MediaLibrary, onImport: () -> Unit, onOpen: (MediaInfo) -> Unit, onClose: () -> Unit,
+    visible: Boolean, lib: MediaLibrary, onImport: (Long?) -> Unit, onOpen: (MediaInfo) -> Unit, onClose: () -> Unit,
     /** Text-based editing: the file opens in the source monitor's text view (null = no such tab). */
     onOpenText: ((MediaInfo) -> Unit)? = null,
+    /** What an import just brought in, in order: shown and selected, ready to be added to the timeline. */
+    fresh: List<Long> = emptyList(),
 ) {
     val haptics = rememberHaptics()
     // the library, or text-based editing (pick a file, then its text)
@@ -123,8 +129,15 @@ fun MediaSheet(
     var picked by remember { mutableStateOf<Set<Long>>(emptySet()) }
     var pickedBins by remember { mutableStateOf<Set<Long>>(emptySet()) }
     var ask by remember { mutableStateOf<NameAsk?>(null) }
-    var confirmDelete by remember { mutableStateOf(false) }
-    var moveMenu by remember { mutableStateOf(false) }
+    // An import can keep arriving while a menu or confirmation is up.
+    data class Pick(val items: List<Long>, val bins: List<Long>)
+    fun selection() = Pick(picked.toList(), pickedBins.toList())
+    fun deselect(target: Pick) {
+        picked = picked - target.items.toSet()
+        pickedBins = pickedBins - target.bins.toSet()
+    }
+    var confirmDelete by remember { mutableStateOf<Pick?>(null) }
+    var moveMenu by remember { mutableStateOf<Pick?>(null) }
     val ctx0 = androidx.compose.ui.platform.LocalContext.current
     // what is shown: every kind, or only videos, pictures or sound; as cards or as a list with columns (kept)
     var filter by remember { mutableStateOf(MediaKindFilter.ALL) }
@@ -135,7 +148,28 @@ fun MediaSheet(
     val selecting = picked.isNotEmpty() || pickedBins.isNotEmpty()
     fun clearPick() { picked = emptySet(); pickedBins = emptySet() }
     // closing the sheet closes what was open in it – the name card too (it lies outside the sheet's animation)
-    LaunchedEffect(visible) { if (!visible) { clearPick(); ask = null; confirmDelete = false; moveMenu = false } }
+    LaunchedEffect(visible) { if (!visible) { clearPick(); ask = null; confirmDelete = null; moveMenu = null } }
+    // (the items of one import can come in turns – RAW video as it is developed: the new ones join those selected, and one
+    // the user took out stays out)
+    val freshSeen = remember { mutableSetOf<Long>() }
+    val gridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
+    val choosing = confirmDelete != null || moveMenu != null || ask != null
+    LaunchedEffect(visible, fresh, choosing) {
+        if (!visible || fresh.isEmpty()) { freshSeen.clear(); return@LaunchedEffect }
+        // Leave the selection and its folder alone until the open action is finished.
+        if (choosing) return@LaunchedEffect
+        val new = fresh.filter { it !in freshSeen }
+        if (new.isEmpty()) return@LaunchedEffect
+        // (the snapshot that has them: the sheet can be told a moment before the list is read again)
+        androidx.compose.runtime.snapshotFlow { lib.media.mapTo(HashSet()) { it.id }.containsAll(new) }.first { it }
+        if (freshSeen.isEmpty()) { pickedBins = emptySet(); picked = emptySet(); filter = MediaKindFilter.ALL; tab = 0 }
+        val first = lib.media.firstOrNull { it.id == new.first() } ?: return@LaunchedEffect
+        folder = first.bin
+        freshSeen += new
+        picked = picked + new
+        val at = lib.media.filter { it.bin == folder }.indexOfFirst { it.id == new.first() }
+        if (at >= 0) gridState.animateScrollToItem(lib.bins.count { it.parent == folder } + at)
+    }
     // back: the name card, then the selection, before the sheet itself (the app's handler, see Back.kt)
     androidx.activity.compose.BackHandler(enabled = visible && (ask != null || selecting)) { if (ask != null) ask = null else clearPick() }
 
@@ -165,64 +199,75 @@ fun MediaSheet(
                 val pickFolder = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree()) { tree ->
                     if (tree != null) lib.relinkFromFolder(tree)
                 }
-                // files from Klipp's video picker went missing because the videos permission is gone (denied, withdrawn
-                // in the phone's settings): they come back by themselves once it is there – asked for here
                 val ctx = androidx.compose.ui.platform.LocalContext.current
-                val fromLibrary = missing > 0 && lib.missingFromLibrary
-                val askVideos = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions()) {
-                    if (VideoLibrary.hasAccess(ctx)) lib.reopenFromLibrary()
+                val kinds = if (missing > 0) lib.missingLibraryKinds else emptySet()
+                var permissionRevision by remember { mutableIntStateOf(0) }
+                val askMedia = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions()) {
+                    permissionRevision++
                 }
-                // (given in the phone's settings meanwhile: picked up when the panel opens)
-                LaunchedEffect(visible, fromLibrary) { if (visible && fromLibrary && VideoLibrary.hasAccess(ctx)) lib.reopenFromLibrary() }
+                androidx.lifecycle.compose.LifecycleResumeEffect(visible) {
+                    if (visible) permissionRevision++
+                    onPauseOrDispose {}
+                }
+                val denied = remember(kinds, permissionRevision) { kinds.filterNot { VideoLibrary.hasAccess(ctx, it) }.toSet() }
+                val requestable = remember(kinds, permissionRevision) {
+                    denied + kinds.filter { VideoLibrary.isPartial(ctx, it) }
+                }
+                LaunchedEffect(visible, kinds, permissionRevision) {
+                    if (visible && kinds.size > denied.size) lib.reopenFromLibrary()
+                }
                 if (missing > 0 && !selecting) {
                     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).testTag("media:missing"), verticalAlignment = Alignment.CenterVertically) {
                         Text(pluralStringResource(R.plurals.medialibrary_missing, missing, missing), color = K.Error, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                        if (fromLibrary && !VideoLibrary.hasAccess(ctx))
-                            PillButton(stringResource(R.string.medialibrary_allow_videos), { haptics.confirm(); askVideos.launch(VideoLibrary.permissions()) }, Modifier.testTag("media:allowVideos"), filled = true)
-                        else PillButton(stringResource(R.string.medialibrary_find_in_folder), { haptics.confirm(); pickFolder.launch(null) }, Modifier.testTag("media:relink"), icon = Ic.Folder, filled = false)
+                        if (requestable.isNotEmpty()) {
+                            PillButton(stringResource(R.string.medialibrary_allow_media), { haptics.confirm(); askMedia.launch(VideoLibrary.permissionsFor(requestable)) }, Modifier.testTag("media:allowVideos"), filled = true)
+                            RoundIcon(Ic.Folder, stringResource(R.string.medialibrary_find_in_folder), modifier = Modifier.testTag("media:relink")) { pickFolder.launch(null) }
+                        } else PillButton(stringResource(R.string.medialibrary_find_in_folder), { haptics.confirm(); pickFolder.launch(null) }, Modifier.testTag("media:relink"), icon = Ic.Folder, filled = false)
                     }
                 }
                 if (selecting) {
                     // selection mode: actions in the header
-                    Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                         RoundIcon(Ic.Close, stringResource(R.string.medialibrary_deselect)) { clearPick() }
                         Text(stringResource(R.string.medialibrary_selected_count, picked.size + pickedBins.size), color = K.OnSurface, fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
                         Box {
-                            SpringChip(stringResource(R.string.medialibrary_move), false, { moveMenu = true }, Modifier.testTag("mediaMove"))
-                            androidx.compose.material3.DropdownMenu(moveMenu, { moveMenu = false }, containerColor = K.SurfaceHighest) {
+                            SpringChip(stringResource(R.string.medialibrary_move), false, { moveMenu = selection() }, Modifier.testTag("mediaMove"))
+                            androidx.compose.material3.DropdownMenu(moveMenu != null, { moveMenu = null }, containerColor = K.SurfaceHighest) {
                                 @Composable
                                 fun dest(label: String, bin: Long?) = androidx.compose.material3.DropdownMenuItem(
                                     text = { Text(label, color = K.OnSurface) },
                                     onClick = {
-                                        moveMenu = false; haptics.confirm()
+                                        val targets = moveMenu ?: return@DropdownMenuItem
+                                        moveMenu = null; haptics.confirm()
                                         // a folder can't be moved into itself
-                                        lib.moveToBin(picked.toList() + pickedBins.filter { it != bin }, bin)
-                                        clearPick()
+                                        lib.moveToBin(targets.items + targets.bins.filter { it != bin }, bin)
+                                        deselect(targets)
                                     },
                                     modifier = Modifier.testTag("moveTo:${bin ?: "root"}"),
                                 )
                                 dest(stringResource(R.string.medialibrary_top_level), null)
-                                for (b in lib.bins.sortedBy { it.name.lowercase() }) if (b.id !in pickedBins) dest(binPath(lib.bins, b.id), b.id)
+                                for (b in lib.bins.sortedBy { it.name.lowercase() }) if (b.id !in moveMenu?.bins.orEmpty()) dest(binPath(lib.bins, b.id), b.id)
                             }
                         }
                         val renameTitle = stringResource(R.string.medialibrary_rename)
                         val renameBinTitle = stringResource(R.string.medialibrary_rename_folder)
                         if (picked.size + pickedBins.size == 1) SpringChip(renameTitle, false, {
-                            val m = picked.firstOrNull()?.let { id -> lib.media.firstOrNull { it.id == id } }
-                            val b = pickedBins.firstOrNull()?.let { id -> lib.bins.firstOrNull { it.id == id } }
+                            val target = selection()
+                            val m = target.items.singleOrNull()?.let { id -> lib.media.firstOrNull { it.id == id } }
+                            val b = target.bins.singleOrNull()?.let { id -> lib.bins.firstOrNull { it.id == id } }
                             ask = when {
-                                m != null -> NameAsk(renameTitle, m.name) { lib.rename(m.id, it) }
-                                b != null -> NameAsk(renameBinTitle, b.name) { lib.renameBin(b.id, it) }
+                                m != null -> NameAsk(renameTitle, m.name) { lib.rename(m.id, it); deselect(target) }
+                                b != null -> NameAsk(renameBinTitle, b.name) { lib.renameBin(b.id, it); deselect(target) }
                                 else -> null
                             }
                         }, Modifier.testTag("mediaRename"))
-                        SpringChip(stringResource(R.string.medialibrary_delete), false, { confirmDelete = true }, Modifier.testTag("mediaDelete"))
+                        SpringChip(stringResource(R.string.medialibrary_delete), false, { confirmDelete = selection() }, Modifier.testTag("mediaDelete"))
                     }
                     // the selected clips onto the timeline, in the order they were selected (a Set keeps it)
                     if (picked.isNotEmpty() && pickedBins.isEmpty()) Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 8.dp)) {
-                        PillButton(stringResource(R.string.medialibrary_add_to_timeline, picked.size), {
+                        PillButton(pluralStringResource(R.plurals.medialibrary_add_selected, picked.size, picked.size), {
                             haptics.confirm(); lib.appendToTimeline(picked.toList()); clearPick(); onClose()
-                        }, filled = true, modifier = Modifier.fillMaxWidth().testTag("mediaAdd"))
+                        }, on = true, modifier = Modifier.fillMaxWidth().testTag("mediaAdd"))
                     }
                 } else {
                     Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -236,7 +281,7 @@ fun MediaSheet(
                             modifier = Modifier.testTag("mediaView")) {
                             listView = !listView; AppPrefs.setMediaListView(ctx0, listView)
                         }
-                        BigButton(stringResource(if (lib.busy) R.string.medialibrary_importing else R.string.medialibrary_import), onImport)
+                        BigButton(stringResource(if (lib.busy) R.string.medialibrary_importing else R.string.medialibrary_import), { onImport(folder) }, modifier = Modifier.testTag("mediaImport"))
                     }
                 }
                 if (onOpenText != null && !selecting) ToolTabs(listOf(
@@ -262,13 +307,14 @@ fun MediaSheet(
                         }
                     }
                 }
+                val inFolder = lib.media.filter { it.bin == folder }
                 // videos, pictures or sound only (folders stay: what they hold is found in them)
                 if (lib.media.isNotEmpty()) Row(
                     Modifier.fillMaxWidth().sideScroll().padding(horizontal = 12.dp).padding(bottom = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
                 ) {
                     for (f in MediaKindFilter.entries) {
-                        val n = if (f == MediaKindFilter.ALL) lib.media.size else lib.media.count { it.panelKind == f }
+                        val n = if (f == MediaKindFilter.ALL) inFolder.size else inFolder.count { it.panelKind == f }
                         val label = stringResource(when (f) {
                             MediaKindFilter.ALL -> R.string.medialibrary_filter_all
                             MediaKindFilter.VIDEO -> R.string.medialibrary_filter_video
@@ -279,7 +325,6 @@ fun MediaSheet(
                     }
                 }
                 val bins = lib.bins.filter { it.parent == folder }.sortedBy { it.name.lowercase() }
-                val inFolder = lib.media.filter { it.bin == folder }
                 val media = inFolder.filter { filter == MediaKindFilter.ALL || it.panelKind == filter }
                 if (bins.isEmpty() && media.isEmpty()) {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -294,7 +339,7 @@ fun MediaSheet(
                     }
                 } else if (listView) {
                     MediaTable(
-                        lib, bins, sortMedia(media, sort) { lib.usage(it) }, sort, { sort = it },
+                        lib, bins, sortMedia(media, sort, { m -> se.gendut.klipp.engine.MediaProbe.shownRate(lib.uriOf(m.id), m) }) { lib.usage(it) }, sort, { sort = it },
                         picked, pickedBins,
                         onBin = { b ->
                             val on = b.id in pickedBins
@@ -311,6 +356,7 @@ fun MediaSheet(
                     LazyVerticalGrid(
                         GridCells.Fixed(2),
                         Modifier.fillMaxSize().padding(horizontal = 12.dp).testTag("mediaGrid"),
+                        state = gridState,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
@@ -326,7 +372,7 @@ fun MediaSheet(
                         }
                         items(media, key = { it.id }) { m ->
                             val on = m.id in picked
-                            MediaCard(m, lib.uriOf(m.id), lib.usage(m.id), on, proRes = lib.proRes(m.id),
+                            MediaCard(m, lib.uriOf(m.id), lib.usage(m.id), on, proRes = lib.proRes(m.id), apv = lib.isApv(m.id),
                                 onClick = {
                                     if (selecting) { picked = if (on) picked - m.id else picked + m.id; haptics.tick() } else onOpen(m)
                                 },
@@ -382,19 +428,18 @@ fun MediaSheet(
                 Spacer(Modifier.height(10.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                     FlatTextButton({ close() }) { Text(stringResource(R.string.medialibrary_cancel)) }
-                    FlatTextButton({ val t = text.trim(); if (t.isNotEmpty()) a.done(t); close(); clearPick() }, Modifier.testTag("nameOk")) { Text(stringResource(R.string.medialibrary_ok)) }
+                    FlatTextButton({ val t = text.trim(); if (t.isNotEmpty()) a.done(t); close() }, Modifier.testTag("nameOk")) { Text(stringResource(R.string.medialibrary_ok)) }
                 }
             }
         }
     }
 
-    if (confirmDelete) {
-        val items = picked.toList()
-        val binList = pickedBins.toList()
+    confirmDelete?.let { target ->
+        val (items, binList) = target
         val all = (items + binList.flatMap { lib.mediaInBin(it) }).toSet()
         val used = all.sumOf { lib.usage(it) }
         AlertDialog(
-            onDismissRequest = { confirmDelete = false },
+            onDismissRequest = { confirmDelete = null },
             containerColor = K.SurfaceHigh,
             title = { Text(stringResource(R.string.medialibrary_delete_title), color = K.OnSurface) },
             text = { androidx.compose.foundation.layout.Column {
@@ -413,9 +458,9 @@ fun MediaSheet(
                 MessageHost(inline = true)
             } },
             confirmButton = {
-                FlatTextButton({ haptics.heavy(); lib.delete(items, binList); confirmDelete = false; clearPick() }, Modifier.testTag("deleteOk")) { Text(stringResource(R.string.medialibrary_delete), color = K.Error) }
+                FlatTextButton({ haptics.heavy(); lib.delete(items, binList); confirmDelete = null; deselect(target) }, Modifier.testTag("deleteOk")) { Text(stringResource(R.string.medialibrary_delete), color = K.Error) }
             },
-            dismissButton = { FlatTextButton({ confirmDelete = false }) { Text(stringResource(R.string.medialibrary_cancel)) } },
+            dismissButton = { FlatTextButton({ confirmDelete = null }) { Text(stringResource(R.string.medialibrary_cancel)) } },
         )
     }
 
@@ -475,7 +520,7 @@ private fun FolderCard(b: BinSnap, count: Int, picked: Boolean, onClick: () -> U
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun MediaCard(m: MediaInfo, uri: Uri?, used: Int, picked: Boolean, proRes: se.gendut.klipp.engine.ProRes.Status? = null, onClick: () -> Unit, onLongClick: () -> Unit, order: Int = 0) {
+private fun MediaCard(m: MediaInfo, uri: Uri?, used: Int, picked: Boolean, proRes: se.gendut.klipp.engine.ProRes.Status? = null, apv: Boolean = false, onClick: () -> Unit, onLongClick: () -> Unit, order: Int = 0) {
     val src = remember { MutableInteractionSource() }
     Column(
         Modifier.pressPop(src, 0.93f)
@@ -491,9 +536,9 @@ private fun MediaCard(m: MediaInfo, uri: Uri?, used: Int, picked: Boolean, proRe
     ) {
         Box {
             // (a sound has no picture: a note; a picture has no length: its kind instead)
-            if (m.panelKind == MediaKindFilter.AUDIO) Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).background(K.SurfaceHighest), contentAlignment = Alignment.Center) {
+            if (m.panelKind == MediaKindFilter.AUDIO) Box(Modifier.fillMaxWidth().aspectRatio(1f).background(K.SurfaceHighest), contentAlignment = Alignment.Center) {
                 androidx.compose.material3.Icon(Ic.Note, null, tint = K.OnSurfaceVar, modifier = Modifier.size(32.dp))
-            } else Thumb(uri, Modifier.fillMaxWidth().aspectRatio(16f / 9f))
+            } else Thumb(uri, Modifier.fillMaxWidth().aspectRatio(1f))
             Text(
                 if (m.still) stringResource(R.string.medialibrary_kind_picture) else durText(m.duration), color = Color.White, fontSize = 11.sp, fontFamily = FontFamily.Monospace,
                 modifier = Modifier.align(Alignment.BottomEnd).padding(6.dp).clip(RoundedCornerShape(6.dp)).background(Color(0xAA000000)).padding(horizontal = 6.dp, vertical = 2.dp)
@@ -509,11 +554,12 @@ private fun MediaCard(m: MediaInfo, uri: Uri?, used: Int, picked: Boolean, proRe
             // a ProRes file is converted before it can play (engine/ProRes.kt): its progress, or that it failed
             if (proRes != null && proRes != se.gendut.klipp.engine.ProRes.Status.Ready) {
                 val failed = proRes is se.gendut.klipp.engine.ProRes.Status.Failed
+                // (an APV file on a phone without an APV decoder goes the same way, named APV)
                 Text(
                     when (proRes) {
-                        is se.gendut.klipp.engine.ProRes.Status.Working -> stringResource(R.string.medialibrary_prores_converting, proRes.percent)
-                        is se.gendut.klipp.engine.ProRes.Status.Failed -> stringResource(R.string.medialibrary_prores_failed)
-                        else -> stringResource(R.string.medialibrary_prores_queued)
+                        is se.gendut.klipp.engine.ProRes.Status.Working -> stringResource(if (apv) R.string.medialibrary_apv_converting else R.string.medialibrary_prores_converting, proRes.percent)
+                        is se.gendut.klipp.engine.ProRes.Status.Failed -> stringResource(if (apv) R.string.medialibrary_apv_failed else R.string.medialibrary_prores_failed)
+                        else -> stringResource(if (apv) R.string.medialibrary_apv_queued else R.string.medialibrary_prores_queued)
                     },
                     color = if (failed) K.OnPrimary else Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold,
                     modifier = Modifier.align(Alignment.TopStart).padding(start = if (m.markIn != null || m.markOut != null) 20.dp else 6.dp, top = 6.dp)
@@ -540,7 +586,7 @@ private fun MediaCard(m: MediaInfo, uri: Uri?, used: Int, picked: Boolean, proRe
                 else androidx.compose.material3.Icon(Ic.Check, null, tint = K.OnPrimary, modifier = Modifier.size(18.dp))
             }
         }
-        Text(m.name, color = K.OnSurface, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(10.dp))
+        Text(m.name, color = K.OnSurface, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.MiddleEllipsis, modifier = Modifier.padding(10.dp))
     }
 }
 
@@ -561,9 +607,10 @@ fun controllerLibrary(c: se.gendut.klipp.engine.ProjectController) = object : Me
     override val relinkDoubts get() = c.relinkDoubts
     override fun relinkAnyway(item: Long, uri: Uri) { c.relinkAnyway(item, uri) }
     override fun dropRelinkDoubt(item: Long) { c.dropRelinkDoubt(item) }
-    override val missingFromLibrary get() = c.missingFromLibrary
+    override val missingLibraryKinds get() = c.missingLibraryKinds
     override fun reopenFromLibrary() { c.reopenFromLibrary() }
     override fun proRes(item: Long) = c.proResStatus(item)
+    override fun isApv(item: Long) = c.originalUriOf(item)?.let { se.gendut.klipp.engine.ProRes.isApvSource(it) } == true
 }
 
 /**
@@ -589,7 +636,7 @@ private fun TextEditingFiles(lib: MediaLibrary, onOpen: (MediaInfo) -> Unit) {
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 androidx.compose.material3.Icon(if (m.hasVideo) Ic.Film else Ic.Audio, null, tint = K.OnSurfaceVar, modifier = Modifier.size(20.dp))
-                Text(m.name, color = K.OnSurface, fontSize = 15.sp, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                Text(m.name, color = K.OnSurface, fontSize = 15.sp, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.MiddleEllipsis,
                     modifier = Modifier.weight(1f).padding(horizontal = 12.dp))
                 Text(durText(m.duration), color = K.OnSurfaceVar, fontSize = 12.sp)
             }
@@ -605,14 +652,14 @@ enum class MediaColumn(val width: Int) { NAME(0), KIND(70), LENGTH(64), SIZE(96)
 data class MediaSort(val column: MediaColumn, val ascending: Boolean)
 
 /** [media] in the order of [sort] (the name breaks ties; [usage] = timeline clips using an item). */
-fun sortMedia(media: List<MediaInfo>, sort: MediaSort, usage: (Long) -> Int): List<MediaInfo> {
+fun sortMedia(media: List<MediaInfo>, sort: MediaSort, rate: (MediaInfo) -> Double? = { it.fps }, usage: (Long) -> Int): List<MediaInfo> {
     val byName = compareBy<MediaInfo> { it.name.lowercase() }
     val key: Comparator<MediaInfo> = when (sort.column) {
         MediaColumn.NAME -> byName
         MediaColumn.KIND -> compareBy<MediaInfo> { it.panelKind.ordinal }.then(byName)
         MediaColumn.LENGTH -> compareBy<MediaInfo> { if (it.still) -1.0 else it.duration }.then(byName)
         MediaColumn.SIZE -> compareBy<MediaInfo> { it.width.toLong() * it.height }.then(byName)
-        MediaColumn.FPS -> compareBy<MediaInfo> { if (it.hasVideo && !it.still) it.fps else 0.0 }.then(byName)
+        MediaColumn.FPS -> compareBy<MediaInfo> { if (it.hasVideo && !it.still) rate(it) ?: 0.0 else 0.0 }.then(byName)
         MediaColumn.CODEC -> compareBy<MediaInfo> { (it.codec ?: it.audioCodec ?: "").lowercase() }.then(byName)
         MediaColumn.AUDIO -> compareBy<MediaInfo> { it.sampleRate.toLong() * 100 + it.channels }.then(byName)
         MediaColumn.FORMAT -> compareBy<MediaInfo> { (it.container ?: "").lowercase() }.then(byName)
@@ -727,7 +774,7 @@ private fun MediaTable(
                             androidx.compose.material3.Icon(Ic.Note, null, tint = K.OnSurfaceVar, modifier = Modifier.size(15.dp))
                         } else Thumb(lib.uriOf(m.id), Modifier.fillMaxSize())
                     }
-                    Text(m.name, color = if (m.offline) K.Error else K.OnSurface, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    Text(m.name, color = if (m.offline) K.Error else K.OnSurface, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
                         modifier = Modifier.padding(start = 8.dp))
                 }
                 Row(Modifier.weight(1f).horizontalScroll(side), verticalAlignment = Alignment.CenterVertically) {
@@ -741,7 +788,7 @@ private fun MediaTable(
                     cell(MediaColumn.KIND, when (m.panelKind) { MediaKindFilter.IMAGES -> picture; MediaKindFilter.AUDIO -> sound; else -> video })
                     cell(MediaColumn.LENGTH, if (m.still) "–" else durText(m.duration))
                     cell(MediaColumn.SIZE, if (m.hasVideo && m.width > 0) "${m.width}×${m.height}" else "–")
-                    cell(MediaColumn.FPS, if (isVideo) fpsText(m.fps) else "–")
+                    cell(MediaColumn.FPS, if (isVideo) se.gendut.klipp.engine.MediaProbe.shownRate(lib.uriOf(m.id), m)?.let(::fpsText) ?: "–" else "–")
                     cell(MediaColumn.CODEC, (if (m.hasVideo) m.codec else m.audioCodec)?.substringBefore(" (") ?: "–")
                     cell(MediaColumn.AUDIO, if (m.hasAudio && m.sampleRate > 0) "${"%.1f".format(m.sampleRate / 1000.0)} kHz · ${m.channels} ch" else "–")
                     cell(MediaColumn.FORMAT, m.container?.uppercase() ?: "–")

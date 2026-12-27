@@ -1,5 +1,7 @@
 package se.gendut.klipp.engine
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import android.content.Context
 import android.net.Uri
 import kotlinx.coroutines.currentCoroutineContext
@@ -73,6 +75,10 @@ object ExportSources {
     /** The original a copy stands for; null when [u] is no copy. */
     fun originalOf(u: Uri): Uri? = aliases[u.toString()]
 
+    /** Tests: [copy] as a copy of [original] (null: forgotten). */
+    @androidx.annotation.VisibleForTesting
+    internal fun aliasForTest(copy: Uri, original: Uri?) { if (original == null) aliases.remove(copy.toString()) else aliases[copy.toString()] = original }
+
     fun dir(c: Context): File = File(c.noBackupFilesDir, "export-src")
 
     /** A file of Klipp's own (its private folders): nothing else writes it – not copied. */
@@ -96,6 +102,11 @@ object ExportSources {
     private fun open(c: Context, u: Uri): InputStream? =
         openForTest?.invoke(u) ?: runCatching { c.contentResolver.openInputStream(u) }.getOrNull()
 
+    /** The latest export had no room for its copies: simple mode then offers to read the files in place, as the message says. */
+    var noRoom by androidx.compose.runtime.mutableStateOf(false)
+        private set
+    internal fun setNoRoomForTest(on: Boolean) { noRoom = on }
+
     /**
      * Copies [sources] (the ones that aren't Klipp's own) for one export. [known]: the generations the project was made
      * against – a source whose generation moved (or whose change is still being dealt with) stops the export, as the
@@ -113,7 +124,8 @@ object ExportSources {
         todo.firstOrNull { SourceIds.cheapNow(c, it) == null }?.let { throw Refused(Str.t(R.string.playback_source_unreadable, SourceIds.nameOf(it))) }
         val total = sizes.values.sumOf { it.coerceAtLeast(0) }
         val free = freeForTest?.invoke() ?: runCatching { android.os.StatFs(d.path).availableBytes }.getOrDefault(Long.MAX_VALUE)
-        if (total + MARGIN_BYTES > free) throw Refused(Str.t(R.string.export_sources_no_space, gb(total + MARGIN_BYTES), gb(free)))
+        noRoom = total + MARGIN_BYTES > free
+        if (noRoom) throw Refused(Str.t(R.string.export_sources_no_space, gb(total + MARGIN_BYTES), gb(free)))
         val copies = LinkedHashMap<Uri, Uri>()
         val files = ArrayList<File>()
         var done = 0L
@@ -141,7 +153,10 @@ object ExportSources {
                         else -> throw Refused(Str.t(R.string.export_sources_unstable, SourceIds.nameOf(u)))
                     }
                 }
-                val copy = File(d, "${h!!.take(16)}-${safe(SourceIds.nameOf(u))}")
+                // (one copy per source: two files alike to the byte and by name shared one, and with it the channel layout
+                // chosen for the last of them)
+                val copy = generateSequence(0) { it + 1 }.map { n -> File(d, h!!.take(16) + (if (n == 0) "" else "-$n") + "-" + safe(SourceIds.nameOf(u))) }
+                    .first { f -> aliases[Uri.fromFile(f).toString()].let { it == null || it == u } }
                 if (copy.exists()) part.delete() else if (!part.renameTo(copy)) throw Refused(Str.t(R.string.export_sources_unreadable_copy, SourceIds.nameOf(u)))
                 copy.setLastModified(FIXED_TIME)
                 active += copy.path
@@ -186,7 +201,7 @@ object ExportSources {
         } catch (e: java.io.IOException) {
             to.delete()
             // (no space while copying: said as such)
-            if (e.message?.contains("ENOSPC") == true || e.message?.contains("No space", ignoreCase = true) == true)
+            if (outOfSpace(e))
                 throw Refused(Str.t(R.string.export_sources_no_space_during, SourceIds.nameOf(u)))
             return null
         }
@@ -214,3 +229,7 @@ object ExportSources {
     private fun gb(b: Long) = "%.1f GB".format(java.util.Locale.ROOT, b / 1e9)
     private fun safe(n: String) = n.replace(Regex("[^A-Za-z0-9._-]"), "_").takeLast(60).ifEmpty { "source" }
 }
+
+/** Whether [e] – or what caused it – is a full disk: said in words, not as the system's "write failed: ENOSPC". */
+internal fun outOfSpace(e: Throwable?): Boolean =
+    generateSequence(e) { it.cause }.take(6).any { it.message?.contains("ENOSPC") == true || it.message?.contains("No space", ignoreCase = true) == true }

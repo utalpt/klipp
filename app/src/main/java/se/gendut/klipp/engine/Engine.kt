@@ -322,7 +322,15 @@ data class ClipSnap(
      * file runs forwards), but the keyframes still run backwards in media time ([keysReversed]).
      */
     val reversedFile: Boolean = false,
+    /**
+     * Set when [FrameSnap] moved the in point onto the file's first frame: the in point the timeline has (s). Null: the
+     * in point is the timeline's ([sourceIn]). See [rawSourceIn].
+     */
+    val snappedFrom: Double? = null,
 ) {
+    /** The in point as the timeline has it – before [FrameSnap] moved it: the same for the preview and the export. */
+    val rawSourceIn: Double get() = snappedFrom ?: sourceIn
+
     /**
      * The keyframes' time direction: backwards on a reversed clip, also once it plays its reversed file forwards
      * ([reversedFile]) – the engine keeps the keys in the original media's time, so holds and eases stay put.
@@ -551,13 +559,24 @@ data class CaptionStyle(
     }
 }
 
+/** A media item's frame rate; 0 = not known (or not the snapshot's own: a reversed file, a pre-rendered piece). */
+fun Snapshot.fpsOf(item: Long): Double = media.firstOrNull { it.id == item }?.fps?.takeIf { it.isFinite() } ?: 0.0
+
 /**
  * What is played and exported: disabled clips are removed (they become gaps), as are transitions to or from them.
  * Reversed clips play forward from their reversed files once those are ready ([Reversals.rewrite]); audio clips with
  * rendered effects play their rendered files once those are ready ([AudioRenders.rewrite]).
- * Without disabled or reversed clips it's the same object.
+ * The video clips' edges lie on the project's frames ([FrameEdges]).
+ * Without disabled or reversed clips or edges between frames it's the same object.
  */
 fun Snapshot.playable(): Snapshot {
+    val p = playableClips()
+    val q = p.sequence ?: return p
+    val on = FrameEdges.of(q, p.fps)
+    return if (on === q) p else p.copy(sequence = on)
+}
+
+private fun Snapshot.playableClips(): Snapshot {
     val q = sequence ?: return this
     val anyOff = !(q.video + q.audio).all { t -> t.clips.all { it.enabled } }
     val anyRev = Reversals.any && (q.video + q.audio).any { t -> t.clips.any { it.reverse && it.hold == null } }
@@ -575,6 +594,20 @@ fun Snapshot.playable(): Snapshot {
         )
     }
     return copy(sequence = q.copy(video = q.video.map { it.on(false) }, audio = q.audio.map { it.on(true) }))
+}
+
+/**
+ * The video tracks the picture is made of: a hidden one (eye off) is left out of it (LayerPlanner), so it is left out of
+ * what is decided about the picture too – HDR or SDR, PQ or HLG, 10 bits, stills. A hidden SDR clip turned an export that
+ * keeps HDR into SDR, a hidden PQ clip greyed out Dolby Vision.
+ */
+fun SequenceSnap.seenVideo(): List<TrackSnap> = if (video.all { it.enabled }) video else video.filter { it.enabled }
+
+/** [playable] with only the [seenVideo] tracks: what the picture's colour decisions go by. */
+fun Snapshot.visibleVideo(): Snapshot {
+    val p = playable()
+    val q = p.sequence ?: return p
+    return if (q.video.all { it.enabled }) p else p.copy(sequence = q.copy(video = q.seenVideo()))
 }
 
 data class Snapshot(

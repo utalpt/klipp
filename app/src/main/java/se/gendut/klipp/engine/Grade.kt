@@ -936,11 +936,27 @@ data class ClipGrade(
         stab?.path?.let { stale?.add(it) }
         mblur?.path?.let { stale?.add(it) }
         for (n in nodes) n.win.track?.let { stale?.add(it) }
+        layer?.mask?.keys?.takeIf { k -> k.any { it.tracked } }?.let { stale?.add(it) }
         return copy(
+            layer = layer.withoutTrackedMask(),
             stab = stab?.let { Stabilization(WindowTrack.EMPTY, it.strength, it.mode, it.maxZoom) },
             mblur = mblur?.let { MotionBlur(WindowTrack.EMPTY, it.shutter, null) },
             nodes = nodes.map { n -> if (n.win.track == null) n else n.copy(win = n.win.copy(track = null)) },
         )
+    }
+
+    /** The mask's keyframes that followed something in the old file, gone; the person's own and the mask itself stay. */
+    private fun LayerFx?.withoutTrackedMask(): LayerFx? {
+        val m = this?.mask ?: return this
+        return if (m.keys.none { it.tracked }) this else copy(mask = m.copy(keys = m.keys.filter { !it.tracked }))
+    }
+
+    /** What of this grade was analysed in the clip's file (compared by identity, see [forReplacedSource]). */
+    fun analyses(): List<Any> = buildList {
+        stab?.path?.takeIf { it.size > 0 }?.let { add(it) }
+        mblur?.path?.takeIf { it.size > 0 }?.let { add(it) }
+        for (n in nodes) n.win.track?.let { add(it) }
+        layer?.mask?.keys?.takeIf { k -> k.any { it.tracked } }?.let { add(it) }
     }
 
     /** [forReplacedSource] for what of this grade is in [stale] (an Undo or Redo handing back the old file's analyses). */
@@ -949,8 +965,10 @@ data class ClipGrade(
         val s = stab?.takeIf { it.path in stale }
         val m = mblur?.takeIf { it.path in stale }
         val w = nodes.any { it.win.track?.let { t -> t in stale } == true }
-        if (s == null && m == null && !w) return this
+        val k = layer?.mask?.keys?.let { it.isNotEmpty() && it in stale } == true
+        if (s == null && m == null && !w && !k) return this
         return copy(
+            layer = if (k) layer.withoutTrackedMask() else layer,
             stab = if (s != null) Stabilization(WindowTrack.EMPTY, s.strength, s.mode, s.maxZoom) else stab,
             mblur = if (m != null) MotionBlur(WindowTrack.EMPTY, m.shutter, null) else mblur,
             nodes = nodes.map { n -> if (n.win.track?.let { it in stale } == true) n.copy(win = n.win.copy(track = null)) else n },
@@ -982,7 +1000,7 @@ data class ClipGrade(
      * the sharpening's halo came out as many times wider as the picture is smaller, and the grain weaker. 0 = [src] is
      * the picture itself.
      */
-    fun applyTo(src: android.graphics.Bitmap, keyOf: Int? = null, filmRef: Int = 0): android.graphics.Bitmap {
+    fun applyTo(src: android.graphics.Bitmap, keyOf: Int? = null, filmRef: Int = 0, filmUs: Long = 0L): android.graphics.Bitmap {
         val w = src.width; val h = src.height
         val px = IntArray(w * h)
         src.getPixels(px, 0, w, 0, 0, w, h)
@@ -1023,7 +1041,7 @@ data class ClipGrade(
                 // (blended with the node's output by the node's mix × key, as the GPU's last film pass does)
                 p.film?.let { f ->
                     val before = img
-                    val filmed = FilmFx.applyEncoded(FilmFx.setup(f), img, w, h, 0L, filmRef)
+                    val filmed = FilmFx.applyEncoded(FilmFx.setup(f), img, w, h, filmUs, filmRef)
                     img = if (p.mix >= 0.9999f && keys == null) filmed
                         else FloatArray(filmed.size) { i -> before[i] + (filmed[i] - before[i]) * p.mix * (keys?.get(i / 3) ?: 1f) }
                 }
@@ -1046,19 +1064,35 @@ data class ClipGrade(
     fun effects(clip: Long? = null, main: Boolean = false,
                 /** The short side of the clip's original (the film's sizes in pixels follow it, see [FilmFx.Frame]); 0 = unknown. */
                 filmRef: Int = 0,
-                /** The export in HLG: the nodes' OpenDRT renders Rec.2100 HLG (see [hlgReady]). */
+                /**
+                 * The export in HLG: the last active node's OpenDRT renders Rec.2100 HLG (see [hlgReady]). Only that one –
+                 * an OpenDRT earlier in the chain renders its SDR display picture as in the preview, and the nodes after
+                 * it read that; given HLG it handed them HLG code values in BT.2020 instead (review of 518).
+                 */
                 hlg: Boolean = false,
-                clock: ((Long) -> Double?)? = null): List<androidx.media3.common.Effect> =
-        chain.filter { !it.isNeutral }.flatMapIndexed<GradeNode, androidx.media3.common.Effect> { i, n ->
-            val p = n.params(hlg)
+                wideGrade: Boolean = false,
+                filmSource: VideoHdr.Kind? = null,
+                expandPrint: Boolean = false,
+                clock: ((Long) -> Double?)? = null): List<androidx.media3.common.Effect> {
+        val active = chain.filter { !it.isNeutral }
+        // Match preview once. Later prints receive the previous print, not camera light.
+        val firstPrint = if (expandPrint || (wideGrade && filmSource != null)) active.indexOfFirst { it.film?.effectsOnly == false } else -1
+        return active.flatMapIndexed<GradeNode, androidx.media3.common.Effect> { i, n ->
+            val extendedInput = wideGrade || (expandPrint && firstPrint >= 0 && i > firstPrint)
+            val expandHere = expandPrint && i == firstPrint
+            val p = n.params(hlg && i == active.lastIndex)
             val key = clip?.let { c -> c to n.id }
             // a node with film: its key (window, qualifier) is handed to the film pass, which applies only there
-            val link = if (p.film != null) NodeKeyLink() else null
-            listOf(GradeNodeEffect(p, key, clock, main = main && i == 0, link)) + listOfNotNull(p.film?.let { FilmEffect(it, key, main, filmRef, p.mix, link) })
+            val link = if (p.film != null) NodeKeyLink(keyed = p.win != null || p.qual != null) else null
+            listOf(GradeNodeEffect(p, key, clock, main = main && i == 0, link, extendedInput)) + listOfNotNull(p.film?.let {
+                FilmEffect(it, key, main, filmRef, p.mix, link, extendedInput || expandHere,
+                    if (i == firstPrint) filmSource else null, expandPrint = expandHere)
+            })
         } +
             // stabilization last (the windows are in the source image's coordinates)
             listOfNotNull(stab?.takeIf { clock != null }?.let { StabMatrix(it, clock!!) }) +
             listOfNotNull(mblur?.takeIf { clock != null }?.let { MotionBlurEffect(it, stab, clock!!) })
+    }
 
     /** The node cache point: the last enabled node with cache on (−1 = none). */
     val cachePoint: Int get() = nodes.indexOfLast { it.cache && it.enabled }
@@ -1499,14 +1533,19 @@ object Blur {
 }
 
 object GradeShaders {
+    // Only the film startup fallback needs the film curve in a grade program.
+    fun filmFallback() = fragment(true)
     const val VERTEX = TetraShaders.VERTEX
+    val FRAGMENT = fragment(false)
 
-    const val FRAGMENT = """#version 100
+    private fun fragment(filmFallback: Boolean) = """#version 100
 precision highp float;
 uniform sampler2D uTexSampler;
 uniform sampler2D uCurves;
 uniform sampler2D uHsl;
 uniform float uUseHsl;
+uniform float uWideGrade;
+${if (filmFallback) FilmGl.FILM_RANGE else ""}
 uniform sampler2D uLut;
 uniform vec3 uLift;
 uniform vec3 uGammaExp;
@@ -1549,8 +1588,10 @@ uniform float uPixel;
 varying vec2 vTexSamplingCoord;
 
 vec3 fetchLut(vec3 i) {
-  float tx = mod(i.b, uLutTiles);
-  float ty = floor(i.b / uLutTiles);
+  // (half a tile in: a division that should come out whole may land just under it – the Galaxy S22 Ultra's GPU read the
+  // wrong tile at every row's first, and any LUT or OpenDRT looked like a negative)
+  float ty = floor((i.b + 0.5) / uLutTiles);
+  float tx = i.b - ty * uLutTiles;
   vec2 uv = vec2((tx * uLutSize + i.r + 0.5) / uLutTex.x, (ty * uLutSize + i.g + 0.5) / uLutTex.y);
   return texture2D(uLut, uv).rgb;
 }
@@ -1731,7 +1772,9 @@ vec3 hslCurves(vec3 c) {
     d = d * co + kx * si + vec3(k * kd * (1.0 - co));
     d -= vec3(dot(d, vec3(0.2126, 0.7152, 0.0722)));
   }
-  return clamp(vec3(y + lum * y) + d * gain, 0.0, 1.0);
+  // Only table coordinates need bounding. Retain signed, extended RGB for the next node.
+  vec3 adjusted = vec3(y + lum * y) + d * gain;
+  return uWideGrade > 0.5 ? adjusted : clamp(adjusted, 0.0, 1.0);
 }
 
 void main() {
@@ -1763,10 +1806,25 @@ void main() {
   }
   if (uUseHsl > 0.5) c = hslCurves(c);
   if (uUseLut > 0.5) {
-    c = mix(c, clamp(lut3(c), 0.0, 1.0), uLutMix);
+    // A creative SDR LUT has no samples above white. Evaluate its look on a
+    // common RGB scale, then restore that scale and any out-of-gamut undershoot.
+    // Within [0,1] the lookup is unchanged. An identity cube remains neutral.
+    if (uWideGrade > 0.5) {
+${if (filmFallback) """
+      vec3 mapped = clamp(lut3(filmBase(c)), 0.0, 1.0);
+      c = mix(c, filmResult(c, mapped), uLutMix);
+""" else """
+      float peak = max(1.0, max(c.r, max(c.g, c.b)));
+      vec3 base = max(c, vec3(0.0)) / peak;
+      vec3 mapped = clamp(lut3(base), 0.0, 1.0);
+      c += (mapped - base) * (peak * uLutMix);
+"""}
+    } else {
+      c = mix(c, clamp(lut3(c), 0.0, 1.0), uLutMix);
+    }
   }
   float k = keyOf(src.rgb);
-  gl_FragColor = uKeyOut > 0.5 ? vec4(k, k, k, 1.0) : vec4(mix(src.rgb, c, uMix * k), src.a);
+  gl_FragColor = uKeyOut > 0.5 ? vec4(k, k, k, 1.0) : vec4(mix(${if (filmFallback) "filmDry(src.rgb, uMix * k)" else "src.rgb"}, c, uMix * k), src.a);
 }
 """
 }
@@ -1814,8 +1872,9 @@ object LiveGrades {
         g.chain.filter { !it.isNeutral }.flatMap { n -> n.film?.let { f -> listOf(n.id, FILM_KEY, if (f.effectsOnly) 1 else 0) } ?: listOf(n.id) } +
             (g.stab?.let { listOf(STAB_KEY, it.hashCode()) } ?: emptyList()) +
             (g.mblur?.let { listOf(BLUR_KEY, it.hashCode()) } ?: emptyList()) +
-            // key/mask (values live) and the blend mode (a compositor setting)
-            (g.layer?.let { l -> listOf(LAYER_KEY, if (l.hasAlpha) 1 else 0, l.blend.ordinal, if (l.mask?.animated == true || l.crop?.animated == true) 1 else 0) } ?: emptyList())
+            // key/mask (values live) and the blend mode (a compositor setting); the key has a pass of its own: green screen
+            // put on a clip with a mask already was never drawn
+            (g.layer?.let { l -> listOf(LAYER_KEY, if (l.hasAlpha) 1 else 0, if (l.key != null) 1 else 0, l.blend.ordinal, if (l.mask?.animated == true || l.crop?.animated == true) 1 else 0) } ?: emptyList())
 
     private const val STAB_KEY = -2
     private const val BLUR_KEY = -5
@@ -1830,7 +1889,7 @@ object LiveGrades {
  * have. The color pass draws the key into a texture here every frame; the film pass right after it (same chain, same
  * GL thread) blends by mix × key. Per GL context – two players never share textures. No key this frame: null.
  */
-class NodeKeyLink {
+class NodeKeyLink(/** The node has a window or a qualifier as the chain is made. */ val keyed: Boolean = false) {
     private class Target(val tex: Int, val fbo: Int, val w: Int, val h: Int) { var valid = false }
     private val byContext = java.util.concurrent.ConcurrentHashMap<Long, Target>()
     private fun ctx(): Long = android.opengl.EGL14.eglGetCurrentContext().nativeHandle
@@ -1873,11 +1932,13 @@ class GradeNodeEffect(
     val main: Boolean = false,
     /** The node has film: its key is drawn here for the film pass (see [NodeKeyLink]). */
     val link: NodeKeyLink? = null,
+    val wideGrade: Boolean = false,
+    private val filmFallback: Int = 0,
 ) : GlEffect {
-    override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram = Program(p, live, clock, useHdr, main, link)
+    override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram = Program(p, live, clock, useHdr, main, link, wideGrade, filmFallback)
 
     private class Program(private val initial: GradeNode.Params, private val live: Pair<Long, Int>?, private val clock: ((Long) -> Double?)?, useHdr: Boolean, private val main: Boolean = false,
-                          private val link: NodeKeyLink? = null) : BaseGlShaderProgram(useHdr, 1) {
+                          private val link: NodeKeyLink? = null, wideGrade: Boolean, filmFallback: Int) : BaseGlShaderProgram(useHdr, 1) {
         private val program: GlProgram
         private val curveTex: Int
         private val lutTex: Int
@@ -1900,7 +1961,10 @@ class GradeNodeEffect(
             val ids2 = IntArray(1)
             val ids3 = IntArray(1)
             try {
-                pg = GlProgram(GradeShaders.VERTEX, GradeShaders.FRAGMENT)
+                val source = if (filmFallback > 1) GradeShaders.filmFallback() else GradeShaders.FRAGMENT
+                pg = GlProgram(GradeShaders.VERTEX, source)
+                if (filmFallback > 1) pg.setIntUniform("uWideFilm", filmFallback)
+                pg.setFloatUniform("uWideGrade", if (wideGrade) 1f else 0f)
                 program = pg
                 program.setBufferAttribute("aFramePosition", GlUtil.getNormalizedCoordinateBounds(), GlUtil.HOMOGENEOUS_COORDINATE_VECTOR_SIZE)
                 GLES20.glGenTextures(1, ids, 0)

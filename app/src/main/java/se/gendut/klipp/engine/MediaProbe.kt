@@ -79,7 +79,7 @@ object MediaProbe {
 
     private fun read(context: Context, uri: Uri): Info? =
         runCatching {
-            val ex = MediaExtractorCompat(androidx.media3.extractor.DefaultExtractorsFactory(), androidx.media3.datasource.DefaultDataSource.Factory(context))
+            val ex = MediaExtractorCompat(se.gendut.klipp.engine.PlayerExtractors.factory(), androidx.media3.datasource.DefaultDataSource.Factory(context))
             try {
                 ex.setDataSource(uri, 0)
                 var dur = 0L
@@ -181,6 +181,15 @@ object MediaProbe {
 
     /** A clip's frame rate: measured from its file when probed, else [engine]'s. */
     fun frameRate(uri: Uri?, engine: Double): Double = cached(uri)?.fps?.takeIf { it > 0.0 } ?: engine
+
+    /**
+     * The rate to show and to judge a file by: measured when probed, else the engine's – but not one no camera has. The
+     * engine takes the shortest step between a file's frames in the order they are stored; in files with B-frames from
+     * Android's own writer that is 9 ticks of 90,000: 10,000 fps in the media list, and a proxy for every 1080p clip.
+     */
+    fun shownRate(uri: Uri?, m: MediaInfo): Double? = plausible(frameRate(uri, m.fps))
+
+    fun plausible(fps: Double): Double? = fps.takeIf { it > 0.0 && it <= 1000.0 }
 
     /**
      * The rate a source's frames are stepped, shown and marked at – the source monitor and the marks it stores

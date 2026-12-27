@@ -334,11 +334,20 @@ internal object SideFile {
 
     fun bakOf(f: java.io.File) = java.io.File(f.path + ".bak")
 
-    private fun parse(f: java.io.File): org.json.JSONObject? = if (!f.isFile) null else runCatching { org.json.JSONObject(f.readText()) }.getOrNull()
+    /**
+     * [f]'s JSON; null when it isn't there or isn't whole. A file that couldn't be read (an I/O error) throws: it is not
+     * a damaged one – taken as one, the backup was read and the project went back a save.
+     */
+    private fun parse(f: java.io.File): org.json.JSONObject? {
+        if (!f.isFile) return null
+        val text = f.readText()
+        return try { org.json.JSONObject(text) } catch (e: org.json.JSONException) { null }
+    }
 
-    /** Whether [f] holds a whole side file. */
-    fun whole(f: java.io.File) = parse(f) != null
+    /** Whether [f] holds a whole side file (false also when it can't be read). */
+    fun whole(f: java.io.File) = runCatching { parse(f) }.getOrNull() != null
 
+    /** Throws when a file that is there can't be read (see [parse]): nothing is chosen from a guess. */
     fun read(f: java.io.File): Pair<org.json.JSONObject, Read> {
         val bak = bakOf(f)
         if (!f.exists() && !bak.exists()) return org.json.JSONObject() to Read.ABSENT
@@ -474,10 +483,10 @@ object MediaRefs {
     /**
      * Every saved project's side files under [projectDir] – theirs, their backups, their versions' and rescued ones.
      * What a project uses is its `media[].uri`: a new field that names media files must be counted here too (see
-     * [foldersLeftTo]).
+     * [foldersLeftTo]). [take]: which of the side files (all of them, unless a caller asks for some projects' only).
      */
-    internal fun collect(projectDir: java.io.File, io: PairIo = DiskPairIo): Inventory {
-        val (texts, unreadable) = readAll(projectDir, 3, ::isSideFile, io)
+    internal fun collect(projectDir: java.io.File, io: PairIo = DiskPairIo, take: (java.io.File) -> Boolean = ::isSideFile): Inventory {
+        val (texts, unreadable) = readAll(projectDir, 3, take, io)
         val uris = HashSet<String>()
         val damaged = ArrayList<String>()
         for ((_, text) in texts) {
@@ -538,3 +547,8 @@ internal object SavePacing {
      */
     fun delayMs(now: Long, firstPending: Long): Long = minOf(QUIET_MS, (firstPending + MAX_WAIT_MS - now).coerceAtLeast(0L))
 }
+
+internal fun SequenceSnap.thumbnailClip(): ClipSnap? = video.asSequence().filter { it.enabled }
+    .firstNotNullOfOrNull { track ->
+        track.clips.filter { it.enabled && it.item > 0 && it.text == null }.minByOrNull { it.start }
+    }

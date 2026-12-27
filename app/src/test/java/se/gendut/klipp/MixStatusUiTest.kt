@@ -89,6 +89,18 @@ class MixStatusUiTest {
         } finally { gate.countDown(); p.release() }
     }
 
+    @Test fun filmPreparationIsShownBeforeEncoding() {
+        rule.mainClock.autoAdvance = false
+        var film: Int? by androidx.compose.runtime.mutableStateOf(50)
+        rule.setContent { KlippTheme { ExportOverlay(0, film = film) } }
+        rule.mainClock.advanceTimeBy(500)
+        // (Klipp Lab's export screen: the stage in its own line, the percentage large in the ring)
+        rule.onNodeWithTag("exportMixing", useUnmergedTree = true).assertTextEquals("Förbereder filmeffekter · 50 %")
+        film = null
+        rule.mainClock.advanceTimeBy(500)
+        rule.onNodeWithTag("exportProgress", useUnmergedTree = true).assertTextEquals("0")
+    }
+
     @Test fun theExportSaysTheSoundBeingMixedFirst() {
         // (the progress line's wave moves for ever: the clock is stepped by hand)
         rule.mainClock.autoAdvance = false

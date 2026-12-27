@@ -185,24 +185,28 @@ object ChannelLayouts {
 
     private fun probeNow(c: Context, uri: Uri, stream: Int, count: Int): ChannelLayout? {
         val ex = AudioExtractor.open(c, uri)
-        var codec: MediaCodec? = null
+        var codec: MediaDecoder? = null
         try {
             val tracks = (0 until ex.trackCount).filter { ex.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true }
+            // (streams numbered by another extractor that lists more of them – AudioStreams.probe: this one's stream k may be
+            // another stream; nothing learned rather than another stream's layout)
+            if (AudioStreams.cached(uri)?.size?.let { it != tracks.size } == true) return null
             val track = tracks.getOrNull(stream) ?: return null
             val fmt = ex.getTrackFormat(track)
             if (fmt.containsKey(MediaFormat.KEY_CHANNEL_MASK)) fromMask(fmt.getInteger(MediaFormat.KEY_CHANNEL_MASK), count)?.let { return it }
             ex.selectTrack(track)
             if (android.os.Build.VERSION.SDK_INT >= 32) fmt.setInteger(MediaFormat.KEY_MAX_OUTPUT_CHANNEL_COUNT, count.coerceIn(1, 8))
-            val dec = MediaCodec.createDecoderByType(fmt.getString(MediaFormat.KEY_MIME)!!).also { codec = it }
+            val dec = MediaDecoder.audio(fmt.getString(MediaFormat.KEY_MIME)!!).also { codec = it }
             dec.configure(fmt, null, null, 0)
             dec.start()
+            val feed = CodecInput(dec)
             val info = MediaCodec.BufferInfo()
             repeat(400) {
                 val i = dec.dequeueInputBuffer(10_000)
                 if (i >= 0) {
-                    val n = ex.readSampleData(dec.getInputBuffer(i)!!, 0)
+                    val n = ex.readSampleData(feed.buffer(i), 0)
                     if (n < 0) dec.queueInputBuffer(i, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                    else { dec.queueInputBuffer(i, 0, n, ex.sampleTime, 0); ex.advance() }
+                    else { feed.queue(i, n, ex.sampleTime, 0); ex.advance() }
                 }
                 val o = dec.dequeueOutputBuffer(info, 10_000)
                 if (o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED || o >= 0) {

@@ -2,6 +2,16 @@
 <resources>
     <string name="help_tap_to_close">Tryck för att stänga</string>
     <string name="help_loop">När filmen är slut börjar uppspelningen om från början. Knappen lyser medan den är på.</string>
+    <string name="help_prev_frame">Stannar och går en bildruta bakåt.</string>
+    <string name="help_next_frame">Stannar och går en bildruta framåt.</string>
+    <string name="help_prev_edit">Går bakåt till närmaste ställe där ett klipp börjar eller slutar.</string>
+    <string name="help_next_edit">Går framåt till nästa ställe där ett klipp börjar eller slutar.</string>
+    <string name="help_view_transcript">Filmen som text: det som sägs på tidslinjen. Ord du stryker klipps bort ur filmen.</string>
+    <string name="help_mode_magnet">När du drar fastnar klipp, kanter och spelhuvud i varandra, i markörer och i skarvar. Stäng av för att placera fritt.</string>
+    <string name="help_mode_link">Ett klipp och dess eget ljud markeras, flyttas och klipps tillsammans. Stäng av för att flytta eller trimma bara det ena.</string>
+    <string name="help_marker_add">Sätter en markör där spelhuvudet står – ett ställe att hitta tillbaka till och fästa mot. Står du på en markör tas den bort.</string>
+    <string name="help_undo">Tar tillbaka den senaste ändringen. Ett tryck med två fingrar på tidslinjen gör samma sak.</string>
+    <string name="help_redo">Gör om ändringen du ångrade.</string>
     <!-- color page: the tools -->
     <string name="help_editor_hjul">Färghjulen. Primärer: Lift för de mörka partierna, Gamma för mellantonerna, Gain för de ljusa och Offset för alla toner på en gång. Log: skuggor, mellantoner och högdagrar med gränser du ställer själv – gjort för log-material.</string>
     <string name="help_editor_kurvor">Kurvor för ljushet och för rött, grönt och blått, och nyans- och mättnadskurvorna (som Nyans mot mättnad) för att ändra ett enskilt färgområde. Pipetten hittar en färg ur bilden på kurvan.</string>
@@ -62,7 +72,7 @@
     <string name="help_film_grain_blur">Mjukar upp kornet, i pixlar. Lägre ger skarpare korn, högre jämnare.</string>
     <string name="help_film_grain_amount">Gör kornet starkare eller svagare. 1× är filmens eget korn; 0 stänger av det.</string>
     <string name="help_film_clouds">Lägger till korn som mjuka färgmoln på 10–25 µm, som färgämnesmolnen i färgfilm. 0 är av.</string>
-    <string name="help_film_grain_color">Hur färgat kornet är. 100 %: varje färglager har eget korn; 0 %: bara ljushetskorn.</string>
+    <string name="help_film_grain_color" formatted="false">Hur färgat kornet är. 100 %: varje färglager har eget korn; 0 %: bara ljushetskorn.</string>
     <string name="help_film_print">Hur mycket ljus papperet får i förstoringsapparaten: mer gör kopian mörkare, mindre gör den ljusare.</string>
     <string name="help_film_y">Förstoringsapparatens gula filter, i CC-enheter: flyttar kopians färg mellan gult och blått, som när man färgbalanserar en kopia i mörkrummet.</string>
     <string name="help_film_m">Förstoringsapparatens magentafilter, i CC-enheter: flyttar kopians färg mellan magenta och grönt.</string>
@@ -94,7 +104,7 @@
     <string name="help_prop_tab_motion">Var klippet ligger: position, storlek och vridning, och Följ ansikte eller Följ person för att hålla någon i bild.</string>
     <string name="help_prop_tab_crop">Skär bort klippets kanter, eller beskär det till ett format som 9:16 eller 1:1.</string>
     <string name="help_prop_tab_blend">Hur klippet ligger över spåren under: dess opacitet och blandning.</string>
-    <string name="help_prop_tab_key">Tar bort en grön eller blå bakgrund (grön skärm) så att spåren under syns igenom.</string>
+    <string name="help_prop_tab_key">Tar bort en enfärgad bakgrund – en grön eller blå skärm, eller en färg du väljer själv – så att spåren under syns igenom.</string>
     <string name="help_prop_tab_mask">Visar bara en del av klippet, inuti en ellips eller rektangel. Masken kan spåra ett föremål genom klippet.</string>
     <string name="help_prop_tab_stab">Stabiliserar skakig handhållen film. Bilden förstoras lite så att kanterna inte syns; Stativ håller kameran helt still.</string>
     <string name="help_prop_tab_mblur">Smetar ut varje del av bilden längs sin egen rörelse, som en filmkameras slutare gör. Klippets rörelse analyseras först.</string>
@@ -110,12 +120,12 @@
     <string name="help_y">Flyttar klippet upp eller ner, i pixlar av projektets bild. Du kan också dra det i bilden.</string>
     <string name="help_scale">Gör klippet större eller mindre (0–400 %). Att nypa i bilden gör samma sak.</string>
     <string name="help_rotation">Vrider klippet kring sin mitt (±180°). Att vrida med två fingrar i bilden gör samma sak.</string>
-    <string name="help_opacity">Hur genomskinligt klippet är: 100 % är heltäckande och 0 % är osynligt. Det som ligger på spåren under syns igenom.</string>
+    <string name="help_opacity" formatted="false">Hur genomskinligt klippet är: 100 % är heltäckande och 0 % är osynligt. Det som ligger på spåren under syns igenom.</string>
     <string name="help_volume">Klippets egen volym, i dB (−40 till +15). Spårens volym ställs i mixern.</string>
     <string name="help_level">Det markerade klippets volym i dB, som hörs medan du drar; för ett videoklipp ställer den dess ljud. Med nyckelbilder för volymen ställer den nyckelbilden vid spelhuvudet.</string>
     <string name="help_key_tol">Hur långt från nyckelfärgen en färg får ligga och ändå tas bort. Höj tills bakgrunden är borta, men inte in i motivet.</string>
     <string name="help_key_soft">Mjukar upp kanten mellan det som behålls och det som tas bort – för hår och rörelseoskärpa.</string>
-    <string name="help_key_spill">Tar bort det gröna eller blå skimmer som skärmen kastar på motivet.</string>
+    <string name="help_key_spill">Tar bort det skimmer av nyckelfärgen som bakgrunden kastar på motivet.</string>
     <string name="help_crop_l">Skär bort en del av klippet från vänsterkanten.</string>
     <string name="help_crop_r">Skär bort en del av klippet från högerkanten.</string>
     <string name="help_crop_t">Skär bort en del av klippet från överkanten.</string>
@@ -145,11 +155,13 @@
     <string name="help_sh_spread">Gör skuggan tjockare än bokstäverna, innan den mjukas upp.</string>
     <!-- captions -->
     <string name="help_cap_tab_styles">Färdiga stilar för undertexterna. En stil ändrar bara utseendet, och ditt eget utseende sparas under Egen.</string>
-    <string name="help_cap_tab_look">Undertexternas typsnitt, storlek, färg, kontur och bakgrund, för hela undertextspåret.</string>
-    <string name="help_cap_tab_place">Var undertexterna ligger – överst, i mitten, under mitten eller nederst – och deras justering, avstånd från kanten och radbredd.</string>
+    <string name="help_cap_tab_text">Undertexternas typsnitt – alla typsnitt och dina egna importerade bakom Alla – och deras storlek, för hela undertextspåret.</string>
+    <string name="help_cap_tab_color">Färgen på texten, på konturen runt bokstäverna (med dess tjocklek) och plattan bakom texten. Plustecknet öppnar valfri färg.</string>
+    <string name="help_cap_tab_place">Var undertexterna ligger – uppe, i mitten, under mitten eller nere – och deras justering, radbredd och avstånd från kanten. Undertexten vid spelhuvudet kan också dras i bilden, och handtagen på dess sidor ställer radbredden.</string>
     <string name="help_cap_tab_words">Markerar ordet som sägs med en egen färg och ställer hur många ord som visas åt gången. Kräver ordtider från talet.</string>
     <string name="help_caps_part_existing">Undertexterna som redan finns i projektet, rad för rad.</string>
-    <string name="help_caps_part_write">Skriv undertexter själv: varje rad läggs in vid spelhuvudet och nästa följer efter. Här kan du också importera en SRT- eller VTT-fil.</string>
+    <string name="help_caps_part_write">Skriv undertexter själv: varje rad läggs in vid spelhuvudet och nästa följer efter.</string>
+    <string name="help_caps_part_file">Importera undertexter från en SRT- eller VTT-fil, eller spara ett undertextspår som SRT-fil.</string>
     <string name="help_caps_part_speech">Gör undertexter av talet i klippen, transkriberat i telefonen. Välj det talade språket för bäst resultat.</string>
     <string name="help_caps_part_style">Hur undertexterna ser ut och var de ligger, för hela undertextspåret.</string>
     <string name="help_cap_size">Undertexternas textstorlek i pixlar (16–160), för varje rad på undertextspåret.</string>
@@ -162,6 +174,8 @@
     <string name="help_cap_redigera">Skriv den markerade undertextens text. Spelhuvudet flyttas in i den, så att du ser den i bilden.</string>
     <string name="help_cap_dela">Delar undertexten i två vid spelhuvudet (spelhuvudet måste stå inne i den).</string>
     <string name="help_cap_ny">Lägger till en ny undertext vid spelhuvudet och öppnar den för skrivning.</string>
+    <string name="help_cap_delete">Tar bort undertexten. De andra ligger kvar där de är.</string>
+    <string name="help_transition_remove">Tar bort övergången. Klippen är kvar som de är, med en vanlig skarv emellan.</string>
     <string name="help_safe_zone_alpha">Hur tydligt de säkra zonerna syns över bilden. De är bara en hjälp i förhandsvisningen, aldrig i exporten.</string>
     <!-- audio -->
     <string name="help_audio_tab_mixer">Reglage för varje ljudspårs volym och för hela mixen. Ett klipps egen volym ställs på klippet.</string>
@@ -209,7 +223,7 @@
     <string name="help_sync_audio">Ställer upp de markerade klippen efter deras ljud – till exempel en kamera och en separat inspelare. Den lägsta videon ligger kvar.</string>
     <!-- media, sounds and speech -->
     <string name="help_media_tab_1">Redigera med text: en fil transkriberas en gång, sedan markerar du meningarna du vill ha och de hamnar på tidslinjen vid spelhuvudet.</string>
-    <string name="help_sfx_tab_0">Paket med ljudeffekter, alla fria att använda i vilken film som helst utan namnangivelse. Dina egna ljudfiler importeras i Media.</string>
+    <string name="help_sfx_tab_0">Paket med ljudeffekter. Klipps egna är fria att använda i vilken film som helst utan namnangivelse, och du kan importera egna som ZIP eller ljudfiler. De finns i alla projekt.</string>
     <string name="help_sfx_tab_1">Skriv vad rösten ska säga, så läses det upp som ett ljudklipp.</string>
     <string name="help_speech_lang">Språket som talas i klippen. Svenska och engelska har egna talmodeller; med automatiskt val avgör modellen själv.</string>
     <!-- export -->
@@ -277,4 +291,60 @@
     <string name="guide_tip3">Kopiera grade på ett klipp och Klistra in grade på de andra: klipp från samma inspelning behöver oftast samma grund.</string>
     <string name="help_videopicker_files">Öppnar telefonens filapp, för det som listan inte visar: filer på minneskort, i molnet eller i andra mappar.</string>
     <string name="help_raw_quick">Snabbt först: en framkallning i halv storlek kommer in direkt att redigera med, och full storlek ersätter den i bakgrunden. Full storlek direkt tar längre tid innan klippet finns.</string>
+    <string name="help_q_hue_range">De valda nyanserna på färgstapeln. Dra fönstret för att flytta det och dess kanter för att göra det bredare eller smalare; dubbeltryck väljer alla nyanser. Pipetten ställer det från bilden.</string>
+    <string name="help_q_sat_range">Den mättnad som väljs, från den blekaste till den starkaste färgen. Dra en kant, eller hela området från mitten; dubbeltryck väljer allt.</string>
+    <string name="help_q_lum_range">De toner som väljs, från den mörkaste till den ljusaste. Dra en kant, eller hela området från mitten; dubbeltryck väljer allt.</string>
+    <string name="help_play">Spelar filmen från spelhuvudet, eller pausar den. Vid filmens slut börjar den om från början.</string>
+    <string name="help_timecode">Var spelhuvudet står, med filmens längd under. Tryck för att skriva en tid att gå till.</string>
+    <string name="help_projects_open">Dina projekt: öppna ett annat, börja ett nytt, eller kopiera, byt namn och ta bort.</string>
+    <string name="help_export_btn">Gör en videofil av filmen. Först väljer du storlek, kvalitet och format.</string>
+    <string name="help_mode_edit">Tidslinjen: klipp, flytta och sätt ihop klippen, med titlar, undertexter och ljud.</string>
+    <string name="help_mode_color">Färgerna i det markerade videoklippet, annars i det vid spelhuvudet: exponering, hjul, kurvor, LUT:ar och filmlooker.</string>
+    <string name="help_mode_audio">Filmens ljud: nivån på varje spår, effekter och hur starkt hela filmen låter.</string>
+    <string name="help_app_settings">Klipps egna inställningar, samma för alla dina projekt.</string>
+    <string name="help_tool_menu">Vad ett finger gör på klippen: flytta dem, trimma dem på olika sätt eller klippa. I menyn står varje verktyg med namn.</string>
+    <string name="help_modes_menu">Mer för tidslinjen: hur den visas och beter sig, och projektets inställningar.</string>
+    <string name="help_ctx_more">Mer du kan göra med det här klippet.</string>
+    <string name="help_dock_back">Tillbaka till klippets andra verktyg. Det du har ändrat finns kvar.</string>
+    <string name="help_ctx_freeze">Håller bilden vid spelhuvudet stilla så länge du väljer. Sedan fortsätter klippet.</string>
+    <string name="help_ctx_reverse">Spelar klippet baklänges, ljudet också. Tryck igen för att spela det framlänges.</string>
+    <string name="help_track_eye">Döljer spåret eller visar det igen. Ett dolt spår kommer inte med i den exporterade filmen.</string>
+    <string name="help_track_mute">Tystar spåret eller slår på ljudet igen. Ett tystat spår hörs inte i den exporterade filmen.</string>
+    <string name="help_add_track">Lägger till ett tomt spår: videospår hamnar överst i bilden, ljudspår under de andra.</string>
+    <string name="help_add_node">Lägger till ett steg i klippets färger. Varje steg utgår från bilden som steget före gjorde.</string>
+    <string name="help_color_more">Mer för färgerna: sparade stillbilder, kopiera en färgsättning och en look för hela tidslinjen.</string>
+    <string name="help_color_fullscreen">Visar bilden så stor som skärmen tillåter.</string>
+    <string name="help_color_compare">Delar bilden: dina färger på ena sidan, klippet utan dem på den andra. Dra i linjen för att flytta den.</string>
+    <string name="help_scopes">Visar bildens nivåer som ett diagram, så att du ser vad som är för mörkt, för ljust eller färgstickigt.</string>
+    <string name="help_wheels_primary">Lift, Gamma och Gain: ett hjul var för bildens mörka, mellersta och ljusa delar.</string>
+    <string name="help_wheels_log">Hjul som håller sig närmare skuggor, mellantoner och högdagrar. Du ställer var den ena slutar och nästa börjar.</string>
+    <string name="help_wheels_copy">Kopierar klippets färger. På ett annat klipp klistrar knappen in dem.</string>
+    <string name="help_tool_reset">Nollställer det här verktyget. Ångra tar tillbaka dina ändringar.</string>
+    <string name="help_range_lift">Bildens mörka delar. Dra i hjulet för att färga dem; reglaget gör dem mörkare eller ljusare.</string>
+    <string name="help_range_gamma">Mellantonerna, till exempel ansikten. Dra i hjulet för att färga dem; reglaget gör dem mörkare eller ljusare.</string>
+    <string name="help_range_gain">Bildens ljusa delar. Dra i hjulet för att färga dem; reglaget gör dem mörkare eller ljusare.</string>
+    <string name="help_range_offset">Hela bilden på en gång, mörkt och ljust lika mycket.</string>
+    <string name="help_range_log_shadow">Bara skuggorna, upp till den låga gränsen.</string>
+    <string name="help_range_log_mid">Bara tonerna mellan den låga och den höga gränsen.</string>
+    <string name="help_range_log_high">Bara högdagrarna, från den höga gränsen och uppåt.</string>
+    <string name="help_curve_ch">Vilken kurva du ritar: Y är ljusheten, R, G och B är rött, grönt och blått var för sig.</string>
+    <string name="help_curve_custom">Din egen kurva för ljusheten och för rött, grönt och blått. Mörka toner är till vänster, ljusa till höger.</string>
+    <string name="help_curve_hh">Ändrar en färg till en annan: välj en nyans längs linjen och dra den uppåt eller nedåt.</string>
+    <string name="help_curve_hs">Gör en färg starkare eller blekare och lämnar de andra.</string>
+    <string name="help_curve_hl">Gör en färg ljusare eller mörkare och lämnar de andra.</string>
+    <string name="help_curve_ls">Hur starka färgerna är i mörka och i ljusa delar av bilden.</string>
+    <string name="help_curve_ss">Gör bleka färger starkare utan att röra dem som redan är starka, eller tvärtom.</string>
+    <string name="help_curve_sl">Gör starka färger ljusare eller mörkare och lämnar de bleka.</string>
+    <string name="help_qual_on">Nodens färger ändrar bara den valda färgen i bilden.</string>
+    <string name="help_show_key">Visar valet som en mask: vitt ändras, svart ändras inte och grått är däremellan. Bara för dig att se – det exporteras inte.</string>
+    <string name="help_invert">Vänder på valet: allt utom det du valde ändras.</string>
+    <string name="help_qual_pick">Tryck på en färg i bilden för att välja den.</string>
+    <string name="help_win_shape">En del av bilden som nodens färger verkar i: en cirkel eller en rektangel.</string>
+    <string name="help_win_effect">Gör det i fönstret suddigt eller pixligt, till exempel för att dölja ett ansikte eller en skylt.</string>
+    <string name="help_win_tracking">Låter fönstret följa det som det ligger på genom klippet.</string>
+    <string name="help_win_pick">Fönstrets form. Dra den i bilden för att flytta den, och i handtagen för att ändra storleken.</string>
+    <string name="help_win_vignette">Gör bildens kanter mjukt mörkare, så att blicken stannar i mitten.</string>
+    <string name="help_win_track">Följer det som är i fönstret genom klippet, åt båda håll från spelhuvudet.</string>
+    <string name="help_film_switch">Slår på eller av filmlooken i den valda noden.</string>
+    <string name="timecode_help_title">Tid</string>
 </resources>

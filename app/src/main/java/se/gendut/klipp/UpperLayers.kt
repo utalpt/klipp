@@ -1,5 +1,6 @@
 package se.gendut.klipp
 
+import se.gendut.klipp.engine.fpsOf
 import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.annotation.OptIn
 import androidx.compose.foundation.Canvas
@@ -74,9 +75,30 @@ fun UpperLayers(
      * upper layers are left out and the monitor says so.
      */
     stackOnlyRendered: Boolean = false,
+    playback: se.gendut.klipp.engine.ProgramPlayback? = null,
 ) {
-    val planned = rememberPreviewPlanAndWait(controller, state, gradeOf, gradesKey, stackOnlyRendered)
-    val plan = planned.first ?: return
+    // which player shows a clip: as the main player's composition was planned; how it looks: the newest grades
+    val planGrades = playback?.planGrades
+    val planned = rememberPreviewPlanAndWait(controller, state, if (planGrades != null) planGrades::get else gradeOf, planGrades ?: gradesKey, stackOnlyRendered)
+    // the main player's own plan when there is one: the very plan it plays (StackCover's choices made once, for both)
+    val shown = playback?.shownPlan
+    val shownHere = remember(shown, stackOnlyRendered) { if (shown != null && stackOnlyRendered && shown.layers.size > 1) shown.copy(layers = listOf(shown.layers.last())) else shown }
+    val plan = (shownHere ?: planned.first) ?: return
+    val repeated = remember(plan) { se.gendut.klipp.engine.Occlusion.repeatedIds(plan.layers) }
+    val covered = remember(controller, plan) {
+        CoveredCuts(plan) { item ->
+            controller.uriOf(item)?.let { !se.gendut.klipp.engine.Stills.isStillFile(it) } == true
+        }
+    }
+    if (playback != null && state.playing && !covered.empty) {
+        DisposableEffect(playback, covered) {
+            playback.coveredCuts = covered
+            onDispose {
+                if (playback.coveredCuts === covered) playback.coveredCuts = null
+                covered.resetBackdrop()
+            }
+        }
+    }
     // diagnostics (CutTrace): the main player's reported position at every display frame while playing
     if (TRACE.on && main != null) LaunchedEffect(main) {
         while (true) {
@@ -93,16 +115,20 @@ fun UpperLayers(
         // CutTrace.stabHandoff). Stabilized clips are covered since the layer's clock was fixed (plan risk 6, measured with
         // a shaking frame-coded clip: the background stands within 2 px through the layer's second, as in the main player)
         val stabilized = plan.layers.lastOrNull()?.segs.orEmpty().mapNotNull { it.clip?.id }.filter { id -> gradeOf(id)?.mblur != null }
+        // (nor clips with a key, a mask or a crop: the main player's picture has them over black already, and their soft
+        // edges laid over it once more came out too bright)
+        val seeThrough = plan.layers.lastOrNull()?.segs.orEmpty().mapNotNull { it.clip?.id }.filter { id -> gradeOf(id)?.layer?.hasAlpha == true }
         if (TRACE.on) for (l in plan.layers) TRACE.log("plan", "layer=${l.name} " + l.segs.joinToString(" ") { sg -> "%.2f+%.2f:%d%s%s".format(java.util.Locale.ROOT, sg.start, sg.dur, sg.src.item, if (sg.hasFx) "fx" else "", if (sg.ramp != null) "ramp" else "") })
         val oneRenderer = se.gendut.klipp.engine.LiveCuts.oneRenderer
-        val handoff = remember(plan, se.gendut.klipp.engine.Proxies.revision, stabilized, se.gendut.klipp.engine.CutTrace.stabHandoff, oneRenderer, se.gendut.klipp.engine.HoldVideos.revision) {
+        val handoff = remember(plan, se.gendut.klipp.engine.Proxies.revision, stabilized, seeThrough, se.gendut.klipp.engine.CutTrace.stabHandoff, oneRenderer, se.gendut.klipp.engine.HoldVideos.revision) {
             plan.layers.lastOrNull()?.let { base ->
                 Handoff.layer(base, oneRenderer, gapPlayed = { p, n ->
                     se.gendut.klipp.engine.LiveCuts.gapAsVideo(n.start - (p?.end ?: 0.0), p?.let { controller.uriOf(it.src.item) }, controller.uriOf(n.src.item))
                 }, stillPlayed = { sg ->
-                    (sg.src as? se.gendut.klipp.engine.SegSrc.Still)?.let { st -> se.gendut.klipp.engine.HoldVideos.playable(controller.uriOf(st.item), st.sec, sg.dur) } == true
+                    (sg.src as? se.gendut.klipp.engine.SegSrc.Still)?.let { st -> se.gendut.klipp.engine.HoldVideos.playable(controller.uriOf(st.item), st.sec, st.pick, sg.dur) } == true
                 }) { s ->
                     val u = controller.uriOf(s.src.item) ?: return@layer false
+                    if (s.clip?.id in seeThrough) return@layer false
                     // (diagnostics: CutTrace.stabHandoff lets clips with motion blur in, to measure them first)
                     if (s.clip?.id in stabilized && !se.gendut.klipp.engine.CutTrace.stabHandoff) return@layer false
                     // originals without a proxy: HDR is tone mapped differently in the two players, and a heavy codec (APV,
@@ -117,10 +143,27 @@ fun UpperLayers(
         if (handoff != null && se.gendut.klipp.engine.CutTrace.mode != 1) key("klippbyten") { LayerVideo(handoff, plan, controller, state, main, gradeOf, handoffLook, handoff = true) }
         // back-to-back segments (a dissolve's two halves, clips next to each other in an upper track): two players
         // taking turns, see Alternate
-        for (layer in uppers) for (part in Alternate.split(layer)) key(part.name) { LayerVideo(part, plan, controller, state, main, gradeOf, look, planName = layer.name) }
+        for (layer in uppers) {
+            for (part in Alternate.split(layer)) key(part.name) {
+            // Keep the retry budget outside the player. A broken GL graph must
+            // not be reused, even if prepare() would accept the old player.
+            val faults = remember { LayerFault() }
+            val generation = remember { mutableIntStateOf(0) }
+            androidx.compose.runtime.SideEffect { faults.playing(state.playing) }
+            LaunchedEffect(part.segs, gradesKey) { faults.reset() }
+            key(generation.intValue) {
+                LayerVideo(part, plan, controller, state, main, gradeOf, look, repeated = repeated,
+                    planName = layer.name, covered = covered, playback = playback, faults = faults,
+                    restart = { generation.intValue++ })
+            }
+            }
+            // (its pictures with transparency – a logo – under the tracks above: drawn last, a logo on V2 lay over V3's film
+            // in the preview and under it in the export; with a look over the whole picture it lay outside it too)
+            if (PictureOverlays.any(controller, layer)) key("pictures:${layer.name}") { PictureLayers(listOf(layer), plan, state, controller, planGrades, playback?.planApart.orEmpty(), gradeOf) }
+        }
         // the project's matte over the pictures, under the titles and captions (as the export draws it)
         if (titles) MatteOverlay(state)
-        if (titles && (plan.overlays.isNotEmpty() || PictureOverlays.any(controller, plan))) OverlayText(plan, state, controller)
+        if (titles && plan.overlays.isNotEmpty()) OverlayText(plan, state, controller)
         if (stackOnlyRendered && planned.second.isNotEmpty()) StackWaitNote(planned.second, state)
     }
 }
@@ -133,7 +176,7 @@ fun UpperLayers(
 @Composable
 internal fun StackWaitNote(waiting: List<ClosedFloatingPointRange<Double>>, state: EditorState) {
     val show by remember(waiting) {
-        androidx.compose.runtime.derivedStateOf { val t = state.playhead.toDouble(); waiting.any { t >= it.start - 1e-6 && t < it.endInclusive - 1e-6 } }
+        androidx.compose.runtime.derivedStateOf { val t = state.monitorTime(); waiting.any { t >= it.start - 1e-6 && t < it.endInclusive - 1e-6 } }
     }
     if (!show) return
     // (the render failed: said – the layers won't show here until something changes and it is tried again)
@@ -174,17 +217,20 @@ fun rememberPreviewPlanAndWait(
     // disagree on which chunks play from their files, and the layers would reload mid-play
     var proxyRev by remember { mutableIntStateOf(se.gendut.klipp.engine.Proxies.revision) }
     LaunchedEffect(Unit) {
-        snapshotFlow { se.gendut.klipp.engine.Proxies.revision to state.playing }.collect { (r, playing) -> if (!playing) proxyRev = r }
+        snapshotFlow { se.gendut.klipp.engine.Proxies.revision to (state.playing || state.scrubbing) }
+            .collect { (r, busy) -> if (!busy) proxyRev = r }
     }
-    return remember(controller.revision, snap, se.gendut.klipp.engine.Reversals.revision, se.gendut.klipp.engine.RenderCache.revision, se.gendut.klipp.engine.FrameSnap.revision, proxyRev, gradesKey, stackOnlyRendered) {
+    return remember(controller.revision, snap, se.gendut.klipp.engine.Reversals.revision, se.gendut.klipp.engine.RenderCache.revision, se.gendut.klipp.engine.FrameSnap.revision, proxyRev, gradesKey, stackOnlyRendered, se.gendut.klipp.engine.CoverSizes.revision) {
         runCatching {
             se.gendut.klipp.engine.CompositionBuilder.previewPlan(snap, controller::uriOf)?.let { p ->
                 val chunks = se.gendut.klipp.engine.RenderCache.chunks(p, gradeOf, controller::uriOf, snap.fps, se.gendut.klipp.engine.VideoPipeline.renderShortFor(p.width, p.height))
                 // (as CompositionBuilder.playPlan: the timeline with its transitions as cuts, the ready chunks in their place)
                 val cuts = se.gendut.klipp.engine.CompositionBuilder.previewPlan(snap, controller::uriOf, transitions = false) ?: return@let null
                 val windows = se.gendut.klipp.engine.RenderCache.transitionWindows(snap)
-                se.gendut.klipp.engine.RenderCache.playPlan(cuts, chunks, windows, snap.fps, stackOnlyRendered = stackOnlyRendered) to
-                    (if (stackOnlyRendered) se.gendut.klipp.engine.RenderCache.waitingStacks(cuts, chunks, windows, snap.fps) else emptyList())
+                val pictureOf = { item: Long -> se.gendut.klipp.engine.CoverSizes.of(controller.uriOf(item)) }
+                se.gendut.klipp.engine.RenderCache.playPlan(cuts, chunks, windows, snap.fps, stackOnlyRendered = stackOnlyRendered, gradeOf = gradeOf,
+                    pictureOf = pictureOf, fpsOf = snap::fpsOf) to
+                    (if (stackOnlyRendered) se.gendut.klipp.engine.RenderCache.waitingStacks(cuts, chunks, windows, snap.fps, gradeOf = gradeOf, pictureOf = pictureOf) else emptyList())
             }
         }.getOrNull() ?: (null to emptyList())
     }
@@ -194,7 +240,9 @@ fun rememberPreviewPlanAndWait(
 @Composable
 fun ProgramTitles(controller: ProjectController, state: EditorState, gradeOf: (Long) -> se.gendut.klipp.engine.ClipGrade?, gradesKey: Any?) {
     val plan = rememberPreviewPlan(controller, state, gradeOf, gradesKey) ?: return
-    if (plan.overlays.isNotEmpty() || PictureOverlays.any(controller, plan)) Box(Modifier.fillMaxSize().testTag("programTitles")) { OverlayText(plan, state, controller) }
+    if (plan.overlays.isNotEmpty()) Box(Modifier.fillMaxSize().testTag("programTitles")) {
+        OverlayText(plan, state, controller)
+    }
 }
 
 @OptIn(UnstableApi::class)
@@ -206,10 +254,18 @@ private fun LayerVideo(
     handoff: Boolean = false,
     /** The plan's layer this one plays (or part of it, see Alternate). */
     planName: String = layer.name,
+    repeated: Set<Long> = emptySet(),
+    faults: LayerFault? = null,
+    restart: (() -> Unit)? = null,
+    covered: CoveredCuts? = null,
+    playback: se.gendut.klipp.engine.ProgramPlayback? = null,
 ) {
     val ctx = LocalContext.current
     // (how early each frame may go out: up to the layer's threshold, but never far earlier than the frame before it)
     val ramp = remember { EarlyRamp(if (handoff) HANDOFF_EARLY_US else LAYER_EARLY_US) }
+    // Only fast layer playback needs more frequent scheduler wakeups.
+    val fast = !handoff && controller.snapshot.fps >= 48
+    androidx.compose.runtime.SideEffect { ramp.highRate = fast }
     val player = remember {
         // a TextureView shows a frame as soon as it arrives (a SurfaceView waits for the frame's time): released up to
         // 50 ms early (Media3's default) the layer's frames were seen about one frame before the main player's at 30 fps
@@ -233,8 +289,8 @@ private fun LayerVideo(
     val gridOn = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
     // paused: the layer's frame for the playhead's slot (as the main player's, see PausedPick) – chosen in the grid's
     // select stage, the results read by the sync loop below
-    val pickResult = remember { java.util.concurrent.atomic.AtomicReference<se.gendut.klipp.engine.PausedPick.Result?>(null) }
-    val pick = remember(player) { se.gendut.klipp.engine.PausedPick { r -> pickResult.set(r) }.also { p -> p.trace = { TRACE.log("pick", "layer $it") } } }
+    val pickResult = remember { java.util.concurrent.atomic.AtomicReference<Pair<se.gendut.klipp.engine.PausedPick.Result, Long>?>(null) }
+    val pick = remember(player) { se.gendut.klipp.engine.PausedPick { r -> pickResult.set(r to System.nanoTime()) }.also { p -> p.trace = { TRACE.log("pick", "layer $it") } } }
     // a pick stands the player before the slot on purpose: a repaint (new effects, a changed grade) picks again instead of
     // stepping a millisecond from there (that showed the first frame after the pick's position – measured on the vivo)
     val pickActive = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
@@ -258,18 +314,73 @@ private fun LayerVideo(
     // where the player waits for segment k: the pre-roll's start, or the segment's own start without pre-roll
     fun waitMs(k: Int): Long = if (Preroll.off) preMs[k] else 0L
     var videoSize by remember { mutableStateOf(VideoSize.UNKNOWN) }
+    // Opening Picture can resize the texture while a paused frame is held.
+    // Re-pick the same slot at the settled size, so Play cannot briefly
+    // display the old buffer cropped to a different viewport.
+    var resize by remember(player) { mutableIntStateOf(0) }
+    // (a layer without a pick too – at the timeline's own rate: a paused player given a surface of another size draws the
+    // next frames it holds on it, and stood a third of a second on after full screen, measured on the vivo)
+    val resizing = remember(player) { booleanArrayOf(false) }
+    LaunchedEffect(player, resize) {
+        if (resize > 0) {
+            kotlinx.coroutines.delay(100)
+            if (!state.playing) { if (pickActive.get()) repick.intValue++ else { repaint(player); kotlinx.coroutines.delay(150) } }
+            resizing[0] = false
+        }
+    }
     // the segment (index in the player) whose frame has actually been drawn on the layer's surface – until then the layer
     // isn't shown at all, so a dissolve never blends in an empty (black) surface while the decoder starts
     var drawnIndex by remember { mutableIntStateOf(-1) }
+    var view by remember { mutableStateOf<android.view.TextureView?>(null) }
+    val paused = remember(player) { LayerLanding() }
+    val receipt = remember(player) { LayerPicture() }
+    var confirmed by remember(player) { mutableIntStateOf(-1) }
+    val repeatedIds by androidx.compose.runtime.rememberUpdatedState(repeated)
+    val currentCuts by androidx.compose.runtime.rememberUpdatedState(covered)
+    fun invalidatePicture() {
+        paused.seek(view?.surfaceTexture?.timestamp ?: 0L)
+        receipt.reset(view?.surfaceTexture?.timestamp ?: 0L)
+        released.clear()
+        confirmed = -1
+    }
     DisposableEffect(player) {
         val l = object : Player.Listener {
+            private var sized = false
+            // ready: the renderer has begun (where the player stood then) – seeks from here keep its times
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                // (by the player's state now: a late event from an earlier prepare is no word on this one)
+                if (playbackState == Player.STATE_READY && player.playbackState == Player.STATE_READY) clock.unsure = false
+            }
+            override fun onSurfaceSizeChanged(width: Int, height: Int) {
+                if (width <= 0 || height <= 0) return
+                if (sized && !state.playing && !handoff) { resize++; resizing[0] = true }
+                sized = true
+            }
             override fun onVideoSizeChanged(v: VideoSize) { videoSize = v }
             // (a layer player that fails shows nothing – in the trail, with the file)
             override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                drawnIndex = -1
+                invalidatePicture()
+                // (the phone took the codec: the background jobs let go of theirs before the layer tries again)
+                val at = android.os.SystemClock.uptimeMillis()
+                if (se.gendut.klipp.engine.CodecLoss.seen(error.errorCode, se.gendut.klipp.engine.CodecLoss.errorsOf(error), at)) {
+                    se.gendut.klipp.engine.BackgroundWork.codecLost()
+                    faults?.codecLost(player.currentMediaItemIndex, at)
+                }
+                if (!handoff) {
+                    repick.intValue++ // wake the paused sync loop, even outside the segment
+                }
+                val causes = generateSequence<Throwable>(error) { it.cause }.take(8).joinToString(" > ") {
+                    "${it.javaClass.simpleName}@${it.stackTrace.firstOrNull()}"
+                }
+                CrashReport.note("layer ${layer.name} causes: $causes")
                 se.gendut.klipp.CrashReport.note("layer ${layer.name}: ${error.errorCodeName} ${error.message} (${error.cause?.javaClass?.simpleName}: ${error.cause?.message}) item ${player.currentMediaItemIndex} ${player.currentMediaItem?.localConfiguration?.uri?.lastPathSegment}")
             }
             override fun onRenderedFirstFrame() {
                 drawnIndex = player.currentMediaItemIndex
+                paused.first(drawnIndex)
+                receipt.first(drawnIndex)
+                if (player.playerError == null) faults?.rendered(drawnIndex, android.os.SystemClock.uptimeMillis())
                 TRACE.log("firstFrame", "layer=${layer.name} idx=${player.currentMediaItemIndex} pos=${player.currentPosition}")
             }
             // if it plays, it draws (safety net in case a first-frame event never arrives)
@@ -279,6 +390,7 @@ private fun LayerVideo(
             }
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 // played on into the next segment: its frame follows right away (pre-buffered); a seek waits for its frame
+                if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_SEEK) invalidatePicture()
                 if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_SEEK) drawnIndex = player.currentMediaItemIndex else drawnIndex = -1
                 TRACE.log("itemTransition", "layer=${layer.name} reason=$reason idx=${player.currentMediaItemIndex} pos=${player.currentPosition}")
             }
@@ -299,7 +411,8 @@ private fun LayerVideo(
     // the layer's items while it plays made it seek and wait mid-play)
     var proxyRev by remember { mutableIntStateOf(se.gendut.klipp.engine.Proxies.revision) }
     LaunchedEffect(Unit) {
-        snapshotFlow { se.gendut.klipp.engine.Proxies.revision to state.playing }.collect { (r, playing) -> if (!playing) proxyRev = r }
+        snapshotFlow { se.gendut.klipp.engine.Proxies.revision to (state.playing || state.scrubbing) }
+            .collect { (r, busy) -> if (!busy) proxyRev = r }
     }
     // each item's start in its file (ms): where its frames' times are counted from (see LayerClock.baseUs)
     val clipStartMs = remember(segs, preMs) { segs.indices.map { k -> clipStartMs(segs[k], preMs[k]) } }
@@ -308,16 +421,45 @@ private fun LayerVideo(
     LaunchedEffect(player, exporting) {
         if (exporting) { player.playWhenReady = false; player.stop() }
         else if (player.playbackState == Player.STATE_IDLE && player.mediaItemCount > 0) {
+            if (restart != null && player.playerError != null) {
+                restart()
+                return@LaunchedEffect
+            }
             val k = player.currentMediaItemIndex
             player.prepare()
             clock.baseUs = clipStartMs.getOrNull(k)?.let { (it + player.currentPosition) * 1000 } ?: Long.MIN_VALUE
+            clock.unsure = true
         }
     }
+    /** The segment at the playhead (−1: none). */
+    var active by remember { mutableIntStateOf(-1) }
+    // the segment whose effects (grade, LUT) are loaded in the player: the active one, or in a gap the one the player
+    // is already waiting on – so the LUT is there from the first frame instead of a few frames in
+    var cue by remember { mutableIntStateOf(-1) }
+    // the segments the player's items were last set for (the same again: only a file changed – a proxy, a picture's video)
+    val itemsFor = remember { arrayOfNulls<Any>(1) }
+    // the player was stopped to let go of its decoder (LayerRest): woken by a seek, wherever it stands
+    val resting = remember(player) { booleanArrayOf(false) }
     LaunchedEffect(segs, proxyRev, preMs, se.gendut.klipp.engine.HoldVideos.revision) {
         // (the pictures' videos first: made in the background, the list is built once they are all there)
         val pictures = segs.mapNotNull { sg -> pictureOf(sg)?.let { it to sg.dur } }
         val waiting = pictures.filter { (f, d) -> se.gendut.klipp.engine.HoldVideos.file(f, d) == null }
         if (waiting.isNotEmpty()) { waiting.forEach { (f, d) -> se.gendut.klipp.engine.HoldVideos.ensure(f, d) }; return@LaunchedEffect }
+        if (restart != null && player.playerError != null) {
+            restart()
+            return@LaunchedEffect
+        }
+        invalidatePicture()
+        // the same segments from another file (a proxy finished): the same picture – the last frame stays on the surface
+        // until the new one, the player where it stood (it was hidden: the layer below blinked through for 60 ms, the vivo)
+        val same = itemsFor[0] == (segs to preMs) && player.mediaItemCount == segs.size
+        // (nor when only other segments changed – a render further on taken in, or no longer valid for the blend mode just
+        // chosen: a photo was gone for up to 0.3 s at each press, the clip below bare)
+        val at = player.currentMediaItemIndex
+        @Suppress("UNCHECKED_CAST") val was = itemsFor[0] as? Pair<List<Seg>, List<Long>>
+        val keepAt = if (same) at.takeIf { it in segs.indices }
+            else if (was != null && drawnIndex == at && active == at && player.mediaItemCount == was.first.size) LayerKeep.index(was.first, was.second, at, segs, preMs) else null
+        val keepMs = player.currentPosition
         player.stop()
         player.setMediaItems(segs.mapIndexed { k, seg ->
             // freeze frame: just the frame (the player stays paused on it for the whole segment, see below)
@@ -331,21 +473,26 @@ private fun LayerVideo(
                         .setEndPositionMs(((s.srcIn + (if (s.speed == 0.0) 0.1 else (seg.dur + (if (handoff) HANDOFF_ITEM_TAIL_S else UPPER_ITEM_TAIL_S)) * kotlin.math.abs(s.speed))) * 1000).roundToLong().coerceAtLeast((s.srcIn * 1000).roundToLong().coerceAtLeast(0L) + 1))
                         .build()
                 ).build()
-        })
-        drawnIndex = -1
+        }, keepAt ?: 0, if (keepAt != null) keepMs else 0L)
+        if (keepAt == null) drawnIndex = -1 else if (!same) { if (cue == at) cue = keepAt; drawnIndex = keepAt; active = keepAt }
+        itemsFor[0] = segs to preMs
+        resting[0] = false
         player.prepare()
-        clock.baseUs = clipStartMs.getOrNull(0)?.let { it * 1000 } ?: Long.MIN_VALUE
+        clock.baseUs = clipStartMs.getOrNull(keepAt ?: 0)?.let { (it + if (keepAt != null) keepMs else 0L) * 1000 } ?: Long.MIN_VALUE
+        // (where the renderer begins is known once the player is ready – a seek before then starts it again, see seekLayer)
+        clock.unsure = true
+        TRACE.log("base", "layer=${layer.name} items set base=${clock.baseUs} kept=$keepAt")
+        // a paused layer sleeps until the playhead moves: woken, it picks this place's frame again from the new items
+        repick.intValue++
     }
     // the layer's view (its latest frame time, for the playback summary)
-    var view by remember { mutableStateOf<android.view.TextureView?>(null) }
-    var active by remember { mutableIntStateOf(-1) }
     // the edit point layer stays after a pause until the main player's frame is graded again (see holdSeg)
     var holding by remember { mutableStateOf(false) }
     // playing a segment's pre-roll (unseen, see preMs)
     var preRolling by remember { mutableStateOf(false) }
-    // the segment whose effects (grade, LUT) are loaded in the player: the active one, or in a gap the one the player
-    // is already waiting on – so the LUT is there from the first frame instead of a few frames in
-    var cue by remember { mutableIntStateOf(-1) }
+    /** Whether [seekLayer] to item [idx] starts the player afresh (a restart always gives frames, also where it stands). */
+    fun restarts(idx: Int): Boolean = idx != player.currentMediaItemIndex || player.playbackState == Player.STATE_IDLE ||
+        (clock.unsure && !se.gendut.klipp.engine.CutTrace.before588)
     /**
      * A seek in the layer's player. Its frames' times are counted from where its renderer began (Media3: the first stream
      * after a reset), and a seek to another item doesn't reset it – the times then depended on what had played before
@@ -353,9 +500,23 @@ private fun LayerVideo(
      * transitions got the wrong frame's values (plan risk 6). To another item: a fresh start, from a known point.
      */
     fun seekLayer(idx: Int, ms: Long) {
-        if (idx != player.currentMediaItemIndex || player.playbackState == Player.STATE_IDLE) {
+        // (the layer has been left without that segment – its clip is drawn by the main player now, a blend mode back to
+        // Normal – while a paused pick still held the player: the app went down. There is nothing to show, the player rests)
+        if (idx !in segs.indices) { invalidatePicture(); player.stop(); return }
+        resting[0] = false
+        paused.seek(view?.surfaceTexture?.timestamp ?: 0L)
+        // Preserve the visible texture across a same-item sync correction.
+        if (idx != player.currentMediaItemIndex || player.playbackState == Player.STATE_IDLE ||
+            active != idx || preRolling) invalidatePicture()
+        // (also before the player is ready after a prepare: the renderer may begin where this seek lands rather than where the
+        // prepare stood – measured on the vivo: the items set again while paused (a finished render), sought at once to
+        // 9.3 s, and every frame's time came out 9.3 s early; the paused pick never found its frame and gave up after 2 s,
+        // the frame from before the scrub showing meanwhile)
+        if (restarts(idx)) {
             player.stop(); player.seekTo(idx, ms); player.prepare()
             clock.baseUs = clipStartMs(segs[idx], preMs[idx]).let { (it + ms) * 1000 }
+            clock.unsure = true
+            TRACE.log("base", "layer=${layer.name} restart idx=$idx ms=$ms base=${clock.baseUs}")
         } else player.seekTo(idx, ms)
     }
     // Follow the main player. Both play at normal speed from the same starting point, so they don't drift apart
@@ -366,12 +527,18 @@ private fun LayerVideo(
     // restarts and seeks to the playhead right away, even when it is standing still
     LaunchedEffect(segs, main, proxyRev, preMs) {
         if (TRACE.on) TRACE.log("segs", "layer=${layer.name} starts=${segs.map { "%.2f".format(java.util.Locale.ROOT, it.start) }} pre=$preMs prerollOff=${Preroll.off}")
+        var dragAt: Double? = null
         var lastSeek = 0L
+        val recovery = LayerRecovery()
         // the paused pick (see the pick above): which segment and slot it is for, its attempts and seeks
         var pickKey = Long.MIN_VALUE; var pickGen = 0; var pickAttempt = 0; var pickSeeks = 0; var pickAt = 0L
         var pickDone = false; var pickSlotUs = 0L; var pickFromStart = false; var seenRepick = repick.intValue
         // the frame the pick found (timeline µs, as LayerClock gives it; MIN_VALUE = none)
         var pickFoundUs = Long.MIN_VALUE
+        // Surface baseline for this pick. A recognized release after Found
+        // can already be on the texture when this loop polls the result.
+        var pickStamp = 0L; var pickDoneAt = 0L
+        val pickName = layer.name
         // started from the frame shown (see below): it stands there, not on the playhead, until it runs
         var fromShownHeld = false
         // … that far behind the playhead (ms): the rate follower begins with it when the layer runs
@@ -399,22 +566,73 @@ private fun LayerVideo(
         // the layers above it (see starting)
         val uppers = if (handoff) plan.layers.dropLast(1) else emptyList()
         var seenSeg = -1
+        var seenTexture = 0L
+        val clocks = segs.map { sg -> (sg.src as? SegSrc.Media)?.let { LayerClock.SegTime(sg.start, it.srcIn, it.speed, sg.end, sg.cut) } }
         // when the current pre-roll began (uptime ms; 0 = none)
         var prerollAt = 0L
         // since when playback runs (frame time ms; 0 = paused)
         var playingSince = 0L
         // the layers below this one (their clips are hidden while this one covers the frame, see Occlusion)
+        val canvas = se.gendut.klipp.engine.Occlusion.Box(0.0, 0.0, plan.width.toDouble(), plan.height.toDouble())
         val below = plan.layers.indexOfFirst { it.name == planName }.let { k -> if (k < 0 || handoff) emptyList() else plan.layers.drop(k + 1) }
         // paused and done seeking: sleep until playback starts or the playhead moves (no needless frame loop)
         suspend fun idle() {
             val ph = state.playhead
+            val target = state.dragTarget
+            val landing = state.landing
             val rp = repick.intValue
-            snapshotFlow { state.playing || state.playhead != ph || repick.intValue != rp }.first { it }
+            snapshotFlow { state.playing || state.playhead != ph || state.dragTarget != target || state.landing != landing || repick.intValue != rp }.first { it }
             lastMainMs = -1L
         }
+        fun seekDrag(t: Double, i: Int, now: Long, fpsP: Double) {
+            val seg = segs[i]
+            if (dragAt != t) {
+                dragAt = t
+                val held = pick.active && !pick.dragging
+                pick.drag()
+                pickKey = Long.MIN_VALUE
+                pickActive.set(false)
+                state.layersPicking.remove(pickName)
+                if (player.playWhenReady) player.pause()
+                val grid = se.gendut.klipp.engine.FrameGrid(fpsP)
+                val k = Math.round(t * fpsP)
+                val from = maxOf(seg.start, grid.dragStartUs(k) / 1e6)
+                val ms = LayerSync.pausedMs(from, seg, preMs[i])
+                val same = player.currentMediaItemIndex == i && player.currentPosition == ms
+                if (held && same) seekLayer(i, ms + 1)
+                if (!player.isScrubbingModeEnabled) player.isScrubbingModeEnabled = true
+                if (held || resting[0] || !same) seekLayer(i, ms)
+                paused.plain(i, k, drag = true)
+                lastSeek = now
+            }
+        }
+        // Run from the driver's tick even if our own frame loop already ran or is asleep.
+        val dispatch: (Double) -> Unit = send@{ t ->
+            if (player.playerError != null || state.playing || state.live != null) return@send
+            val i = segs.indices.indexOfFirst { previewContains(t, segs[it].start - preS(it), segs[it].end) }
+            val seg = segs.getOrNull(i) ?: return@send
+            val media = seg.src as? SegSrc.Media ?: return@send
+            cue = i
+            clock.srcIn = media.srcIn - preMs[i] / 1000.0
+            clock.posSec = LayerSync.targetMs(t, seg, preMs[i]) / 1000.0
+            clock.item = seg.src.item
+            clock.seg = clocks[i]
+            seekDrag(t, i, android.os.SystemClock.uptimeMillis(), controller.snapshot.fps)
+        }
+        if (!handoff) state.dragSeeks[pickName] = dispatch
         // (marks left by the edit point layer are lifted right away when it stops, not after they lapse)
         try { while (true) {
             val now = withFrameNanos { it } / 1_000_000
+            if (state.playing) paused.clear()
+            // a step from a standing picture, no still over it: the main player is sought once the playhead has rested
+            // (PlaybackSync) – the layer with it, not ahead of it (it changed up to 0.1 s before the clip under it, measured)
+            val drag = state.dragTarget.takeIf { !handoff && !state.playing && state.live == null }
+            if (drag == null) {
+                dragAt = null
+                // A pick may need several seeks before it emits anything.
+                if (!state.playing && !handoff && state.scrubbing && state.landing == null) continue
+                if (player.isScrubbingModeEnabled) player.isScrubbingModeEnabled = false
+            }
             val mainMs = main?.currentPosition
             val advancing = mainMs != null && lastMainMs >= 0 && mainMs != lastMainMs && main.isPlaying
             lastMainMs = mainMs ?: -1L
@@ -422,9 +640,38 @@ private fun LayerVideo(
             // paused pick left it, before the slot – the layer then took itself for outside its segment, measured)
             // (paused at the timeline's very end – "go to end", played to the end – the main player shows the last frame
             // (Playback.inside): so does the layer, or a clip ending there with the timeline vanished and the one under it showed)
-            val t = if (mainMs != null && state.playing && main.playWhenReady) mainMs / 1000.0
-                else se.gendut.klipp.playheadSec(state.playhead).let { p -> lastFrameAt(controller.snapshot)?.let { minOf(p, it) } ?: p }
-            var i = if (handoff && !state.playing) -1 else segs.indices.indexOfFirst { k -> t >= segs[k].start - preS(k) && t < segs[k].end }
+            val t = if (mainMs != null && state.playing && main.playWhenReady) LayerSync.timelineSec(mainMs, controller.snapshot.fps)
+                else (drag ?: se.gendut.klipp.playheadSec(state.playhead)).let { p -> lastFrameAt(controller.snapshot)?.let { minOf(p, it) } ?: p }
+            var i = if (handoff && !state.playing) -1 else segs.indices.indexOfFirst { k -> previewContains(t, segs[k].start - preS(k), segs[k].end) }
+            // A failed player is IDLE even if its position equals the cue. A
+            // position-only sync then leaves an entire layer missing indefinitely.
+            // Reopen at the actual timeline position, or prime the next item.
+            if (faults != null && restart != null && player.playerError != null) {
+                // (a failed layer has no frame to wait for)
+                state.layersPicking.remove(pickName)
+                val idx = if (i >= 0) i else segs.indexOfFirst { it.start > t }
+                if (!se.gendut.klipp.engine.BackgroundWork.exporting && idx in 0 until player.mediaItemCount) {
+                    val sg = segs[idx]
+                    cue = idx
+                    val visible = i >= 0 && t >= sg.start && state.playing
+                    if (!state.playing && faults.settling(now)) continue
+                    faults.playing(state.playing)
+                    if (faults.awaitsCodec(now)) continue
+                    when (faults.poll(idx, visible, now)) {
+                        LayerFault.Action.RETRY -> {
+                            CrashReport.note("layer ${layer.name}: recreate failed player for item $idx")
+                            restart()
+                            return@LaunchedEffect
+                        }
+                        LayerFault.Action.STOP -> {
+                            state.playing = false
+                            playback?.onError(Str.t(R.string.playback_decoder_failed))
+                        }
+                        LayerFault.Action.WAIT -> if (!state.playing) idle()
+                    }
+                } else if (!state.playing) idle()
+                continue
+            }
             if (handoff && !state.playing && handSeg >= 0 && handHid.isNotEmpty() && !handDown) {
                 // paused during the handover: the main player draws its frame again (a seek one millisecond away, as
                 // Playback.redraw), now with its film; the layer stays meanwhile
@@ -483,7 +730,7 @@ private fun LayerVideo(
                 if (handDown) i = -1
             }
             // (in a segment's pre-roll the layer plays unseen)
-            preRolling = i >= 0 && t < segs[i].start
+            preRolling = i >= 0 && Math.round(t * 1e6) < Math.round(segs[i].start * 1e6)
             // the edit point layer goes by its own player's clock at the edit point: it plays in step from the pre-roll on,
             // while the main player's reported position stands still exactly while its decoder switches at the cut – going
             // by that, the layer was seen only after the main player had held its last frame (~80 ms) and skipped the next
@@ -523,8 +770,20 @@ private fun LayerVideo(
             // frames reaching the screen while the layer is seen (playback summary)
             if (i >= 0 && state.playing && !preRolling) {
                 val ts = view?.surfaceTexture?.timestamp ?: 0L
-                if (i != seenSeg) { seenSeg = i; stats.visible(ts, now) } else stats.frame(ts, now)
+                if (i != seenSeg) {
+                    seenSeg = i
+                    stats.visible(ts, now)
+                } else {
+                    stats.frame(ts, now)
+                    if (!handoff && ts != seenTexture && drawnIndex == i && player.isPlaying &&
+                        now - lastSeek > 250 && controller.snapshot.fps <= (view?.display?.refreshRate ?: 60f) + 0.5 &&
+                        released.skippedBetween(seenTexture, ts)) {
+                        se.gendut.klipp.engine.PlaybackMargin.onLayerGap(Math.round(t * 1e6))
+                    }
+                }
+                seenTexture = ts
             } else seenSeg = -1
+            if (i != active || !state.playing || preRolling) recovery.reset()
             active = i
             if (TRACE.on && (state.playing || handoff)) {
                 val vis = i >= 0 && drawnIndex == i && !preRolling && (!handoff || state.playing || holding) && !(handoff && se.gendut.klipp.engine.CutTrace.mode == 2)
@@ -540,25 +799,27 @@ private fun LayerVideo(
                 val ahead = t + se.gendut.klipp.engine.Occlusion.LEAD_S
                 val full = se.gendut.klipp.engine.Occlusion.Box(0.0, 0.0, plan.width.toDouble(), plan.height.toDouble())
                 val shown = shownSize(sg)
-                if (ahead < sg.end && coverBox(sg, t, plan, shown, gradeOf)?.contains(full) == true && coverBox(sg, ahead, plan, shown, gradeOf)?.contains(full) == true) {
+                if (se.gendut.klipp.engine.Occlusion.stable(sg, t, ahead) && coverBox(sg, t, plan, shown, gradeOf)?.contains(full) == true) {
                     mainLayer?.at(t)?.clip?.id?.let { c -> se.gendut.klipp.engine.Occlusion.hideMain(c); handHid += c }
                 }
             }
             // covering the whole frame, opaque, while playing: the clips below aren't seen – their film is skipped
             // (marked until LEAD before this one ends, so they are graded again before they show)
-            if (i >= 0 && below.isNotEmpty() && state.playing && drawnIndex == i && player.isPlaying) {
+            if (i >= 0 && !preRolling && below.isNotEmpty() && state.playing && drawnIndex == i && player.isPlaying) {
                 val sg = segs[i]
                 val ahead = t + se.gendut.klipp.engine.Occlusion.LEAD_S
                 val shown = shownSize(sg)
-                val cover = if (ahead < sg.end) coverBox(sg, t, plan, shown, gradeOf) else null
-                val coverAhead = cover?.let { coverBox(sg, ahead, plan, shown, gradeOf) }
-                if (cover != null && coverAhead != null) {
+                // (not one whose blend mode is being tried out: the clip below can be seen at the next press, film and all)
+                val cover = if (sg.clip?.id?.let { it in playback?.planApart.orEmpty() } != true &&
+                    se.gendut.klipp.engine.Occlusion.stable(sg, t, ahead)) coverBox(sg, t, plan, shown, gradeOf) else null
+                if (cover != null) {
                     val nowMs = android.os.SystemClock.uptimeMillis()
                     for (l in below) {
                         val bs = l.at(t) ?: continue
                         val id = bs.clip?.id ?: continue
                         val size = controller.uriOf(bs.src.item)?.let { se.gendut.klipp.engine.Occlusion.Sizes.of(ctx, it) } ?: continue
-                        val inside = listOf(t, ahead).all { at -> clipBox(bs, at, plan, size)?.let { b -> (if (at == t) cover else coverAhead).contains(b) } == true }
+                        val inside = se.gendut.klipp.engine.Occlusion.stableBelow(bs, t, ahead, cover.contains(canvas), repeatedIds) &&
+                            clipBox(bs, t, plan, size)?.let { cover.contains(it) } == true
                         if (TRACE.on) TRACE.log("cover", "layer=${layer.name} t=${"%.3f".format(t)} shown=${shown.width}x${shown.height} video=${videoSize.width}x${videoSize.height} " +
                             "cover=$cover below=${bs.clip?.id} size=$size box=${clipBox(bs, t, plan, size)} inside=$inside")
                         if (inside) se.gendut.klipp.engine.Occlusion.hide(id, nowMs)
@@ -566,18 +827,48 @@ private fun LayerVideo(
                 }
             }
             if (i < 0) {
+                dragAt = null
                 if (player.playWhenReady) player.pause()
                 rate.reset(); rateFromNs = 0L
                 // a pick from an earlier pause in a segment is over: the player now waits on its next segment (below).
                 // Left standing, its end – a seek – came as that segment began while playing, over the prepared frame
-                if (pickKey != Long.MIN_VALUE) { pick.clear(); pickKey = Long.MIN_VALUE; pickActive.set(false); pickFoundUs = Long.MIN_VALUE }
+                // HOLD in LayerGridEffect stopped requesting input. Clearing the
+                // pick alone won't wake it up, even if its position is already
+                // the perfect cue point. Resume input with a real seek/flush.
+                val held = pick.active
+                state.layersPicking.remove(pickName)
+                if (held || pickKey != Long.MIN_VALUE) {
+                    pick.clear(); pickKey = Long.MIN_VALUE; pickActive.set(false); pickFoundUs = Long.MIN_VALUE
+                    fromShownHeld = false
+                }
                 // prepare the next segment right away (paused on its first frame) – the file is opened and the decoder started
                 // in good time, even the first time and with heavy originals (4K, HEVC) that take a while to get going
                 val next = segs.indexOfFirst { it.start > t }
+                // (not while codecs are short and it is far off, or there is none: see LayerRest)
+                if (!handoff && LayerRest.rests(se.gendut.klipp.engine.BackgroundWork.previewFirst, segs.getOrNull(next)?.let { it.start - t })) {
+                    if (player.playbackState != Player.STATE_IDLE) {
+                        player.stop()
+                        invalidatePicture()
+                        drawnIndex = -1
+                        resting[0] = true
+                        TRACE.log("rest", "layer=${layer.name} t=$t next=$next")
+                    }
+                    if (!state.playing) idle()
+                    continue
+                }
                 // (also when it is in that segment but not at its start: a layer with a single segment, or one played
                 // before, still stood where it stopped – and had to seek from a keyframe as the segment began)
-                val sought = next >= 0 && (player.currentMediaItemIndex != next || abs(player.currentPosition - waitMs(next)) > PREPARED_MS)
-                if (sought) { seekLayer(next, waitMs(next)); lastSeek = now; TRACE.log("seek", "layer=${layer.name} wait idx=$next ms=${waitMs(next)} t=$t") }
+                val cueIndex = if (next < 0 && held) player.currentMediaItemIndex else next
+                val cueMs = if (next < 0) player.currentPosition else waitMs(next)
+                val prep = if (resting[0] && next >= 0) LayerSync.Prepare.SEEK
+                    else LayerSync.prepare(held, player.currentMediaItemIndex, player.currentPosition, cueIndex, cueMs)
+                val sought = prep != LayerSync.Prepare.READY
+                if (sought) {
+                    if (prep == LayerSync.Prepare.FLUSH) seekLayer(cueIndex, cueMs + 1)
+                    seekLayer(cueIndex, cueMs)
+                    lastSeek = now
+                    TRACE.log("seek", "layer=${layer.name} wait idx=$cueIndex ms=$cueMs t=$t")
+                }
                 if (next >= 0) {
                     cue = next
                     // the clock for the segment waited on (risk 6): its effects are already loaded (cue), and the frame it
@@ -586,7 +877,7 @@ private fun LayerVideo(
                     val ns = segs[next]
                     clock.srcIn = (ns.src as? SegSrc.Media)?.let { it.srcIn - preMs[next] / 1000.0 } ?: (ns.src as? SegSrc.Still)?.sec ?: 0.0
                     clock.posSec = waitMs(next) / 1000.0; clock.item = ns.src.item
-                    clock.seg = (ns.src as? SegSrc.Media)?.let { m -> LayerClock.SegTime(ns.start, m.srcIn, m.speed, ns.end, ns.cut) }
+                    clock.seg = clocks[next]
                 }
                 if (!state.playing && !sought) idle()
                 continue
@@ -606,7 +897,43 @@ private fun LayerVideo(
             // measured with CutTrace and frame-coded clips: at the cut a frame was skipped)
             val target = if (media == null) 0L else LayerSync.targetMs(t, seg, preMs[i])
             clock.srcIn = media?.let { it.srcIn - preMs[i] / 1000.0 } ?: (seg.src as SegSrc.Still).sec; clock.posSec = target / 1000.0; clock.item = seg.src.item
-            clock.seg = media?.let { LayerClock.SegTime(seg.start, it.srcIn, it.speed, seg.end, seg.cut) }
+            clock.seg = clocks[i]
+            // (let go of its decoder: it may stand on the very place wanted, and no seek would start it)
+            if (resting[0] && drag == null) { seekLayer(i, target.coerceAtLeast(0L)); lastSeek = now; continue }
+            // Observe the actual TextureView on the existing frame loop.
+            // isPlaying and item transitions alone do not prove a new picture.
+            if (!preRolling && !handoff && playback != null && media != null &&
+                player.currentMediaItemIndex == i) {
+                val end = currentCuts?.endFor(seg)
+                if (end != null && confirmed != i && drawnIndex == i) {
+                    val stamp = view?.surfaceTexture?.timestamp ?: 0L
+                    val pts = released.ptsAt(stamp)
+                    val inItem = pts != null && receipt.inRange(clock.itemUs(pts, clipStartMs[i]),
+                        released.stepUs(), preMs[i], target)
+                    if (receipt.matches(i, stamp, inItem, pts != null)) confirmed = i
+                }
+                val visible = state.playing && main?.isPlaying == true &&
+                    !se.gendut.klipp.engine.BackgroundWork.exporting
+                val coveredNow = visible && end != null && Math.round(t * 1e6) < end
+                val missing = coveredNow && confirmed != i
+                when (recovery.poll(now, missing, coveredNow && player.playerError != null)) {
+                    LayerRecovery.Action.WAIT -> Unit
+                    LayerRecovery.Action.RETRY -> {
+                        CrashReport.note("layer ${layer.name}: retry item $i (missing=$missing)")
+                        drawnIndex = -1
+                        invalidatePicture()
+                        player.stop()
+                        seekLayer(i, target)
+                        lastSeek = now
+                        continue
+                    }
+                    LayerRecovery.Action.STOP -> {
+                        state.playing = false
+                        playback.onError(Str.t(R.string.playback_decoder_failed))
+                        continue
+                    }
+                }
+            }
             // (once going it keeps going while the main player plays: its reported position often stands still for a few
             // display frames although it plays on – the layer was paused, and often sought, at each of those)
             val run = media != null && state.playing && (main == null || advancing || player.playWhenReady && main.isPlaying)
@@ -614,22 +941,35 @@ private fun LayerVideo(
             // position (Media3 shows that one – the next slot's frame, measured on the vivo). The playhead stays; the layer
             // is sought before the slot and its grid shows only the slot's frame; the sync below stays out of it meanwhile
             val fpsP = controller.snapshot.fps
+            if (drag != null && media != null) {
+                seekDrag(t, i, now, fpsP)
+                continue
+            }
             if (!state.playing && media != null && gridOn.get() && fpsP > 0.0 && !handoff && t >= seg.start - 1e-6) {
                 val g = se.gendut.klipp.engine.FrameGrid(fpsP)
                 val k = Math.round(t * fpsP)
+                val firstSlot = k == Math.round(seg.start * fpsP)
                 val key = i * 1_000_000_000L + k
                 val itemStart = seg.start - preS(i)
                 // (a seek to where the player stands is ignored – no flush, no frames: first a millisecond away)
                 fun pickSeek(r: se.gendut.klipp.engine.PausedPick.Request, ms: Long) {
-                    val same = player.currentMediaItemIndex == i && player.currentPosition == ms
-                    pick.request(if (same) r.copy(flushes = 2) else r)
+                    // (a restart is never ignored: once, straight there. Its flushes can't be counted – two restarts in a row
+                    // gave one, and the pick waited for the other until it gave up (F0928) – the player tells when it is done)
+                    val restart = restarts(i)
+                    val same = !restart && player.currentPosition == ms
+                    val request = r.copy(flushes = if (same) 2 else 1, restart = restart)
+                    pick.request(request)
                     if (same) seekLayer(i, ms + 1)
                     seekLayer(i, ms); lastSeek = now
+                    // (delivered on the playback thread, in order after the restart's stop, seek and prepare)
+                    if (restart) player.createMessage { _, _ -> pick.restarted(request) }.send()
                 }
                 fun fallback(why: String) {
-                    pick.clear(); pickDone = true
+                    pick.clear(); pickDone = true; pickDoneAt = now; pickStamp = view?.surfaceTexture?.timestamp ?: 0L
                     TRACE.log("pick", "layer=${layer.name} fallback $why")
-                    seekLayer(i, target); lastSeek = now
+                    se.gendut.klipp.CrashReport.note("layer ${layer.name} paused at %.3f s: %s – sought plainly".format(java.util.Locale.ROOT, t, why))
+                    // (paused: down to the slot's frame, as the sync below does it – see LayerSync.pausedMs)
+                    seekLayer(i, LayerSync.pausedMs(g.timeOf(k) / 1e6, seg, preMs[i])); lastSeek = now
                 }
                 fun attempt(): Boolean {
                     val backs = se.gendut.klipp.engine.PausedSeek.backs(fpsP)
@@ -640,35 +980,58 @@ private fun LayerVideo(
                         listOfNotNull(itemStart.takeIf { slotSec - it <= se.gendut.klipp.engine.PausedSeek.MAX_BACK_S })
                     val from = starts.getOrNull(pickAttempt) ?: return false
                     pickFromStart = from <= itemStart + 1e-6
-                    pickSeek(se.gendut.klipp.engine.PausedPick.Request(pickGen, pickSlotUs, pickFromStart, stepUs = g.stepUs), LayerSync.targetMs(from, seg, preMs[i]).coerceAtLeast(0)); pickSeeks++
+                    pickSeek(se.gendut.klipp.engine.PausedPick.Request(pickGen, pickSlotUs, pickFromStart, firstSlot = firstSlot, stepUs = g.stepUs), LayerSync.targetMs(from, seg, preMs[i]).coerceAtLeast(0)); pickSeeks++
                     return true
                 }
                 if (repick.intValue != seenRepick) { seenRepick = repick.intValue; pickKey = Long.MIN_VALUE }
                 if (key != pickKey) {
                     pickActive.set(true)
                     pickKey = key; pickGen++; pickAttempt = 0; pickSeeks = 0; pickDone = false; pickSlotUs = g.timeOf(k); pickAt = now
+                    pickDoneAt = 0L
+                    // (a layer that can't be seen here keeps no still waiting)
+                    if (seg.alpha(t) > 0f) state.layersPicking[pickName] = key else state.layersPicking.remove(pickName)
                     pickFoundUs = Long.MIN_VALUE
                     pickResult.set(null)
                     if (player.playWhenReady) player.playWhenReady = false
                     if (!attempt()) fallback("no attempt")
                 } else if (!pickDone) {
-                    val r = pickResult.getAndSet(null)
+                    val result = pickResult.getAndSet(null)
+                    val r = result?.first
                     when {
                         r != null && r.gen != pickGen -> {}
-                        r is se.gendut.klipp.engine.PausedPick.Result.Found -> { pickDone = true; pickFoundUs = r.frameUs }
+                        r is se.gendut.klipp.engine.PausedPick.Result.Found -> {
+                            pickDone = true
+                            pickDoneAt = now
+                            pickFoundUs = r.frameUs
+                            // The texture may already have arrived by this UI tick. The grid
+                            // posted Found before its output was released to the surface.
+                            val stamp = view?.surfaceTexture?.timestamp ?: 0L
+                            pickStamp = PickShown.baseline(stamp, result!!.second, released.ptsAt(stamp) != null)
+                        }
                         r is se.gendut.klipp.engine.PausedPick.Result.Exact -> {
                             val ms = LayerSync.frameMs(r.frameUs, seg, preMs[i])
                             if (++pickSeeks > 6) fallback("too many seeks") else {
-                                pickSeek(se.gendut.klipp.engine.PausedPick.Request(pickGen, pickSlotUs, pickFromStart, exactUs = r.frameUs, stepUs = g.stepUs), ms.coerceAtLeast(0))
+                                pickSeek(se.gendut.klipp.engine.PausedPick.Request(pickGen, pickSlotUs, pickFromStart, exactUs = r.frameUs, firstSlot = firstSlot, stepUs = g.stepUs), ms.coerceAtLeast(0))
                             }
                         }
                         r is se.gendut.klipp.engine.PausedPick.Result.Earlier -> { pickAttempt++; if (pickSeeks > 6 || !attempt()) fallback("no attempt left") }
                         now - pickAt > 2000 -> fallback("no frame in time")
                     }
                 }
-                if (pickDone) idle()
+                if (pickDone && state.layersPicking.containsKey(pickName)) {
+                    // done once the frame is on the surface (a new frame there; the same picture again – a slot sharing
+                    // its source frame – keeps the stamp: a short wait), or a plain seek's frame has had time to come
+                    if (PickShown.done(view?.surfaceTexture?.timestamp ?: 0L, pickStamp, pickFoundUs != Long.MIN_VALUE, now - pickDoneAt))
+                        state.layersPicking.remove(pickName)
+                    else continue
+                }
+                if (pickDone) {
+                    paused.picked(i, k)
+                    idle()
+                }
                 continue
-            } else if (pickKey != Long.MIN_VALUE) {
+            } else if (pickKey != Long.MIN_VALUE || pick.dragging) {
+                state.layersPicking.remove(pickName)
                 // left the paused pick (playing, or a still): the layer stood before the slot – back to the playhead.
                 // Played from there: to the frame it shows instead. A paused player shows the first frame after a seek at
                 // once – from the playhead that is the next slot's (or a later one's), and it stood there while the main
@@ -679,10 +1042,13 @@ private fun LayerVideo(
                 val ph = se.gendut.klipp.playheadSec(state.playhead)
                 val fromShown = state.playing && pickDone && pickFoundUs != Long.MIN_VALUE && media != null && fpsP > 0.0 &&
                     pickKey == i * 1_000_000_000L + Math.round(ph * fpsP) && LayerSync.startsFromShown(pickFoundUs, pickSlotUs)
-                if (TRACE.on) TRACE.log("pick", "layer=${layer.name} leave playing=${state.playing} found=$pickFoundUs slot=$pickSlotUs t=$t fromShown=$fromShown")
+                TRACE.log("pick", "layer=${layer.name} leave playing=${state.playing} found=$pickFoundUs slot=$pickSlotUs t=$t fromShown=$fromShown")
                 pick.clear(); pickKey = Long.MIN_VALUE; pickActive.set(false)
                 if (media != null) {
-                    val ms = if (fromShown) LayerSync.frameMs(pickFoundUs, seg, preMs[i]) else target
+                    // (paused – a drag just over: down to the slot's frame, see LayerSync.pausedMs; rounded to the nearest
+                    // millisecond the seek passed it, and the layer stood on the next one)
+                    val ms = if (fromShown) LayerSync.frameMs(pickFoundUs, seg, preMs[i])
+                        else if (!state.playing) LayerSync.pausedMs(if (fpsP > 0.0) Math.round(t * fpsP) / fpsP else t, seg, preMs[i]) else target
                     // (the pick may have left it on that very millisecond: a seek there is ignored – no flush, and the grid
                     // holds the frames after the pick's – first a millisecond away)
                     if (player.currentMediaItemIndex == i && player.currentPosition == ms) seekLayer(i, ms + 1)
@@ -694,16 +1060,29 @@ private fun LayerVideo(
             }
             if (run && fromShownHeld) { rate.start(startLateMs); rateFromNs = System.nanoTime(); rateSeg = i }
             if (run || !state.playing) fromShownHeld = false
+            val wantMs = if (!run && media != null) LayerSync.pausedMs(if (fpsP > 0.0) Math.round(t * fpsP) / fpsP else t, seg, preMs[i]) else target
             val d = if (fromShownHeld) LayerSync.Decision(null) else LayerSync.decide(
-                curIndex = player.currentMediaItemIndex, curMs = player.currentPosition, wantIndex = i, wantMs = target,
+                curIndex = player.currentMediaItemIndex, curMs = player.currentPosition, wantIndex = i,
+                wantMs = wantMs,
                 running = run, ready = player.playbackState == Player.STATE_READY, msSinceSeek = now - lastSeek,
             )
+            // A plain paused seek shows the first sample at or after its position. Moving forward
+            // within that interval can leave both the stamp and first-frame count unchanged.
+            val sameSample = if (!state.playing && !handoff && d.seekMs != null &&
+                player.currentMediaItemIndex == i && drawnIndex == i && player.playbackState == Player.STATE_READY) {
+                val stamp = view?.surfaceTexture?.timestamp ?: 0L
+                val pts = released.ptsAt(stamp)
+                pts != null && paused.repeats(i, stamp, player.currentPosition, wantMs, clock.itemUs(pts, clipStartMs[i]))
+            } else false
             if (d.seekMs != null && handoff && handHid.isNotEmpty() && !handDown) {
                 // the edit point layer has the main player's film off: a seek would hide it (until its frame comes) and
                 // show the main player's picture without film – it stands down instead, still showing, see above
                 if (handReadyAt == 0L) { handReadyAt = now; unhide(); handFilmBase = filmedOf(handHid) }
                 handForced = true
             } else d.seekMs?.let { seekLayer(i, it); lastSeek = now; stats.seeks++; TRACE.log("seek", "layer=${layer.name} sync idx=$i ms=$it t=$t cur=${player.currentMediaItemIndex}/${player.currentPosition} state=${player.playbackState} drawn=$drawnIndex err=${player.playerError?.errorCodeName}") }
+            if (!state.playing && !handoff && player.currentMediaItemIndex == i &&
+                (d.seekMs != null || abs(player.currentPosition - wantMs) <= LayerLanding.TOLERANCE_MS))
+                paused.plain(i, Math.round(t * fpsP), sameSample)
             if (player.playWhenReady != run) player.playWhenReady = run
             if (run && player.isPlaying && d.seekMs == null) stats.record(player.currentPosition - target)
             if (!handoff && run && player.isPlaying && main?.isPlaying == true && d.seekMs == null && lastSeek != now && fpsP > 0.0) {
@@ -724,16 +1103,90 @@ private fun LayerVideo(
                 }
             } else if (!run || lastSeek == now) { rate.reset(); rateFromNs = 0L }
             if (!state.playing && d.seekMs == null && player.playbackState != Player.STATE_BUFFERING) idle()
-        } } finally { unhide() }
+        } } finally {
+            if (state.dragSeeks[pickName] === dispatch) state.dragSeeks.remove(pickName)
+            unhide()
+            state.layersPicking.remove(pickName)
+        }
+    }
+    // whether this layer's surface has a picture where the playhead stands (full screen's stand-in waits for it: a new
+    // surface and a new player – the layers came one after another over black)
+    if (!handoff) DisposableEffect(layer, player) {
+        val ready = {
+            val t = se.gendut.klipp.playheadSec(state.playhead).let { p -> lastFrameAt(controller.snapshot)?.let { minOf(p, it) } ?: p }
+            val i = segs.indices.indexOfFirst { k -> previewContains(t, segs[k].start, segs[k].end) }
+            i < 0 || segs[i].alpha(t) <= 0f || (!resizing[0] && drawnIndex == i && (view?.surfaceTexture?.timestamp ?: 0L) != 0L)
+        }
+        // Register at composition, before the next display tick can start a pick or a plain seek.
+        val atTarget = {
+            val t = (state.dragTarget ?: state.monitorTime()).let { p -> lastFrameAt(controller.snapshot)?.let { minOf(p, it) } ?: p }
+            val i = segs.indices.indexOfFirst { k -> previewContains(t, segs[k].start, segs[k].end) }
+            i < 0 || segs[i].alpha(t) <= 0f || (!resizing[0] && drawnIndex == i &&
+                player.currentMediaItemIndex == i && player.playbackState != Player.STATE_BUFFERING &&
+                paused.shown(i, Math.round(t * controller.snapshot.fps), view?.surfaceTexture?.timestamp ?: 0L))
+        }
+        val atDrag: (Double) -> Boolean? = check@{ t ->
+            val i = segs.indexOfFirst { previewContains(t, it.start, it.end) }
+            if (i < 0 || segs[i].alpha(t) <= 0f) return@check null
+            val stamp = view?.surfaceTexture?.timestamp ?: 0L
+            val fps = controller.snapshot.fps
+            val slot = Math.round(t * fps)
+            if (resizing[0] || drawnIndex != i || player.currentMediaItemIndex != i ||
+                player.playbackState != Player.STATE_READY || !paused.shown(i, slot, stamp, drag = segs[i].src is SegSrc.Media))
+                return@check false
+            // A late texture from the seek before a timeout must not open the next gate.
+            val pts = released.ptsAt(stamp)?.let { clock.timelineUs(it) }
+            pts == null || Math.round(pts * fps / 1e6) == slot
+        }
+        // Layer film receives file PTS relative to this renderer's own start.
+        val filmUs: (Long, Double) -> Long? = { id, at ->
+            val base = clock.baseUs
+            if (base == Long.MIN_VALUE) null else segs.firstOrNull { it.clip?.id == id && previewContains(at, it.start, it.end) }
+                ?.sourceAt(at)?.let { Math.round(it * 1e6) - base }
+        }
+        val surface: (Double) -> ((Long) -> Boolean)? = surface@{ t ->
+            val seg = segs.firstOrNull { previewContains(t, it.start, it.end) } ?: return@surface null
+            if (seg.alpha(t) <= 0f || seg.src !is SegSrc.Media) return@surface null
+            val fps = controller.snapshot.fps
+            val slot = Math.round(t * fps)
+            return@surface { stamp -> released.ptsAt(stamp)?.let { clock.timelineUs(it) }?.let { Math.round(it * fps / 1e6) } == slot }
+        }
+        state.dragSurfaces[layer.name] = surface
+        state.layerFilmUs[layer.name] = filmUs
+        state.dragLayers[layer.name] = atDrag
+        state.layerAtTarget[layer.name] = atTarget
+        state.layersReady[layer.name] = ready
+        // A pre-rolled texture or a cut still waiting for its receipt is drawn transparent.
+        val visible = {
+            val i = active
+            val seg = segs.getOrNull(i)
+            seg != null && !preRolling && drawnIndex == i && player.currentMediaItemIndex == i &&
+                receipt.fresh(view?.surfaceTexture?.timestamp ?: 0L) &&
+                (confirmed == i || Math.round(state.monitorTime() * 1e6) >= (currentCuts?.endFor(seg) ?: 0L))
+        }
+        playback?.visibleLayers?.set(layer.name, visible)
+        onDispose {
+            playback?.visibleLayers?.remove(layer.name, visible)
+            if (state.dragSurfaces[layer.name] === surface) state.dragSurfaces.remove(layer.name)
+            if (state.layerFilmUs[layer.name] === filmUs) state.layerFilmUs.remove(layer.name)
+            if (state.dragLayers[layer.name] === atDrag) state.dragLayers.remove(layer.name)
+            if (state.layerAtTarget[layer.name] === atTarget) state.layerAtTarget.remove(layer.name)
+            if (state.layersReady[layer.name] === ready) state.layersReady.remove(layer.name)
+        }
     }
     val seg = segs.getOrNull(active)
     val c = seg?.clip
     // the clip's grade and the timeline look in the layer's player (the active or prepared segment, see cue)
     val gc = segs.getOrNull(cue)?.clip
-    val grade = gc?.let { gradeOf(it.id) }
+    // Do not restart the old layer's effects during the grade debounce.
+    val grade = gc?.let {
+        val live = gradeOf(it.id)
+        val planned = playback?.planGrades?.get(it.id)
+        if (playback != null && PictureSwitch.routeChanged(planned?.layer, live?.layer)) planned else live
+    }
     // the effects are only replaced when the nodes (or the look) change – the values are read live from LiveGrades
-    // (same key as the main player: nodes, tracking and stabilization)
-    val structure = grade?.let { g -> se.gendut.klipp.engine.LiveGrades.structureOf(g) }
+    // (as the main player's key: nodes, tracking and stabilization – but not the blend mode, which is drawn below)
+    val structure = PictureSwitch.effectStructure(grade)
     // as in the main player: 4K material is brought down to the preview size before the grade and the film (same
     // picture as there; at the original's size the film took several times as long – the edit point layer fell
     // hundreds of milliseconds behind with diffusion and halation on originals)
@@ -766,7 +1219,7 @@ private fun LayerVideo(
     val headroomRef = remember { java.util.concurrent.atomic.AtomicReference<Pair<List<Pair<Double, Boolean>>, Int>>(emptyList<Pair<Double, Boolean>>() to -1) }
     headroomRef.set(headroomSegs to active)
     val anyHeadroom = headroomSegs.any { it.second }
-    LaunchedEffect(gc?.id, structure, look, scaleShort, offGrid, anyHeadroom, filmRef, sizesRev) {
+    LaunchedEffect(gc?.id, structure, look, scaleShort, projectFps, offGrid, anyHeadroom, filmRef, sizesRev) {
         if (gc != null && grade != null) se.gendut.klipp.engine.LiveGrades.publish(mapOf(gc.id to grade))
         // tracked windows: the frame's source time (see LayerClock)
         // always (live): a window tracked afterwards follows along without the effects being rebuilt
@@ -795,12 +1248,16 @@ private fun LayerVideo(
                 { line: String -> TRACE.log("grid", "layer=$layerName $line") }, { TRACE.on }, { clock.seg?.cut == true }, pick)
         }
         gridOn.set(grid != null)
+        faults?.effectsChanged(android.os.SystemClock.uptimeMillis())
+        if (player.playerError != null) repick.intValue++
         runCatching { player.setVideoEffects(listOfNotNull(grid?.select, down) + fx + listOfNotNull(grid?.present)) }
         repaintLayer()
     }
     // (and when a LUT's file changes – imported under a name in use: the layer's passes take its values again, and a
     // paused layer is drawn again as the main player's frame is)
-    LaunchedEffect(grade, se.gendut.klipp.engine.LutStore.revision) {
+    // (not for a blend mode: the layer's own frame is the same, and a seek at every press left it without one)
+    val painted = se.gendut.klipp.engine.BlendRoutes.withoutBlend(grade)
+    LaunchedEffect(painted, se.gendut.klipp.engine.LutStore.revision) {
         if (gc == null || grade == null) return@LaunchedEffect
         se.gendut.klipp.engine.LiveGrades.publish(mapOf(gc.id to grade))
         repaintLayer()
@@ -809,7 +1266,26 @@ private fun LayerVideo(
     // (held as Any: a value typed RuntimeShader – an Android 13 class – was type-checked even when null, and Android 10
     // looks the class up before the null check: the layer crashed the app as soon as two video tracks overlapped)
     val blurShader: Any? = remember { if (android.os.Build.VERSION.SDK_INT >= 33) TransitionBlurApi33.shader() else null }
-    BoxWithConstraints(Modifier.fillMaxSize()) {
+    // A SurfaceView and a TextureView can land on different refreshes. At
+    // a cut onto an upper layer, draw its empty background in the same UI
+    // frame as its texture. A scaled or translucent shot still gets black
+    // behind it, and real video underneath remains visible once it starts.
+    val backdropUntil = seg?.let { covered?.endFor(it) }
+    fun awaitingTexture() = backdropUntil != null && state.playing && confirmed != active &&
+        Math.round(state.monitorTime() * 1e6) < backdropUntil
+    val background = if (backdropUntil == null) Modifier else Modifier.drawBehind {
+        if (state.playing && !awaitingTexture() && drawnIndex == active && !preRolling &&
+            Math.round(state.monitorTime() * 1e6) < backdropUntil) {
+            drawRect(androidx.compose.ui.graphics.Color.Black)
+            // Let the UI submit this frame before allowing synthetic black
+            // onto the independent main surface. Never reveal the old V1
+            // through a shrinking V2 when the next lower picture starts.
+            view?.let { texture ->
+                covered?.scheduleBackdrop(backdropUntil)?.let { texture.postOnAnimation(it) }
+            }
+        }
+    }
+    BoxWithConstraints(Modifier.fillMaxSize().then(background)) {
         val boxW = constraints.maxWidth.toFloat()
         val boxH = constraints.maxHeight.toFloat()
         val s = boxW / plan.width
@@ -823,11 +1299,18 @@ private fun LayerVideo(
             Modifier.align(Alignment.Center).size(w, h)
                 .graphicsLayer {
                     // read in the layer's draw phase: follows the keyframes frame by frame without recomposition
-                    val c = c?.at(state.playhead.toDouble())
-                    this.alpha = if (seg == null || drawnIndex != active || preRolling || (handoff && !state.playing && !holding) ||
-                        (handoff && se.gendut.klipp.engine.CutTrace.mode == 2)) 0f else seg.alpha(state.playhead.toDouble())
+                    val frameTime = (state.dragTarget ?: state.monitorTime()).let { t ->
+                        if (state.playing) t else lastFrameAt(controller.snapshot)?.let { minOf(t, it) } ?: t
+                    }
+                    val c = c?.at(frameTime)
+                    this.alpha = if (seg == null || awaitingTexture() || drawnIndex != active || preRolling || (handoff && !state.playing && !holding) ||
+                        (handoff && se.gendut.klipp.engine.CutTrace.mode == 2)) 0f else seg.alpha(frameTime)
                     // the blend mode (the program image is then drawn in a TextureView, see ProgramSurface): like the compositor's in the export
-                    val bm = seg?.clip?.let { cl -> gradeOf(cl.id)?.layer?.blend }?.let(::composeBlend)
+                    // (read here, in the draw phase: a press on a layer of its own is only a new drawing, see drawnBlend)
+                    val bm = seg?.clip?.let { cl ->
+                        if (playback == null) gradeOf(cl.id)?.layer?.blend
+                        else PictureSwitch.drawnBlend(playback.planGrades[cl.id]?.layer, gradeOf(cl.id)?.layer, cl.id in playback.planApart)
+                    }?.let(::composeBlend)
                     blendMode = bm ?: androidx.compose.ui.graphics.BlendMode.SrcOver
                     compositingStrategy = if (bm != null) androidx.compose.ui.graphics.CompositingStrategy.Offscreen else androidx.compose.ui.graphics.CompositingStrategy.Auto
                     if (c != null) {
@@ -838,7 +1321,7 @@ private fun LayerVideo(
                         rotationZ = c.rotation.toFloat()
                     }
                     // a fade's geometry, if any (transitions between two clips come pre-rendered – see RenderCache.playPlan)
-                    val g = if (handoff) null else seg?.geomAt(state.playhead.toDouble())
+                    val g = if (handoff) null else seg?.geomAt(frameTime)
                     if (g != null && !g.identity) {
                         // a mirrored picture is moved in the shader: it has to reach beyond its own edges
                         val shaded = g.mirror && blurShader != null && android.os.Build.VERSION.SDK_INT >= 33
@@ -897,7 +1380,13 @@ private class LayerVideoRenderer(b: androidx.media3.exoplayer.video.MediaCodecVi
         context: android.content.Context, videoFrameReleaseControl: androidx.media3.exoplayer.video.VideoFrameReleaseControl,
     ): androidx.media3.exoplayer.video.PlaybackVideoGraphWrapper {
         ramp.control = videoFrameReleaseControl
+        if (ramp.maxUs == LAYER_EARLY_US) videoFrameReleaseControl.useTextureClock()
         return super.createPlaybackVideoGraphWrapper(context, videoFrameReleaseControl).also { it.setRequestOpenGlToneMapping(true) }
+    }
+
+    override fun getDurationToProgressUs(positionUs: Long, elapsedRealtimeUs: Long, registered: Boolean): Long {
+        val delay = super.getDurationToProgressUs(positionUs, elapsedRealtimeUs, registered)
+        return if (ramp.highRate && state == androidx.media3.exoplayer.Renderer.STATE_STARTED) minOf(delay, 3000L) else delay
     }
 
     override fun onStarted() { ramp.start(); super.onStarted() }
@@ -914,6 +1403,7 @@ private class LayerVideoRenderer(b: androidx.media3.exoplayer.video.MediaCodecVi
  */
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 internal class EarlyRamp(val maxUs: Long) {
+    @Volatile var highRate = false
     @Volatile var control: androidx.media3.exoplayer.video.VideoFrameReleaseControl? = null
     private var lastReleaseNs = 0L
 
@@ -947,6 +1437,55 @@ internal class EarlyRamp(val maxUs: Long) {
  * read from the same screen frames) – it hands its frames out earlier.
  */
 private const val HANDOFF_EARLY_US = 35_000L
+/** A position changes synchronously on seek. Its picture can be several display ticks behind. */
+internal class LayerLanding {
+    companion object { const val TOLERANCE_MS = 15L }
+    private var item = -1
+    private var slot = Long.MIN_VALUE
+    private var before = 0L
+    private var firstItem = -1
+    private var pending = false
+    private var moving = false
+
+    fun clear() { item = -1; pending = false }
+    fun seek(stamp: Long) {
+        item = -1
+        before = stamp
+        firstItem = -1
+        pending = true
+    }
+    fun first(index: Int) { firstItem = index }
+    fun picked(index: Int, k: Long) {
+        pending = false
+        plain(index, k)
+    }
+    // A neighbouring slot within the seek tolerance needs no new frame, but cannot
+    // discharge a seek still in flight. A repeated source frame can keep its timestamp.
+    fun plain(index: Int, k: Long, repeated: Boolean = false, drag: Boolean = false) {
+        moving = drag
+        item = index
+        slot = k
+        if (repeated) pending = false
+    }
+    fun repeats(index: Int, stamp: Long, currentMs: Long, targetMs: Long, displayedUs: Long): Boolean =
+        shown(index, slot, stamp) && currentMs <= targetMs && targetMs * 1000 <= displayedUs
+    fun shown(index: Int, k: Long, stamp: Long, drag: Boolean = false): Boolean =
+        moving == drag && item == index && slot == k && stamp != 0L && (!pending || firstItem == index || stamp != before)
+}
+
+/** When a paused layer's pick counts as shown (see EditorState.layersPicking). */
+internal object PickShown {
+    fun baseline(stamp: Long, foundNs: Long, knownRelease: Boolean) =
+        if (knownRelease && stamp >= foundNs) 0L else stamp
+
+    /** A pick's frame found: at most this long to reach the surface (a slot repeating its picture keeps its stamp). */
+    const val FOUND_MS = 400L
+    /** After a pick gave up and sought plainly: this long for that seek's frame. */
+    const val FALLBACK_MS = 1500L
+    /** [stamp]: the surface's frame now, [stampAtStart] when the pick was seen done; [found]: it found the slot's frame. */
+    fun done(stamp: Long, stampAtStart: Long, found: Boolean, msSinceDone: Long): Boolean =
+        (stamp != 0L && stamp != stampAtStart) || msSinceDone >= (if (found) FOUND_MS else FALLBACK_MS)
+}
 private const val LAYER_EARLY_US = 65_000L
 /** A layer player waiting for its next segment stands at most this far (ms) into it. */
 private const val PREPARED_MS = 20L
@@ -1039,7 +1578,7 @@ private fun clipBox(bs: Seg, t: Double, plan: LayerPlan, size: Pair<Int, Int>): 
 }
 
 /** A clip's blend mode as Compose's (null = normal). */
-private fun composeBlend(b: se.gendut.klipp.engine.BlendMode): androidx.compose.ui.graphics.BlendMode? = when (b) {
+internal fun composeBlend(b: se.gendut.klipp.engine.BlendMode): androidx.compose.ui.graphics.BlendMode? = when (b) {
     se.gendut.klipp.engine.BlendMode.NORMAL -> null
     se.gendut.klipp.engine.BlendMode.MULTIPLY -> androidx.compose.ui.graphics.BlendMode.Multiply
     se.gendut.klipp.engine.BlendMode.SCREEN -> androidx.compose.ui.graphics.BlendMode.Screen
@@ -1051,41 +1590,55 @@ private fun composeBlend(b: se.gendut.klipp.engine.BlendMode): androidx.compose.
     se.gendut.klipp.engine.BlendMode.DIFFERENCE -> androidx.compose.ui.graphics.BlendMode.Difference
 }
 
-/** Titles and captions drawn by the app, in step with the playhead. */
+/** The pictures with transparency of [layers] (the lowest first), in step with the playhead (see [PictureOverlays]). */
 @Composable
-private fun OverlayText(plan: LayerPlan, state: EditorState, controller: ProjectController) {
+private fun PictureLayers(layers: List<Layer>, plan: LayerPlan, state: EditorState, controller: ProjectController, planned: Map<Long, se.gendut.klipp.engine.ClipGrade>?,
+                          apart: Set<Long>, gradeOf: (Long) -> se.gendut.klipp.engine.ClipGrade?) {
     val hw = plan.width / 2
     val hh = plan.height / 2
     val ctx = androidx.compose.ui.platform.LocalContext.current
     // a picture's blend mode, as the export's compositor (the program image is then in a TextureView: usesBlendModes)
-    val grades = LocalGradeState.current?.grades
+    val grades = planned ?: LocalGradeState.current?.grades
     Canvas(Modifier.fillMaxSize()) {
-        // read in the draw phase: during playback only the drawing is redone, nothing is recomposed every frame
-        // (at – or past – the timeline's very end: its last frame's titles and captions, as the picture under them – lastFrameAt)
-        // (while scrubbing with the picture behind: the picture's time – a title never over another clip's picture)
-        val t = (state.pictureAt ?: state.playhead).toDouble().let { p -> lastFrameAt(controller.snapshot)?.let { minOf(p, it) } ?: p }
-        // titles that follow a tracked object are redrawn when the tracking or the link changes
-        se.gendut.klipp.engine.TitleFollow.revision
+        // (the time as [OverlayText] reads it, in the draw phase)
+        val t = state.overlayTime().let { p -> lastFrameAt(controller.snapshot)?.let { minOf(p, it) } ?: p }
         // pictures with transparency in the tracks above the storyline (a logo), the lowest first: fitted in the frame,
         // then the clip's motion and opacity – a layer's player shows video, without transparency (the export
         // composes them itself, as it does the titles)
         PictureOverlays.revision
-        for (l in plan.layers.dropLast(1).asReversed()) for (sg in l.segs) {
-            if (t < sg.start - 5e-4 || t >= sg.end) continue
+        for (l in layers) for (sg in l.segs) {
+            if (!previewContains(t, sg.start, sg.end)) continue
             val f = PictureOverlays.fileOf(controller, sg) ?: continue
             val img = PictureOverlays.get(ctx, f, hw, hh) ?: continue
             val c = sg.clip?.at(t)
             val mx = if (c?.x != null) (c.x / plan.width * 2 - 1).toFloat() else 0f
             val my = if (c?.y != null) (1 - c.y / plan.height * 2).toFloat() else 0f
             val k = ((c?.scale ?: 100.0) / 100.0).toFloat()
-            val bm = sg.clip?.let { cl -> grades?.get(cl.id)?.layer?.blend }?.let(::composeBlend) ?: androidx.compose.ui.graphics.BlendMode.SrcOver
+            val bm = sg.clip?.let { cl -> PictureSwitch.drawnBlend(grades?.get(cl.id)?.layer, gradeOf(cl.id)?.layer, cl.id in apart) }
+                ?.let(::composeBlend) ?: androidx.compose.ui.graphics.BlendMode.SrcOver
             drawPlaced(img, se.gendut.klipp.engine.Placement(0f, 0f, mx, my, k, -(c?.rotation ?: 0.0).toFloat(), sg.alpha(t)), hw, hh, bm)
         }
+    }
+}
+
+/** Titles and captions drawn by the app, in step with the playhead. */
+@Composable
+private fun OverlayText(plan: LayerPlan, state: EditorState, controller: ProjectController) {
+    val hw = plan.width / 2
+    val hh = plan.height / 2
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    Canvas(Modifier.fillMaxSize()) {
+        // read in the draw phase: during playback only the drawing is redone, nothing is recomposed every frame
+        // (at – or past – the timeline's very end: its last frame's titles and captions, as the picture under them – lastFrameAt)
+        // (while scrubbing with the picture behind: the picture's time – a title never over another clip's picture)
+        val t = state.overlayTime().let { p -> lastFrameAt(controller.snapshot)?.let { minOf(p, it) } ?: p }
+        // titles that follow a tracked object are redrawn when the tracking or the link changes
+        se.gendut.klipp.engine.TitleFollow.revision
         for (captions in OVERLAY_KINDS) {
             // the playhead is a Float: a frame's time can come out a hair before the title's start – the same margin as the clips.
             // Titles: every one that shows (two during a dissolve), in start order. Captions: one per lane – a caption's
             // word steps follow on each other (the latest), captions of several tracks at the same time each show
-            val shown = plan.overlays.filter { (it.overlay is Overlay.Caption) == captions && it.shows(t, 5e-4) }
+            val shown = plan.overlays.filter { (it.overlay is Overlay.Caption) == captions && it.shows(t, OverlayItem.MARGIN) }
             for (item in if (captions) se.gendut.klipp.engine.overlayLanes(shown).mapNotNull { it.lastOrNull() } else shown) {
                 val half = when (val o = item.overlay) {
                     is Overlay.Title -> Overlay.Title(o.t.copy(size = o.t.size / 2, x = o.t.x?.div(2), y = o.t.y?.div(2)))
@@ -1172,7 +1725,8 @@ internal object Handoff {
             val c = s.clip
             if (c != null && ((c.at(s.start).opacity) < 99.95 || (c.at(minOf(s.end, s.start + SEC)).opacity) < 99.95)) continue
             if (!usable(s)) continue
-            out += Seg(s.start, minOf(SEC, s.dur), s.src, s.clip, null)
+            // (a clip taken up mid-way keeps that: its first frame isn't pinned to the cut, see Seg.cut)
+            out += Seg(s.start, minOf(SEC, s.dur), s.src, s.clip, null, cut = s.cut)
         }
         return if (out.isEmpty()) null else Layer("klippbyten", out)
     }
@@ -1195,8 +1749,204 @@ internal object Alternate {
     }
 }
 
+/**
+ * A layer's player waits ready on its next segment however far off it is, and after its last one it stays as it stopped –
+ * with its decoder. While the preview is short of codecs (BackgroundWork.previewFirst) one with nothing near lets go of it.
+ */
+internal object LayerRest {
+    /** Time enough (s) to open a heavy file and start its decoder. */
+    const val NEAR_S = 5.0
+    /** [untilNext]: how far off the next segment begins (s), null: there is none. */
+    fun rests(short: Boolean, untilNext: Double?): Boolean = short && (untilNext == null || untilNext > NEAR_S)
+}
+
+/** A layer's list of segments set anew: whether the picture on its surface is still the right one. */
+internal object LayerKeep {
+    /**
+     * Where the segment on the surface – number [at] of [old] – is in [new]: the same clip and file from the same place in
+     * both the timeline and the source (it may end elsewhere), or null.
+     */
+    fun index(old: List<Seg>, oldPre: List<Long>, at: Int, new: List<Seg>, newPre: List<Long>): Int? {
+        val a = old.getOrNull(at) ?: return null
+        val k = new.indexOfFirst { it.clip != null && it.clip?.id == a.clip?.id && it.start == a.start && it.src.item == a.src.item }
+        if (k < 0 || newPre.getOrNull(k) != oldPre.getOrNull(at)) return null
+        val b = new[k]
+        return k.takeIf { a.clip == b.clip && a.sourceAt(a.start) == b.sourceAt(b.start) }
+    }
+}
+
+/** Failed players cannot be restarted by adjusting drift. Limit attempts per
+ * item, including while paused. A first frame alone cannot rearm a rapid loop. */
+internal class LayerFault {
+    enum class Action { WAIT, RETRY, STOP }
+    private val attempted = HashSet<Int>()
+    private val recovered = HashMap<Int, Long>()
+    private var settleUntil = 0L
+    /** The tries an item has had after the phone took its codec, and until when the next one waits. */
+    private val losses = HashMap<Int, se.gendut.klipp.engine.CodecLoss.Retry>()
+    private var codecAt = 0L
+    fun reset() { attempted.clear(); recovered.clear(); settleUntil = 0L; losses.clear(); codecAt = 0L }
+    /** The codec was taken from [item]: not the file's fault – new tries of its own, a moment later, then as any failure. */
+    fun codecLost(item: Int, now: Long) {
+        val wait = losses.getOrPut(item) { se.gendut.klipp.engine.CodecLoss.Retry() }.next() ?: return
+        attempted.remove(item)
+        recovered.remove(item)
+        codecAt = now + wait
+    }
+    fun awaitsCodec(now: Long) = now < codecAt
+    private var playing = false
+    fun playing(on: Boolean) {
+        if (on && !playing) reset()
+        playing = on
+    }
+    fun effectsChanged(now: Long) { settleUntil = now + 400L }
+    fun settling(now: Long) = now < settleUntil
+    fun rendered(item: Int, now: Long) { if (item in attempted && item !in recovered) recovered[item] = now }
+    fun poll(item: Int, visible: Boolean, now: Long): Action {
+        val first = recovered[item]
+        if (attempted.add(item) || first != null && now - first >= 2000L) {
+            recovered.remove(item)
+            return Action.RETRY
+        }
+        return if (visible) Action.STOP else Action.WAIT
+    }
+}
+
+/** Missing texture at a cut where the upper layer is the only picture. */
+internal class LayerRecovery {
+    enum class Action { WAIT, RETRY, STOP }
+    private var since: Long? = null
+    private var retried = false
+    fun reset() { since = null; retried = false }
+    fun poll(now: Long, missing: Boolean, failed: Boolean): Action {
+        if (!missing) since = null
+        if (!failed) {
+            if (!missing) return Action.WAIT
+            val start = since ?: now.also { since = it }
+            if (now - start < 1500L) return Action.WAIT
+        }
+        since = null
+        if (retried) return Action.STOP
+        retried = true
+        return Action.RETRY
+    }
+}
+
+/** Evidence for the first visible texture after a layer seek or item swap. */
+internal class LayerPicture {
+    private var oldStamp = 0L
+    private var firstItem = -1
+    fun reset(stamp: Long) { oldStamp = stamp; firstItem = -1 }
+    fun first(index: Int) { firstItem = index }
+    fun fresh(stamp: Long) = stamp > 0L && stamp != oldStamp
+
+    fun inRange(itemUs: Long, stepUs: Long?, preMs: Long, targetMs: Long): Boolean =
+        EditPointFrame.covers(itemUs, stepUs, preMs * 1000) &&
+            itemUs <= targetMs * 1000 + maxOf(50_000L, stepUs ?: 0L)
+
+    // Some devices do not expose the metadata release time as a texture
+    // timestamp. Require a rendered-first-frame callback there as well.
+    fun matches(index: Int, stamp: Long, inItem: Boolean, mapped: Boolean): Boolean =
+        fresh(stamp) && (if (mapped) inItem else firstItem == index)
+}
+
+/**
+ * Only synthetic base gaps beginning at a direct cut to an upper video.
+ * Keep the original plan intact (the base can resume under that same clip).
+ * Times are absolute timeline microseconds, as in MainFrames. Never extend
+ * the backdrop across the start of another lower picture.
+ */
+internal class CoveredCuts(plan: LayerPlan, video: (Long) -> Boolean = { true }) {
+    private val ends = HashMap<Seg, Long>()
+    private val ranges: LongArray
+    val empty get() = ranges.isEmpty()
+
+    init {
+        val points = ArrayList<Long>()
+        val base = plan.layers.lastOrNull()?.segs.orEmpty()
+        val upper = plan.layers.dropLast(1).asReversed()
+        if (upper.isNotEmpty()) for ((index, outgoing) in base.withIndex()) {
+            val at = outgoing.end
+            var end = base.getOrNull(index + 1)?.start ?: plan.total
+            if (end - at <= se.gendut.klipp.engine.LiveCuts.VIDEO_GAP_EPSILON_S) continue
+            for (layer in upper) {
+                val incoming = layer.at(at)
+                if (incoming == null) {
+                    val next = layer.segs.binarySearchBy(at) { it.start }
+                    if (next < 0) layer.segs.getOrNull(-next - 1)?.let { end = minOf(end, it.start) }
+                    continue
+                }
+                if (incoming.src is SegSrc.Media && Math.round(incoming.start * 1e6) == Math.round(at * 1e6)
+                    && video(incoming.src.item)) {
+                    val a = Math.round(at * 1e6)
+                    val b = Math.round(minOf(incoming.end, end) * 1e6)
+                    if (b > a) {
+                        ends[incoming] = b
+                        points.add(a)
+                        points.add(b)
+                    }
+                }
+                break
+            }
+        }
+        ranges = points.toLongArray()
+    }
+
+    fun endFor(segment: Seg): Long? = ends[segment]
+    // One callback per cut. A loop or seek invalidates pending callbacks.
+    // Only the submitted end is read on the monitor's GL thread.
+    private var generation = 0L
+    private var scheduled = Long.MIN_VALUE
+    @Volatile private var submitted = Long.MIN_VALUE
+
+    fun resetBackdrop() {
+        generation++
+        scheduled = Long.MIN_VALUE
+        submitted = Long.MIN_VALUE
+    }
+
+    fun scheduleBackdrop(end: Long): Runnable? {
+        if (scheduled == end) return null
+        scheduled = end
+        val run = generation
+        return Runnable { if (run == generation && scheduled == end) submitted = end }
+    }
+
+    private fun gapEnd(timeUs: Long): Long {
+        val index = ranges.binarySearch(timeUs)
+        val next = if (index >= 0) index + 1 else -index - 1
+        return if (next % 2 == 1) ranges[next] else Long.MIN_VALUE
+    }
+
+    fun contains(timeUs: Long): Boolean = gapEnd(timeUs) != Long.MIN_VALUE
+
+    fun shouldHold(timeUs: Long): Boolean {
+        val end = gapEnd(timeUs)
+        return end != Long.MIN_VALUE && submitted != end
+    }
+}
+
 /** How a layer's player is kept in step with the timeline (pure logic, testable). No time stretch. */
 object LayerSync {
+    // The player reports whole milliseconds. Recover a project frame only when
+    // it maps back to that exact tick, including the stationary tick at Play.
+    // Otherwise a start at 181/30 reads as 6.033, hiding the paused V2 frame.
+    internal fun timelineSec(ms: Long, fps: Double): Double {
+        val seconds = ms / 1000.0
+        val frame = Math.round(seconds * fps) / fps
+        return if (Math.round(frame * 1000) == ms) frame else seconds
+    }
+
+    internal enum class Prepare { READY, SEEK, FLUSH }
+
+    internal fun prepare(held: Boolean, current: Int, position: Long, next: Int, target: Long): Prepare = when {
+        next < 0 -> Prepare.READY
+        current != next -> Prepare.SEEK
+        held && position == target -> Prepare.FLUSH
+        held || abs(position - target) > PREPARED_MS -> Prepare.SEEK
+        else -> Prepare.READY
+    }
+
     data class Decision(val seekMs: Long?)
 
     /**
@@ -1207,6 +1957,23 @@ object LayerSync {
     fun targetMs(t: Double, seg: Seg, preMs: Long): Long {
         val m = seg.src as? SegSrc.Media ?: return 0L
         return ((t - seg.start) * m.speed * 1000).roundToLong() + preMs
+    }
+
+    /**
+     * [targetMs] for a paused layer: rounded down. A paused seek shows the first frame at or after the position (Media3),
+     * and the slot's own frame may lie a fraction of a millisecond before the rounded slot time – a 30 fps clip on a 30
+     * fps timeline at slot 269 (8.9667 s, its frame at 2966.67 ms in the item): sought to 2967 the layer showed the next
+     * frame (3.0 s) beside the main player's right one (test 589, OnePlus, frame-coded clips). Down to the millisecond
+     * it shows the slot's frame (the one before lies a whole frame earlier).
+     */
+    fun pausedMs(t: Double, seg: Seg, preMs: Long): Long {
+        val m = seg.src as? SegSrc.Media ?: return 0L
+        // (before the segment – the edit point layer's pre-roll: as playing, never before the item)
+        if (t < seg.start) return targetMs(t, seg, preMs).coerceAtLeast(0L)
+        // in the file's milliseconds, less where the item begins (rounded there, see clipStartMs): a piece taken up mid-clip
+        // has an in point between milliseconds, and the item's 0 isn't its in point less the pre-roll exactly
+        val src = m.srcIn + (t - seg.start) * m.speed
+        return (Math.floor(src * 1000 + 1e-6).toLong() - clipStartMs(seg, preMs)).coerceAtLeast(0L)
     }
 
     /**
@@ -1237,7 +2004,7 @@ object LayerSync {
         if (curIndex != wantIndex) return Decision(if (!running || msSinceSeek > 250) wantMs + if (running) SEEK_LEAD_MS else 0 else null)
         val drift = curMs - wantMs // + = the layer is ahead
         // still (or about to start): exact frame
-        if (!running) return Decision(if (abs(drift) > 15 && (ready || msSinceSeek > 300)) wantMs else null)
+        if (!running) return Decision(if (abs(drift) > LayerLanding.TOLERANCE_MS && (ready || msSinceSeek > 300)) wantMs else null)
         if (!ready) return Decision(null)
         if (abs(drift) > SEEK_MS && msSinceSeek > 1000) return Decision(wantMs + SEEK_LEAD_MS)
         return Decision(null)
@@ -1256,6 +2023,7 @@ object LayerSync {
      */
     class Rate {
         private val d = DoubleArray(WINDOW)
+        private val ordered = DoubleArray(WINDOW)
         private var n = 0
         private var k = 0
         /** The factor on the segment's speed. */
@@ -1274,7 +2042,9 @@ object LayerSync {
         fun sample(late: Double, refreshMs: Double): Double {
             d[k] = late; k = (k + 1) % WINDOW; if (n < WINDOW) n++
             if (n < MIN_SAMPLES) return factor
-            val med = d.copyOf(n).sorted()[n / 2]
+            d.copyInto(ordered, endIndex = n)
+            java.util.Arrays.sort(ordered, 0, n)
+            val med = ordered[n / 2]
             lateMs = med
             factor = if (abs(med) <= refreshMs / 2) 1.0 else (1.0 + med / TAU_MS).coerceIn(1.0 - MAX, 1.0 + MAX)
             return factor
@@ -1413,7 +2183,7 @@ private suspend fun repaint(player: ExoPlayer) {
  * to the player's last known position is chosen.
  */
 /** Where a layer's item for segment [s] begins in its file (ms): the segment's source time less its pre-roll [preMs]. */
-private fun clipStartMs(s: Seg, preMs: Long): Long {
+internal fun clipStartMs(s: Seg, preMs: Long): Long {
     val m = s.src as? SegSrc.Media ?: (s.src as SegSrc.Still).let { st -> SegSrc.Media(st.item, st.sec, 0.0) }
     return ((m.srcIn * 1000).roundToLong() - preMs).coerceAtLeast(0L)
 }
@@ -1431,8 +2201,19 @@ internal class ReleasedFrames(private val ramp: EarlyRamp? = null, private val k
         if (TRACE.on) TRACE.log(kind, "pts=$presentationTimeUs at=$releaseTimeNs")
     }
 
+    @Synchronized fun clear() { n = 0 }
+
+    // Only count two known timestamps with another release between them.
+    @Synchronized fun skippedBetween(previous: Long, current: Long) = skippedRelease(at, n, previous, current)
+
     /** The newest frame released: its presentation time (µs) and the time it is to be shown at (ns); null = none yet. */
-    @Synchronized fun latest(): Pair<Long, Long>? = if (n == 0) null else ((n - 1) % 16).let { pts[it] to at[it] }
+    @Synchronized fun latest(byNs: Long = Long.MAX_VALUE): Pair<Long, Long>? {
+        for (k in 1..minOf(n, 16)) {
+            val j = (n - k) % 16
+            if (at[j] <= byNs) return pts[j] to at[j]
+        }
+        return null
+    }
 
     /** The time between the last two frames released (µs; null = not known yet). */
     @Synchronized fun stepUs(): Long? {
@@ -1473,6 +2254,8 @@ private class LayerClock {
      * start, see seekLayer; MIN_VALUE = not known).
      */
     @Volatile var baseUs = Long.MIN_VALUE
+    /** Prepared, not ready yet: [baseUs] holds only if the renderer begins where the prepare stood (see seekLayer). */
+    @Volatile var unsure = false
 
     /**
      * A frame's time in the file (s). From [baseUs]; if that doesn't fit the position (more than [SLACK_S] away – e.g. the
@@ -1480,6 +2263,8 @@ private class LayerClock {
      * lies nearer the position.
      */
     fun fileSec(pts: Long): Double {
+        // (read once: it changes at a cut, on another thread)
+        val srcIn = srcIn
         val now = srcIn + posSec
         val b = baseUs
         if (b != Long.MIN_VALUE) { val f = (pts + b) / 1e6; if (abs(f - now) <= SLACK_S) return f }
@@ -1585,7 +2370,12 @@ internal fun lastFrameAt(s: se.gendut.klipp.engine.Snapshot): Double? {
 object PictureOverlays {
     var revision by androidx.compose.runtime.mutableIntStateOf(0)
         private set
-    private val cache = HashMap<String, androidx.compose.ui.graphics.ImageBitmap>()
+    /** The pictures made, the one used longest ago first, each with when it was last asked for. */
+    private val cache = object : LinkedHashMap<String, Made>(16, 0.75f, true) {}
+    private class Made(val image: androidx.compose.ui.graphics.ImageBitmap, var usedAt: Long) { val bytes get() = image.width.toLong() * image.height * 4 }
+    /** Past this, those not drawn since the last one came go (never one on screen: it would be made again, over and over). */
+    private const val MAX_BYTES = 64L * 1024 * 1024
+    private val worker = java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "picture-overlays").apply { isDaemon = true } }
     private val loading = HashSet<String>()
 
     /** [sg]'s picture file if it is a picture with transparency, else null. */
@@ -1594,14 +2384,22 @@ object PictureOverlays {
             ?.path?.let { java.io.File(it) }
 
     /** Whether [plan] has such a picture above the storyline. */
-    fun any(controller: ProjectController, plan: LayerPlan): Boolean = plan.layers.dropLast(1).any { l -> l.segs.any { fileOf(controller, it) != null } }
+    fun any(controller: ProjectController, plan: LayerPlan): Boolean = plan.layers.dropLast(1).any { any(controller, it) }
+    fun any(controller: ProjectController, layer: Layer): Boolean = layer.segs.any { fileOf(controller, it) != null }
+
+    /** The pictures not drawn since [at] let go, the longest unused first, until the rest fit. */
+    private fun trim(at: Long) = synchronized(cache) {
+        var bytes = cache.values.sumOf { it.bytes }
+        val i = cache.values.iterator()
+        while (bytes > MAX_BYTES && i.hasNext()) { val m = i.next(); if (m.usedAt < at) { bytes -= m.bytes; i.remove() } }
+    }
 
     /** The picture fitted into a [w]×[h] frame; null until it is made (the preview is redrawn then). */
     fun get(ctx: android.content.Context, f: java.io.File, w: Int, h: Int): androidx.compose.ui.graphics.ImageBitmap? {
         val key = "${f.path}@${w}x$h"
-        synchronized(cache) { cache[key]?.let { return it }; if (!loading.add(key)) return null }
+        synchronized(cache) { cache[key]?.let { it.usedAt = android.os.SystemClock.uptimeMillis(); return it.image }; if (!loading.add(key)) return null }
         val app = ctx.applicationContext
-        Thread {
+        worker.execute {
             val bmp = runCatching {
                 val src = se.gendut.klipp.engine.Stills.thumbnail(app, android.net.Uri.fromFile(f), maxOf(w, h)) ?: return@runCatching null
                 val out = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
@@ -1612,9 +2410,31 @@ object PictureOverlays {
                 src.recycle()
                 out.asImageBitmap()
             }.getOrNull()
-            synchronized(cache) { loading.remove(key); if (bmp != null) cache[key] = bmp }
-            android.os.Handler(android.os.Looper.getMainLooper()).post { revision++ }
-        }.start()
+            synchronized(cache) { loading.remove(key); if (bmp != null) { cache[key] = Made(bmp, android.os.SystemClock.uptimeMillis()) } }
+            android.os.Handler(android.os.Looper.getMainLooper()).let { main ->
+                main.post {
+                    val at = android.os.SystemClock.uptimeMillis()
+                    revision++  // (every picture on screen is drawn anew)
+                    main.postDelayed({ trim(at) }, 500)
+                }
+            }
+        }
         return null
     }
+}
+
+internal fun skippedRelease(at: LongArray, n: Int, previous: Long, current: Long): Boolean {
+    if (previous <= 0 || current <= previous) return false
+    var found = false
+    var between = false
+    for (k in 1..minOf(n, at.size)) {
+        val stamp = at[(n - k) % at.size]
+        if (stamp == current) found = true
+        else if (found) {
+            if (stamp == previous) return between
+            if (stamp !in previous..current) return false
+            between = true
+        }
+    }
+    return false
 }

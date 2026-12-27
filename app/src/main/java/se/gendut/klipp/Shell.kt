@@ -33,6 +33,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
@@ -104,13 +105,15 @@ import kotlin.math.sign
 /** A square-ish button of the shell (44 dp): an icon on a container. */
 @Composable
 internal fun ShellButton(
-    icon: ImageVector, desc: String, radius: Dp, bg: Color, modifier: Modifier = Modifier, tint: Color = K.OnSurface, onClick: () -> Unit,
+    icon: ImageVector, desc: String, radius: Dp, bg: Color, modifier: Modifier = Modifier, tint: Color = K.OnSurface,
+    /** The long-press help's tag (see [HelpTexts]); null = none. */
+    helpTag: String? = null, onClick: () -> Unit,
 ) {
     val haptics = rememberHaptics()
     val src = remember { MutableInteractionSource() }
     Box(
         modifier.size(44.dp).pressPop(src, 0.86f).clip(RoundedCornerShape(radius)).background(bg)
-            .clickable(interactionSource = src, indication = null) { haptics.press(); onClick() },
+            .combinedClickable(interactionSource = src, indication = null, onLongClick = longHelp(desc, HelpTexts.of(helpTag))) { haptics.press(); onClick() },
         contentAlignment = Alignment.Center,
     ) { Icon(icon, desc, tint = tint, modifier = Modifier.size(22.dp)) }
 }
@@ -123,7 +126,7 @@ internal fun TopBar(
     simple: Pair<String, String>? = null,
 ) {
     Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-        ShellButton(Ic.Folder, stringResource(R.string.app_projects), 22.dp, K.SurfaceHigh, Modifier.testTag("projects:open"), onClick = onProjects)
+        ShellButton(Ic.Folder, stringResource(R.string.app_projects), 22.dp, K.SurfaceHigh, Modifier.testTag("projects:open"), helpTag = "projects:open", onClick = onProjects)
         if (simple != null) {
             Column(Modifier.weight(1f).padding(horizontal = 12.dp).testTag("simpleTop")) {
                 Text(simple.first, color = K.OnSurface, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
@@ -142,7 +145,7 @@ internal fun TopBar(
             return@Row
         }
         Workspaces(pageOf, Modifier.weight(1f), onPick)
-        ShellButton(Ic.Export, stringResource(R.string.app_export), 14.dp, K.SurfaceHighest, Modifier.testTag("export"), onClick = onExport)
+        ShellButton(Ic.Export, stringResource(R.string.app_export), 14.dp, K.SurfaceHighest, Modifier.testTag("export"), helpTag = "export", onClick = onExport)
     }
 }
 
@@ -216,7 +219,7 @@ private fun Workspace(name: String, icon: ImageVector, selected: Boolean, first:
     Row(
         Modifier.pressPop(src, 0.9f).height(44.dp).defaultMinSize(minWidth = if (compact) 44.dp else 48.dp)
             .clip(RoundedCornerShape(topStart = l, bottomStart = l, topEnd = r, bottomEnd = r)).background(bg)
-            .clickable(interactionSource = src, indication = null, role = Role.Tab, onClick = onClick)
+            .combinedClickable(interactionSource = src, indication = null, role = Role.Tab, onLongClick = longHelp(name, HelpTexts.of(tag)), onClick = onClick)
             .semantics { this.selected = selected }
             .testTag(tag)
             .padding(horizontal = 12.dp),
@@ -236,7 +239,7 @@ private fun Workspace(name: String, icon: ImageVector, selected: Boolean, first:
  * jumps and timecode confused beginners (the time is over the strip's playhead).
  */
 @Composable
-private fun SimpleTransport(state: EditorState) {
+private fun SimpleTransport(state: EditorState, modifier: Modifier = Modifier) {
     val haptics = rememberHaptics()
     @Composable
     fun Labelled(icon: androidx.compose.ui.graphics.vector.ImageVector, label: String, tag: String, primary: Boolean = false, onClick: () -> Unit) {
@@ -252,7 +255,8 @@ private fun SimpleTransport(state: EditorState) {
             Text(label, color = K.OnSurfaceVar, fontSize = 11.sp, maxLines = 1)
         }
     }
-    Row(Modifier.fillMaxWidth().height(64.dp).padding(horizontal = 8.dp), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+    // (taller with large text: the names were cut off below)
+    Row(modifier.fillMaxWidth().heightIn(min = 64.dp).padding(horizontal = 8.dp), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
         Labelled(Ic.Prev, stringResource(R.string.simple_go_start), "simple:start") { state.playing = false; state.playhead = 0f }
         Spacer(Modifier.width(12.dp))
         val playing = state.playing
@@ -265,14 +269,16 @@ private fun SimpleTransport(state: EditorState) {
     }
 }
 
-/** Under the picture: frame steps on the left, play between the previous and next edit in the middle, the time on the right. */
+/**
+ * Under the picture: frame steps on the left, play between the previous and next edit in the middle, the time on the right.
+ * [modifier] on the row itself (the editor hides it while a pinned sheet lies over it) – not a box around it: with one,
+ * the switch from simple mode with the inspector opening failed in the scroll containers' bring-into-view (SimpleModeTest).
+ */
 @Composable
-internal fun Transport(state: EditorState) {
-    if (state.simple) { SimpleTransport(state); return }
+internal fun Transport(state: EditorState, modifier: Modifier = Modifier) {
+    if (state.simple) { SimpleTransport(state, modifier); return }
     val haptics = rememberHaptics()
-    val src = remember { MutableInteractionSource() }
-    val playR by animateDpAsState(if (state.playing) 24.dp else 18.dp, spring(0.45f, 500f), label = "pr")
-    Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(modifier.fillMaxWidth().height(56.dp).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
             // loop: at the end, playback starts again from the start (the accent while on). The three share the space
             // left of the edit buttons evenly, each at most 44 dp – on a narrow phone they all get smaller, rather than
@@ -280,52 +286,73 @@ internal fun Transport(state: EditorState) {
             val each = Modifier.weight(1f, fill = false).sizeIn(maxWidth = 44.dp, maxHeight = 44.dp)
             RoundIcon(Ic.Loop, stringResource(if (state.loop) R.string.app_loop_off else R.string.app_loop), tint = if (state.loop) K.Primary else K.OnSurfaceVar,
                 modifier = each.testTag("loop").semantics { selected = state.loop }, helpTag = "loop") { state.loop = !state.loop }
-            RoundIcon(Ic.Prev, stringResource(R.string.app_prev_frame), tint = K.OnSurfaceVar, modifier = each) {
-                state.playing = false; state.playhead = snapFrame((state.playhead - FRAME).coerceAtLeast(0f))
-            }
-            RoundIcon(Ic.Next, stringResource(R.string.app_next_frame), tint = K.OnSurfaceVar, modifier = each) {
-                state.playing = false; state.playhead = snapFrame(state.playhead + FRAME)
-            }
+            RoundIcon(Ic.Prev, stringResource(R.string.app_prev_frame), tint = K.OnSurfaceVar, modifier = each, helpTag = "prevFrame") { state.stepFrame(-1) }
+            RoundIcon(Ic.Next, stringResource(R.string.app_next_frame), tint = K.OnSurfaceVar, modifier = each, helpTag = "nextFrame") { state.stepFrame(1) }
         }
-        // the edits: where clips start and end, and the markers
-        fun edits() = state.clips.flatMap { listOf(it.start, it.end) } + state.markers
-        RoundIcon(Ic.PrevEdit, stringResource(R.string.design_prev_edit), modifier = Modifier.size(44.dp), haptic = false) {
-            state.playing = false
-            val prev = edits().filter { it < state.playhead - 0.01f }.maxOrNull() ?: 0f
-            if (state.playhead > 0.01f) { haptics.press(); state.playhead = prev } else haptics.heavy()
-        }
+        RoundIcon(Ic.PrevEdit, stringResource(R.string.design_prev_edit), modifier = Modifier.size(44.dp), haptic = false, helpTag = "prevEdit") { state.toEdit(-1, haptics) }
         Spacer(Modifier.width(4.dp))
-        Box(
-            Modifier.pressPop(src, 0.86f)
-                .size(64.dp, 48.dp).clip(RoundedCornerShape(playR)).background(K.Primary)
-                .clickable(interactionSource = src, indication = null) {
-                    haptics.press()
-                    if (!state.playing && state.playhead >= state.projectEnd - 0.05f) state.playhead = 0f
-                    state.playing = !state.playing
-                },
-            contentAlignment = Alignment.Center,
-        ) {
-            AnimatedContent(
-                state.playing,
-                transitionSpec = { (scaleIn(spring(0.4f, 600f)) + fadeIn()) togetherWith (scaleOut() + fadeOut()) },
-                label = "playicon",
-            ) { playing ->
-                Icon(if (playing) Ic.Pause else Ic.Play, stringResource(if (playing) R.string.app_pause else R.string.app_play), tint = K.OnPrimary, modifier = Modifier.size(26.dp))
-            }
-        }
+        PlayButton(state, Modifier.size(64.dp, 48.dp))
         Spacer(Modifier.width(4.dp))
-        RoundIcon(Ic.NextEdit, stringResource(R.string.app_next_edit), modifier = Modifier.size(44.dp), haptic = false) {
-            state.playing = false
-            val next = edits().filter { it > state.playhead + 0.01f }.minOrNull()
-            if (next != null) { haptics.press(); state.playhead = next } else haptics.heavy()
+        RoundIcon(Ic.NextEdit, stringResource(R.string.app_next_edit), modifier = Modifier.size(44.dp), haptic = false, helpTag = "nextEdit") { state.toEdit(1, haptics) }
+        Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) { TransportTime(state) }
+    }
+}
+
+/** One frame on ([d] = 1) or back (−1), paused. */
+internal fun EditorState.stepFrame(d: Int) {
+    playing = false
+    playhead = snapFrame(if (d < 0) (playhead - FRAME).coerceAtLeast(0f) else playhead + FRAME)
+}
+
+/** To the edit before ([d] = −1) or after (1): where clips start and end, and the markers; a heavy tick at the ends. */
+internal fun EditorState.toEdit(d: Int, haptics: Haptics) {
+    playing = false
+    val edits = clips.flatMap { listOf(it.start, it.end) } + markers
+    if (d < 0) {
+        val prev = edits.filter { it < playhead - 0.01f }.maxOrNull() ?: 0f
+        if (playhead > 0.01f) { haptics.press(); playhead = prev } else haptics.heavy()
+    } else {
+        val next = edits.filter { it > playhead + 0.01f }.minOrNull()
+        if (next != null) { haptics.press(); playhead = next } else haptics.heavy()
+    }
+}
+
+/** Play and pause (from the start again at the end); round while playing. */
+@Composable
+internal fun PlayButton(state: EditorState, modifier: Modifier) {
+    val haptics = rememberHaptics()
+    val src = remember { MutableInteractionSource() }
+    val playR by animateDpAsState(if (state.playing) 24.dp else 18.dp, spring(0.45f, 500f), label = "pr")
+    Box(
+        Modifier.pressPop(src, 0.86f)
+            .then(modifier).clip(RoundedCornerShape(playR)).background(K.Primary)
+            .combinedClickable(interactionSource = src, indication = null, onLongClick = longHelp(stringResource(R.string.app_play), HelpTexts.of("play"))) {
+                haptics.press()
+                if (!state.playing && state.playhead >= state.projectEnd - 0.05f) state.playhead = 0f
+                state.playing = !state.playing
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        AnimatedContent(
+            state.playing,
+            transitionSpec = { (scaleIn(spring(0.4f, 600f)) + fadeIn()) togetherWith (scaleOut() + fadeOut()) },
+            label = "playicon",
+        ) { playing ->
+            Icon(if (playing) Ic.Pause else Ic.Play, stringResource(if (playing) R.string.app_pause else R.string.app_play), tint = K.OnPrimary, modifier = Modifier.size(26.dp))
         }
-        // tap the time = type a time to go to (digits, or +/- to move)
-        var tcOpen by remember { mutableStateOf(false) }
-        Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
+    }
+}
+
+/** The playhead's time and the program's length; a tap = type a time to go to (digits, or +/- to move). */
+@Composable
+internal fun TransportTime(state: EditorState, modifier: Modifier = Modifier, centered: Boolean = false) {
+    val haptics = rememberHaptics()
+    var tcOpen by remember { mutableStateOf(false) }
+    Box(modifier, contentAlignment = if (centered) Alignment.Center else Alignment.CenterEnd) {
             Column(
-                Modifier.clip(RoundedCornerShape(12.dp)).clickable { haptics.press(); state.playing = false; tcOpen = true }
+                Modifier.clip(RoundedCornerShape(12.dp)).combinedClickable(onLongClick = longHelp(stringResource(R.string.timecode_help_title), HelpTexts.of("timecode"))) { haptics.press(); state.playing = false; tcOpen = true }
                     .padding(horizontal = 4.dp, vertical = 2.dp).testTag("timecode"),
-                horizontalAlignment = Alignment.End,
+                horizontalAlignment = if (centered) Alignment.CenterHorizontally else Alignment.End,
             ) {
                 // (on a narrow phone the numbers shrink to the room they have – never cut. The monospaced face is about
                 // a quarter wider than the phone's tabular figures these sizes were first set for, so each size is that
@@ -346,10 +373,9 @@ internal fun Transport(state: EditorState) {
                 )
             }
         }
-        // (a typed time past the end goes to the end)
-        if (tcOpen) TimecodeDialog(state.playhead, onDismiss = { tcOpen = false }) { t ->
-            tcOpen = false; haptics.confirm(); state.playhead = snapFrame(t.coerceIn(0f, state.projectEnd))
-        }
+    // (a typed time past the end goes to the end)
+    if (tcOpen) TimecodeDialog(state.playhead, onDismiss = { tcOpen = false }) { t ->
+        tcOpen = false; haptics.confirm(); state.playhead = snapFrame(t.coerceIn(0f, state.projectEnd))
     }
 }
 
@@ -362,7 +388,7 @@ private fun HeaderToggle(icon: ImageVector, desc: String, on: Boolean, tag: Stri
     val scope = rememberCoroutineScope()
     Box(
         Modifier.size(44.dp).clip(RoundedCornerShape(14.dp)).background(bg)
-            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, role = Role.Switch) {
+            .combinedClickable(interactionSource = remember { MutableInteractionSource() }, indication = null, role = Role.Switch, onLongClick = longHelp(desc, HelpTexts.of(tag))) {
                 haptics.press()
                 scope.launch { rot.snapTo(-25f); rot.animateTo(0f, Springs.pop()) }
                 onClick()
@@ -393,11 +419,18 @@ internal fun EditPage(
     val barPad = if (bar > 0.dp) bar + 8.dp else 12.dp
     val haptics = rememberHaptics()
     // (simple mode has no transcript view: the button confused – the strip is its only view)
-    val inTranscript = transcript != null && state.editView == EditView.TRANSCRIPT && !state.simple
-    Column(Modifier.fillMaxSize().clip(RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)).background(K.Surface)) {
+    val placing = state.placementView
+    val inTranscript = placing == null && transcript != null && state.editView == EditView.TRANSCRIPT && !state.simple
+    // (with the tool row on top nothing lies in the round corners, and nothing is cut off: the loupe over a trimmed edge
+    // reaches up over the transport)
+    val sheetShape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+    val rowGoing by remember(state) { androidx.compose.runtime.derivedStateOf { state.sideTransport > 0f } }
+    val toolRow = placing == null && !state.typingInPanel && !rowGoing
+    Column(Modifier.fillMaxSize().then(if (toolRow) Modifier else Modifier.clip(sheetShape)).background(K.Surface, sheetShape)) {
       // the row's room: on a narrow phone the tool shows its icon only (its name is in its menu and read out)
       // (typing in a panel over the timeline: the row steps aside, the panel's text field gets its room)
-      if (!state.typingInPanel) BoxWithConstraints(Modifier.fillMaxWidth()) {
+      // (the clip sheet in a portrait project takes the row's place, the picture growing over it: see App.kt)
+      if (placing == null && !state.typingInPanel) BoxWithConstraints(Modifier.fillMaxWidth().collapseBy { state.sideTransport }) {
         val narrow = maxWidth < 400.dp
         if (inTranscript) Row(
             Modifier.fillMaxWidth().height(52.dp).padding(horizontal = 8.dp),
@@ -416,7 +449,7 @@ internal fun EditPage(
             }
             Text(stringResource(R.string.transcript_view_title), color = K.OnSurface, fontSize = 15.sp, fontWeight = FontWeight.Bold, maxLines = 1,
                 modifier = Modifier.weight(1f).padding(start = 6.dp).testTag("view:title"))
-            ShellButton(Ic.Gear, stringResource(R.string.app_app_settings), 14.dp, K.SurfaceHigh, Modifier.testTag("appSettings"), tint = K.OnSurfaceVar) { onAppSettings() }
+            ShellButton(Ic.Gear, stringResource(R.string.app_app_settings), 14.dp, K.SurfaceHigh, Modifier.testTag("appSettings"), tint = K.OnSurfaceVar, helpTag = "appSettings") { onAppSettings() }
         } else Row(
             Modifier.fillMaxWidth().height(52.dp).padding(horizontal = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(if (narrow && transcript != null) 2.dp else 4.dp),
@@ -436,7 +469,7 @@ internal fun EditPage(
                 val (label, icon) = (tools.firstOrNull { it.first == tool } ?: tools.first()).second
                 Row(
                     Modifier.height(44.dp).clip(RoundedCornerShape(14.dp)).background(K.SurfaceHigh)
-                        .clickable { haptics.press(); toolsOpen = true }.padding(start = 12.dp, end = 8.dp).testTag("tool:menu"),
+                        .combinedClickable(onLongClick = longHelp(stringResource(R.string.design_tool), HelpTexts.of("tool:menu"))) { haptics.press(); toolsOpen = true }.padding(start = 12.dp, end = 8.dp).testTag("tool:menu"),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Icon(icon, if (narrow && transcript != null) label else null, tint = K.OnSurface, modifier = Modifier.size(18.dp))
@@ -478,7 +511,7 @@ internal fun EditPage(
             val markerBg by animateColorAsState(if (onMarker != null) K.Primary else K.SurfaceHigh, label = "mk")
             ShellButton(
                 Ic.Marker, stringResource(if (onMarker != null) R.string.app_remove_marker else R.string.app_add_marker), 14.dp, markerBg,
-                Modifier.testTag("marker:add"), tint = if (onMarker != null) K.OnPrimary else K.OnSurfaceVar,
+                Modifier.testTag("marker:add"), tint = if (onMarker != null) K.OnPrimary else K.OnSurfaceVar, helpTag = "marker:add",
             ) {
                 val at = onMarker
                 if (at != null) {
@@ -491,7 +524,7 @@ internal fun EditPage(
             }
             var modesOpen by remember { mutableStateOf(false) }
             Box {
-                ShellButton(Ic.More, stringResource(R.string.design_timeline_modes), 14.dp, K.SurfaceHigh, Modifier.testTag("modes:menu"), tint = K.OnSurfaceVar) { modesOpen = true }
+                ShellButton(Ic.More, stringResource(R.string.design_timeline_modes), 14.dp, K.SurfaceHigh, Modifier.testTag("modes:menu"), tint = K.OnSurfaceVar, helpTag = "modes:menu") { modesOpen = true }
                 DropdownMenu(expanded = modesOpen, onDismissRequest = { modesOpen = false }, shape = RoundedCornerShape(20.dp), containerColor = K.SurfaceHighest) {
                     @Composable fun mode(icon: ImageVector, label: String, on: Boolean, tag: String, flip: () -> Unit) =
                         DropdownMenuItem(
@@ -552,17 +585,17 @@ internal fun EditPage(
                     }
                 }
             }
-            ShellButton(Ic.Gear, stringResource(R.string.app_app_settings), 14.dp, K.SurfaceHigh, Modifier.testTag("appSettings"), tint = K.OnSurfaceVar) { onAppSettings() }
+            ShellButton(Ic.Gear, stringResource(R.string.app_app_settings), 14.dp, K.SurfaceHigh, Modifier.testTag("appSettings"), tint = K.OnSurfaceVar, helpTag = "appSettings") { onAppSettings() }
         }
       }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             // (the transcript ends above the dock: none of its words or buttons lie under the floating bar)
             if (inTranscript) transcript!!(Modifier.fillMaxSize().padding(bottom = bar))
             // simple mode: the film as one strip of clips (SimpleStrip.kt) – the same clips, edits and undo steps
-            else if (state.simple) SimpleStrip(state, Modifier.fillMaxSize().padding(bottom = bar))
-            else Timeline(state, tool, Modifier.fillMaxSize())
+            else if (state.simple && placing == null) SimpleStrip(state, Modifier.fillMaxSize().padding(bottom = bar))
+            else Timeline(state, tool, Modifier.fillMaxSize().padding(bottom = placing?.bottom ?: 0.dp), placing?.placement)
             // (simple mode's strip has no render chip: it lay over its Advanced button and the playhead time)
-            if (overlays && !inTranscript) {
+            if (placing == null && overlays && !inTranscript) {
                 // (the chip first: a card that reaches up to it lies over it, not under)
                 // (the selected clips' stretch: the chip can render just that)
                 if (!state.simple) {
@@ -582,7 +615,7 @@ internal fun EditPage(
             // (two video clips that meet without a transition: the tip about the + on the edit point comes first)
             val bareCut by remember(state) { androidx.compose.runtime.derivedStateOf { state.hasBareVideoCut() } }
             val cutReady = tips && bareCut
-            TipCard(tips && nothingSelected && state.clips.isNotEmpty(), Modifier.align(Alignment.BottomCenter).padding(bottom = barPad, start = 12.dp, end = 12.dp), simple = state.simple, cutReady = cutReady)
+            TipCard(placing == null && tips && nothingSelected && state.clips.isNotEmpty(), Modifier.align(Alignment.BottomCenter).padding(bottom = barPad, start = 12.dp, end = 12.dp), simple = state.simple, cutReady = cutReady)
             // Properties slide up over the timeline; the picture above stays visible
             androidx.compose.animation.AnimatedVisibility(
                 visible = state.inspecting && state.selected != null,
@@ -622,21 +655,31 @@ val LocalBarSpace = compositionLocalOf { 0.dp }
 
 /**
  * Undo and redo at the bottom (within the thumb's reach), next to the dock. The pill is narrow (72 dp) so the dock has
- * the width for six actions on a narrow phone; each half is pressed over the pill's whole height.
+ * the width for six actions on a narrow phone; each half is pressed over the pill's whole height. [inPanel]: on the
+ * color page, beside the tools' rail in the tool's own panel – one low, wide pill, as tall as the tool's main control
+ * beside it.
  */
 @Composable
-internal fun UndoRedo(state: EditorState, undo: () -> Unit, redo: () -> Unit) {
-    // two halves joined into one pill: each its own surface, a thin gap between them
+internal fun UndoRedo(state: EditorState, undo: () -> Unit, redo: () -> Unit, inPanel: Boolean = false) {
+    val move = spring<Dp>(0.8f, 500f)
+    val h by animateDpAsState(if (inPanel) 52.dp else 72.dp, move, label = "urh")
+    val half by animateDpAsState(if (inPanel) 50.dp else 36.dp, move, label = "urw")
+    // (a spring may pass its end: these three can't go under zero)
+    val gap = animateDpAsState(if (inPanel) 0.dp else 2.dp, move, label = "urg").value.coerceAtLeast(0.dp)
+    val joint = animateDpAsState(if (inPanel) 0.dp else 8.dp, move, label = "urj").value.coerceAtLeast(0.dp)
+    val lift = animateDpAsState(if (inPanel) 0.dp else 10.dp, move, label = "urs").value.coerceAtLeast(0.dp)
+    val fill by animateColorAsState(if (inPanel) K.SurfaceHigh else K.SurfaceHighest, label = "urf")
+    // two halves joined into one pill: each its own surface, a thin gap between them (none in the panel: one surface)
     Row(
         // (the gap between the halves is the page's ground, not a hole: the pill lies over a panel's content)
-        Modifier.height(72.dp).shadow(10.dp, RoundedCornerShape(28.dp)).clip(RoundedCornerShape(28.dp)).background(K.Bg).testTag("undoRedo"),
-        horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically,
+        Modifier.height(h).shadow(lift, RoundedCornerShape(28.dp)).clip(RoundedCornerShape(28.dp)).background(if (inPanel) fill else K.Bg).testTag("undoRedo"),
+        horizontalArrangement = Arrangement.spacedBy(gap), verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(Modifier.clip(RoundedCornerShape(topStart = 28.dp, bottomStart = 28.dp, topEnd = 8.dp, bottomEnd = 8.dp)).background(K.SurfaceHighest)) {
-            RoundIcon(Ic.Undo, stringResource(R.string.app_undo), enabled = state.undoCount > 0, modifier = Modifier.size(36.dp, 72.dp).testTag("undo"), haptic = false, onClick = undo)
+        Box(Modifier.clip(RoundedCornerShape(topStart = 28.dp, bottomStart = 28.dp, topEnd = joint, bottomEnd = joint)).background(fill)) {
+            RoundIcon(Ic.Undo, stringResource(R.string.app_undo), enabled = state.undoCount > 0 || state.pendingChange, modifier = Modifier.size(half, h).testTag("undo"), haptic = false, helpTag = "undo", onClick = undo)
         }
-        Box(Modifier.clip(RoundedCornerShape(topStart = 8.dp, bottomStart = 8.dp, topEnd = 28.dp, bottomEnd = 28.dp)).background(K.SurfaceHighest)) {
-            RoundIcon(Ic.Redo, stringResource(R.string.app_redo), enabled = state.redoCount > 0, modifier = Modifier.size(36.dp, 72.dp).testTag("redo"), haptic = false, onClick = redo)
+        Box(Modifier.clip(RoundedCornerShape(topStart = joint, bottomStart = joint, topEnd = 28.dp, bottomEnd = 28.dp)).background(fill)) {
+            RoundIcon(Ic.Redo, stringResource(R.string.app_redo), enabled = state.redoCount > 0, modifier = Modifier.size(half, h).testTag("redo"), haptic = false, helpTag = "redo", onClick = redo)
         }
     }
 }
@@ -676,8 +719,9 @@ internal fun DockAction(item: DockItem, modifier: Modifier = Modifier) {
         modifier.height(64.dp).pressPop(src, 0.88f)
             .then(if (item.tag != null) Modifier.testTag(item.tag) else Modifier)
             .semantics { selected = item.primary; item.desc?.let { contentDescription = it } }
-            // a long press: what it does (its help text, else its description)
-            .combinedClickable(interactionSource = src, indication = null, onLongClick = longHelp(item.label, HelpTexts.of(item.tag) ?: item.desc)) {
+            // a long press: what it does (its help text, else its description) – never the action itself: a finger held on
+            // Delete to learn what it is deleted the caption as it lifted
+            .combinedClickable(interactionSource = src, indication = null, onLongClick = longHelp(item.label, HelpTexts.of(item.tag) ?: item.desc) ?: {}) {
                 if (item.strong) haptics.heavy() else haptics.press()
                 if (item.menu != null) menuOpen = true else item.onClick()
             },
@@ -811,7 +855,7 @@ internal fun DockItems(items: List<DockItem>, modifier: Modifier = Modifier) {
 private fun DockScroll(onBack: () -> Unit, content: @Composable RowScope.() -> Unit) {
     val scroll = rememberScrollState()
     Row(Modifier.fillMaxSize().padding(start = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        RoundIcon(Ic.Back, stringResource(R.string.app_back), modifier = Modifier.size(44.dp, 56.dp)) { onBack() }
+        RoundIcon(Ic.Back, stringResource(R.string.app_back), modifier = Modifier.size(44.dp, 56.dp), helpTag = "dock:back") { onBack() }
         Row(
             Modifier.weight(1f).fillMaxHeight().sideScroll(scroll).padding(start = 2.dp, end = 8.dp),
             verticalAlignment = Alignment.CenterVertically, content = content,
@@ -833,7 +877,7 @@ private fun DockStep(label: String, on: Boolean, tag: String? = null, modifier: 
     ) { Text(label, color = if (on) K.OnPrimary else K.OnSurface, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false) }
 }
 
-private enum class DockKind { NONE, ADD, CLIP, MULTI, CAPTION, TRANSITION, AUDIO, GAP }
+private enum class DockKind { NONE, ADD, CLIP, MULTI, CAPTION, TRANSITION, AUDIO, GAP, COLOR }
 
 /**
  * The dock: on the edit page the actions for what is selected (a clip, several, a caption, a transition) or, with
@@ -841,11 +885,12 @@ private enum class DockKind { NONE, ADD, CLIP, MULTI, CAPTION, TRANSITION, AUDIO
  * in the page) and while a sheet is open over the timeline.
  */
 @Composable
-internal fun Dock(state: EditorState, pageOf: () -> Float, audioTabs: List<ToolTab>, modifier: Modifier = Modifier) {
+internal fun Dock(state: EditorState, pageOf: () -> Float, audioTabs: List<ToolTab>, modifier: Modifier = Modifier, colorDock: ColorDock? = null) {
     val pageNow by rememberUpdatedState(pageOf)
     val page by remember { derivedStateOf { pageNow().roundToInt() } }
     val kind = when {
-        page == 1 -> DockKind.NONE
+        // the color page: the selected tool's main control (a slider, the dropper, tracking), where it has one
+        page == 1 -> if (colorDock?.content != null) DockKind.COLOR else DockKind.NONE
         page == 2 -> DockKind.AUDIO
         state.inspecting && state.selected != null -> DockKind.NONE
         state.editingCaption && state.selectedCaption != null -> DockKind.NONE
@@ -865,6 +910,8 @@ internal fun Dock(state: EditorState, pageOf: () -> Float, audioTabs: List<ToolT
         label = "dock",
     ) { k ->
         if (k == DockKind.NONE) Spacer(Modifier.fillMaxWidth().height(72.dp))
+        // (no dock surface: the control lies on the page's own ground, as the tool's other controls do)
+        else if (k == DockKind.COLOR) colorDock?.let { ColorDockContent(it) } ?: Spacer(Modifier.fillMaxWidth().height(72.dp))
         else Box(
             Modifier.fillMaxWidth().height(72.dp).shadow(10.dp, RoundedCornerShape(28.dp)).clip(RoundedCornerShape(28.dp)).background(K.SurfaceHighest).testTag("dock"),
             contentAlignment = Alignment.Center,
@@ -879,7 +926,7 @@ internal fun Dock(state: EditorState, pageOf: () -> Float, audioTabs: List<ToolT
                 DockKind.AUDIO -> DockItems(audioTabs.mapIndexed { i, t ->
                     DockItem(t.icon, t.label, t.tag, primary = i == state.audioTab.coerceIn(0, audioTabs.lastIndex), marked = t.marked) { state.audioTab = i }
                 })
-                DockKind.NONE -> {}
+                DockKind.NONE, DockKind.COLOR -> {}
             }
         }
     }
@@ -1012,7 +1059,7 @@ private fun ClipDock(state: EditorState) {
         } else if (r == DockRow.VOLUME) Row(Modifier.fillMaxSize().padding(start = 4.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             // the clip's level, set freely: heard while dragging, saved on release (keyframes are in the clip's sheet).
             // The slider lies in a well of the page's surface: its track has the dock's own color
-            RoundIcon(Ic.Back, back, modifier = Modifier.size(44.dp, 56.dp)) { row(DockRow.NONE) }
+            RoundIcon(Ic.Back, back, modifier = Modifier.size(44.dp, 56.dp), helpTag = "dock:back") { row(DockRow.NONE) }
             // (a video clip's sound is in its linked sound clips: the slider shows the first one's level and sets them all)
             val targets = state.selected?.let { state.levelTargets(it) }.orEmpty()
             val p = targets.firstOrNull()?.let { id -> state.props?.props(id) }
@@ -1032,7 +1079,7 @@ private fun ClipDock(state: EditorState) {
             LabelPicker(sel?.label) { l -> state.selected?.let { haptics.confirm(); state.setLabel(listOf(it), l); row(DockRow.NONE) } }
         } else if (r == DockRow.FREEZE) Row(Modifier.fillMaxSize().padding(start = 4.dp, end = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             // freeze frame at the playhead: choose how long the frame is held (the four lengths share the row)
-            RoundIcon(Ic.Back, back, modifier = Modifier.size(44.dp, 56.dp)) { row(DockRow.NONE) }
+            RoundIcon(Ic.Back, back, modifier = Modifier.size(44.dp, 56.dp), helpTag = "dock:back") { row(DockRow.NONE) }
             Text(stringResource(R.string.app_freeze), color = K.OnSurface, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(horizontal = 6.dp))
             for (sec in listOf(1f, 2f, 3f, 5f)) {
                 DockStep(stringResource(R.string.app_seconds, sec.toInt()), false, "freeze:${sec.toInt()}", Modifier.weight(1f), tight = true) {
@@ -1040,21 +1087,27 @@ private fun ClipDock(state: EditorState) {
                 }
             }
         } else if (r == DockRow.MAGNETIC && sel != null) {
-            DockItems(listOf(DockItem(Ic.Back, back) { row(DockRow.NONE) }) + magneticItems(state, sel))
+            DockItems(listOf(DockItem(Ic.Back, back, "dock:back") { row(DockRow.NONE) }) + magneticItems(state, sel))
         } else if (r == DockRow.BADGES) {
             // simple mode: each thing made in advanced mode; a tap opens its choices
-            DockItems(listOf(DockItem(Ic.Back, back) { row(DockRow.NONE) }) + badges.take(5).map { b ->
+            val items = badges.map { b ->
                 DockItem(b.kind.icon, badgeName(b), "badge:${b.kind.name}", marked = b.on != false) { badgeOpen = b }
-            }, Modifier.testTag("badgeBar"))
+            }
+            // (Back and five share the width; with more, Back stays and the rest scrolls – none is left out. The width
+            // of each leaves one cut at the edge on a common phone: the row is seen to go on)
+            if (items.size <= 5) DockItems(listOf(DockItem(Ic.Back, back, "dock:back") { row(DockRow.NONE) }) + items, Modifier.testTag("badgeBar"))
+            else Box(Modifier.fillMaxSize().testTag("badgeBar")) {
+                DockScroll(onBack = { row(DockRow.NONE) }) { for (item in items) DockAction(item, Modifier.width(76.dp)) }
+            }
         } else if (r == DockRow.MORE && simple) {
             // simple mode's More: freeze, reverse, beats, reframe and on/off (no label, copy or storyline commands)
             val items = buildList {
-                add(DockItem(Ic.Back, back) { row(DockRow.NONE) })
+                add(DockItem(Ic.Back, back, "dock:back") { row(DockRow.NONE) })
                 // (a sound clip's row is full: its badges are here)
                 if (isSound) badgeItem?.let { add(it) }
-                if (sel?.kind == ClipKind.VIDEO) add(DockItem(Ic.Freeze, stringResource(R.string.app_freeze)) { row(DockRow.FREEZE) })
+                if (sel?.kind == ClipKind.VIDEO) add(DockItem(Ic.Freeze, stringResource(R.string.app_freeze), "ctx:freeze") { row(DockRow.FREEZE) })
                 sel?.takeIf { (it.kind == ClipKind.VIDEO || it.kind == ClipKind.AUDIO || it.kind == ClipKind.MUSIC) && !it.hold }?.let { c ->
-                    add(DockItem(Ic.Reverse, stringResource(if (c.reverse) R.string.app_forward else R.string.app_reverse)) { state.toggleReverse(c.id) })
+                    add(DockItem(Ic.Reverse, stringResource(if (c.reverse) R.string.app_forward else R.string.app_reverse), "ctx:reverse") { state.toggleReverse(c.id) })
                 }
                 if (!isTitle) state.onBeatMarkers?.let { beats -> add(DockItem(Ic.Bolt, stringResource(R.string.beats_btn), "ctx:beats") { state.selected?.let { beats(it) } }) }
                 if (sel?.kind == ClipKind.VIDEO && !sel.hold) state.onReframe?.let { rf -> add(DockItem(Ic.Face, stringResource(R.string.reframe_short), "ctx:reframe") { state.selected?.let { rf(it) } }) }
@@ -1065,7 +1118,7 @@ private fun ClipDock(state: EditorState) {
         } else if (r == DockRow.MORE) {
             // the rest of the clip's actions, behind More
             val items = buildList {
-                add(DockItem(Ic.Back, back) { row(DockRow.NONE) })
+                add(DockItem(Ic.Back, back, "dock:back") { row(DockRow.NONE) })
                 // on tracks: delete and close the gap (the row's Delete leaves it; the magnetic timeline's always closes up)
                 if (!state.magnetic) add(DockItem(Ic.Ripple, stringResource(R.string.design_ripple_short), "ctx:ripple", tint = K.Error,
                     desc = stringResource(R.string.app_ripple_delete)) { state.selected?.let { row(DockRow.NONE); state.requestRemove(it, true) } })
@@ -1074,9 +1127,9 @@ private fun ClipDock(state: EditorState) {
                 if (isSound) copyItem?.let { add(it) } ?: state.onCopyToSource?.let { copy ->
                     add(DockItem(Ic.Copy, stringResource(R.string.app_copy)) { state.selected?.let { copy(it) } })
                 }
-                if (sel?.kind == ClipKind.VIDEO) add(DockItem(Ic.Freeze, stringResource(R.string.app_freeze)) { row(DockRow.FREEZE) })
+                if (sel?.kind == ClipKind.VIDEO) add(DockItem(Ic.Freeze, stringResource(R.string.app_freeze), "ctx:freeze") { row(DockRow.FREEZE) })
                 sel?.takeIf { (it.kind == ClipKind.VIDEO || it.kind == ClipKind.AUDIO || it.kind == ClipKind.MUSIC) && !it.hold }?.let { c ->
-                    add(DockItem(Ic.Reverse, stringResource(if (c.reverse) R.string.app_forward else R.string.app_reverse)) { state.toggleReverse(c.id) })
+                    add(DockItem(Ic.Reverse, stringResource(if (c.reverse) R.string.app_forward else R.string.app_reverse), "ctx:reverse") { state.toggleReverse(c.id) })
                 }
                 if (!isTitle) state.onBeatMarkers?.let { beats -> add(DockItem(Ic.Bolt, stringResource(R.string.beats_btn), "ctx:beats") { state.selected?.let { beats(it) } }) }
                 if (sel?.kind == ClipKind.VIDEO && !sel.hold) state.onReframe?.let { rf -> add(DockItem(Ic.Face, stringResource(R.string.reframe_short), "ctx:reframe") { state.selected?.let { rf(it) } }) }
@@ -1295,8 +1348,9 @@ internal fun SelectionChip(state: EditorState, pageOf: () -> Float, modifier: Mo
     val sel = state.clips.firstOrNull { it.id == state.selected }
     val cap = state.selectedCaption?.let { id -> state.captions.firstOrNull { it.id == id } }
     val text = when {
-        page != 0 || sheet -> null
-        sel != null -> stringResource(R.string.design_selection, sel.name, sel.length)
+        // (in the transcript it lay over the text and the speech model's name; the clip is not in sight there anyway)
+        page != 0 || sheet || state.editView == EditView.TRANSCRIPT && !state.simple -> null
+        sel != null -> stringResource(R.string.design_selection, shownName(sel.name), sel.length)
         state.groupSelected -> {
             val nClips = state.multi.size
             val nCaps = state.multiCaptions.size
@@ -1323,7 +1377,7 @@ internal fun SelectionChip(state: EditorState, pageOf: () -> Float, modifier: Mo
                     .padding(start = 12.dp, end = 32.dp).testTag("selectionChip"),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(last[0], color = K.OnSurface, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 220.dp))
+                Text(last[0], color = K.OnSurface, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.MiddleEllipsis, modifier = Modifier.widthIn(max = 220.dp))
             }
             Box(
                 Modifier.align(Alignment.CenterEnd).size(44.dp).clip(CircleShape).clickable { haptics.tick(); state.clearSelection() }.testTag("selection:clear"),
@@ -1472,10 +1526,24 @@ internal fun TransitionCard(state: EditorState, modifier: Modifier) {
             val from = tr.from; val to = tr.to
             // (simple mode: the type and length only – the direction and the blur are advanced mode's)
             if (type.blurs && from != null && to != null && between && !audio && !state.simple) {
+                // (the drag shows its value at once: what it was, for a drag called off)
+                val blurBefore = remember(from, to) { arrayOfNulls<Float>(1) }
                 PropSlider(
                     stringResource(R.string.design_transition_blur), TransitionLooks.blurOf(from, to) * 100f, 0f, TransitionLooks.MAX_BLUR * 100f, 100f,
-                    { "%.0f %%".format(it) }, tag = "transition:blur", onLive = { TransitionLooks.setBlur(from, to, it / 100f) },
-                ) { TransitionLooks.setBlur(from, to, it / 100f) }
+                    { "%.0f %%".format(it) }, tag = "transition:blur", onLive = {
+                        if (blurBefore[0] == null) blurBefore[0] = TransitionLooks.blurOf(from, to)
+                        TransitionLooks.setBlur(from, to, it / 100f)
+                    },
+                    onCancel = { blurBefore[0]?.let { TransitionLooks.setBlur(from, to, it) }; blurBefore[0] = null },
+                ) {
+                    // one undo step from before the drag to where it was let go (the live values are no steps)
+                    val was = blurBefore[0] ?: TransitionLooks.blurOf(from, to)
+                    TransitionLooks.setBlur(from, to, it / 100f); blurBefore[0] = null
+                    // (as kept: values near 100 % are kept as 100 % – no step that changes nothing)
+                    val now = TransitionLooks.blurOf(from, to)
+                    if (abs(now - was) > 1e-4f) state.recordSide(Str.t(R.string.design_transition_blur),
+                        { TransitionLooks.setBlur(from, to, was) }, { TransitionLooks.setBlur(from, to, now) })
+                }
             }
             // simple mode: what it has that only advanced mode shows (kept as it is – a new type or length leaves it be)
             if (state.simple && !audio) {

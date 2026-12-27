@@ -9,23 +9,44 @@ The fork's priority: log video, above all from George's camera mods for the Xiao
 other log profiles, HLG out); their Dolby Vision video next. All while staying a general video editor for any phone
 and any footage.
 
-## 0.23.0-alpha.16-17u.2 (coming - in the debug build)
+## 0.23.0-alpha.17-17u.1
 
-Still on Klipp 0.23.0-alpha.16.
+Based on Klipp 0.23.0-alpha.17 (see Klipp's changelog: among them fixes from a five-phone trial, steadier
+scrubbing and playback, MP3 and sound-only export, and text to speech with a choice of voices). Klipp
+0.23.0-alpha.17 also takes parts of Klipp Lab, adapted:
+- Exports that keep HDR with titles, captions and empty stretches: Klipp's own version, after Klipp Lab's
+  approach (Flabbjaxaren/klipp#25), replaces Klipp Lab's. Flabbjaxaren also found that titles in PQ came out
+  at about 20 nits; fixed in Klipp's version.
+- From Klipp Lab (discussion #23): clip details, tags on the import cards, HDR10 and Dolby Vision brightness,
+  more log inputs.
+- The export's sources copied off the main thread: the export no longer shows "isn't responding" before it
+  starts (Klipp Lab had the same fix in testing).
+- A bitrate above the encoder's listed limit is now sent as chosen by Klipp itself (back to the listed one if
+  the encoder refuses), so Klipp Lab's "Encoder's listed limit / Above it" choice is gone. Tested: 241 Mbit/s
+  CBR asked, the Dolby Vision encoder (160 listed) gave 172.
+Everything below was tested on a Xiaomi 17 Ultra.
 
 From Klipp Lab:
 
+- Titles and captions in exports that keep HDR (Keep source HDR, Dolby Vision · keep HDR): at 400 nits instead
+  of the 203-nit reference white, which read as grey beside the clips' 500-700-nit highlights. Pictures and
+  keys stay at reference white. Tested: a Dolby Vision export with a white title.
+- Export: the screen stays on while an export runs. With the screen timing out mid-export the phone stopped
+  the app's GPU and encoder, and the export failed with "Muxer error". Tested: a 2 min 38 s export with a
+  60 s screen timeout, untouched.
 - Dolby Vision export on phones whose Dolby Vision encoder doesn't list a 10-bit RGBA input (the Xiaomi 14
-  Ultra's): every Dolby Vision export (keep HDR and OpenDRT) stopped at once with "Encoding HDR is not supported
-  on this device" - Media3 refused the encoder before opening it. The encoder now gets a 10-bit input surface, the
-  way the camera records Dolby Vision. Reported by u1tr0nex (Manyu on Telegram). Tested on a Xiaomi 14 Ultra
-  (AOSP/CLO ROM): a 4K 30 fps Dolby Vision · keep HDR export with a title came out as Dolby Vision 8.4, 10-bit
-  HLG, its levels in line with the camera clips'. The Xiaomi 17 Ultra's encoder lists that input, so nothing
-  changes there (tested).
+  Ultra's): every Dolby Vision export stopped at once with "Encoding HDR is not supported on this device" -
+  Media3 refused the encoder before opening it. The encoder now gets a 10-bit input surface, the way the
+  camera records Dolby Vision. Reported by u1tr0nex (Manyu on Telegram). Tested on a Xiaomi 14 Ultra
+  (AOSP/CLO ROM): a 4K 30 fps Dolby Vision export with a title came out as Dolby Vision 8.4, 10-bit HLG. The
+  Xiaomi 17 Ultra's encoder lists that input, so nothing changes there.
 - Share log: for a Dolby Vision export, names the phone's Dolby Vision encoders and the input formats they list.
-- .rraw sound: back to Klipp's own placement of the sound blocks - Rawr 0.5.2-17u.34 stamps them by the recording
-  clock, so Klipp Lab's end-to-end joining is no longer needed. Tested: a .rraw from Rawr 0.5.2-17u.34 developed
-  in sync, without crackle. Takes from older Rawr versions may crackle again.
+- .rraw sound: back to Klipp's own placement of the sound blocks - Rawr 0.5.2-17u.34 stamps them by the
+  recording clock, so Klipp Lab's end-to-end joining is no longer needed. Tested: a .rraw from Rawr
+  0.5.2-17u.34 developed in sync, without crackle. Takes from older Rawr versions may crackle again.
+- Tested again on Klipp 0.23.0-alpha.17: Dolby Vision · keep HDR with a title, Dolby Vision · OpenDRT from
+  Xiaomi APV log clips with a title and with a film, the clip's EI (800→1600) and white balance before the
+  grade, the RAW develop of .rraw and .mcraw, and the picker's Log chip and Delete.
 
 ## 0.23.0-alpha.16-17u.1
 

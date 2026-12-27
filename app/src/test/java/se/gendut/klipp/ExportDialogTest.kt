@@ -11,6 +11,7 @@ import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.foundation.verticalScroll
@@ -42,6 +43,25 @@ class ExportDialogTest {
         override val hdr = if (hdrOk) Support.YES else Support.NO
     }
 
+    @Test fun baraLjudUtanVideo() {
+        var started: ExportSettings? = null
+        rule.setContent {
+            KlippTheme {
+                ExportDialog(ExportSettings(audio = false), "Musik", 1920, 1080, 25.0, 8.0, false, null,
+                    caps = Phone(emptyMap()), hasVideo = false, hdrChecking = true, projectMono = true,
+                    onDismiss = {}) { s, _ -> started = s }
+            }
+        }
+        rule.onNodeWithTag("exp:soundOnly").assertIsSelected()
+        rule.onNodeWithTag("exp:video").assertIsNotEnabled()
+        rule.onNodeWithTag("exp:wav").assertIsSelected()
+        rule.onNodeWithTag("exp:hdrChecking").assertDoesNotExist()
+        rule.onNodeWithTag("exp:dateNow").assertDoesNotExist()
+        rule.onNodeWithTag("exp:stereo").assertIsNotEnabled()
+        rule.onNodeWithTag("exp:go").assertIsEnabled().performClick()
+        assertEquals(true, started?.soundOnly)
+    }
+
     @Test fun exportCantBeStartedForWhatCantBeMade() {
         var caps by mutableStateOf<EncoderInfo>(Phone(mapOf(MimeTypes.VIDEO_H264 to 1080, MimeTypes.VIDEO_H265 to 1080)))
         var started: ExportSettings? = null
@@ -55,6 +75,33 @@ class ExportDialogTest {
         caps = Phone(mapOf(MimeTypes.VIDEO_H264 to 1080, MimeTypes.VIDEO_H265 to 2160))
         rule.waitForIdle()
         rule.onNodeWithTag("exp:summary").assertTextContains("HEVC", substring = true)
+        rule.onNodeWithTag("exp:go").assertIsEnabled().performClick()
+        assertEquals(MimeTypes.VIDEO_H264, started?.codec)
+    }
+
+    /**
+     * Until the clips' HDR facts are worked out, Export can't be pressed and the dialog says it is checking; clips whose
+     * HDR can't be told are named and Export stays off (review of 519: the dialog kept facts from before the probes).
+     */
+    @Test fun exportWaitsForTheClipsHdrFacts() {
+        var checking by mutableStateOf(true)
+        var unknown by mutableStateOf(emptyList<String>())
+        var started: ExportSettings? = null
+        rule.setContent {
+            KlippTheme { ExportDialog(ExportSettings(), "film", 1920, 1080, 30.0, 10.0, false, null, anyTenBit = false,
+                caps = Phone(mapOf(MimeTypes.VIDEO_H264 to 2160)), hdrChecking = checking, hdrUnknown = unknown, onDismiss = {}) { s, _ -> started = s } }
+        }
+        rule.waitForIdle()
+        rule.onNodeWithTag("exp:hdrChecking").assertExists()
+        rule.onNodeWithTag("exp:go").assertIsNotEnabled().performClick()
+        assertNull(started)
+        unknown = listOf("A001.mov")
+        checking = false
+        rule.waitForIdle()
+        rule.onNodeWithTag("exp:hdrUnknown").assertTextContains("A001.mov", substring = true)
+        rule.onNodeWithTag("exp:go").assertIsNotEnabled()
+        unknown = emptyList()
+        rule.waitForIdle()
         rule.onNodeWithTag("exp:go").assertIsEnabled().performClick()
         assertEquals(MimeTypes.VIDEO_H264, started?.codec)
     }
@@ -78,8 +125,15 @@ class ExportDialogTest {
         // a Full HD project: Good is its own size, nothing blown up
         assertEquals(0, shared?.height)
         rule.onNodeWithTag("exp:quality:BEST").performScrollTo().performClick()
+        // reading the sources in place is offered once an export had no room for its copies
+        rule.onNodeWithTag("exp:srcDirect").assertDoesNotExist()
+        rule.runOnIdle { se.gendut.klipp.engine.ExportSources.setNoRoomForTest(true) }
+        rule.onNodeWithTag("exp:srcDirect").performScrollTo().performClick()
+        rule.runOnIdle { se.gendut.klipp.engine.ExportSources.setNoRoomForTest(false) }
+        rule.onNodeWithTag("exp:srcDirectNote").performScrollTo().assertIsDisplayed()
         rule.onNodeWithTag("exp:go").performScrollTo().performClick()
         rule.waitForIdle()
+        assertEquals(false, started?.copySources)
         assertEquals(se.gendut.klipp.engine.ExportPreset.QUALITY, se.gendut.klipp.engine.ExportPreset.of(started!!, 1920, 1080, 30.0, Phone(mapOf(MimeTypes.VIDEO_H264 to 2160, MimeTypes.VIDEO_H265 to 2160))))
     }
 
@@ -96,6 +150,104 @@ class ExportDialogTest {
     }
 
     @Test fun savedHdrWithoutHdrClipsShowsSdr() = colourChips(ExportSettings(hdr = true), "exp:hdr")
+
+    /**
+     * Review of 520: HDR · keep is offered only when the phone encodes the transfer the export keeps – a phone with an
+     * HLG encoder and no PQ one offered it for PQ clips, and the plan then made SDR. The button itself, and why.
+     */
+    @Test fun keepingHdrIsOfferedOnlyForATransferThePhoneEncodes() {
+        val hlgOnly = object : EncoderInfo {
+            override val codecs get() = listOf(MimeTypes.VIDEO_H264, MimeTypes.VIDEO_H265)
+            override fun size(mime: String, w: Int, h: Int) = Support.YES
+            override fun rate(mime: String, w: Int, h: Int, fps: Double) = Support.YES
+            override fun tenBit(mime: String) = Support.YES
+            override val hdr = Support.YES
+            override fun keeps(pq: Boolean) = if (pq) Support.NO else Support.YES
+        }
+        var pq by mutableStateOf(true)
+        var started: ExportSettings? = null
+        rule.setContent {
+            KlippTheme { ExportDialog(ExportSettings(hdr = true, codec = MimeTypes.VIDEO_H265), "film", 1920, 1080, 30.0, 10.0, hdrPossible = true, hdrBlocked = null,
+                anyTenBit = true, caps = hlgOnly, hdrPq = pq, onDismiss = {}) { s, _ -> started = s } }
+        }
+        rule.onNodeWithTag("expTab:2").performScrollTo().performClick()
+        rule.waitForIdle()
+        // PQ clips: not offered, said why, and what is made is SDR
+        rule.onNodeWithTag("exp:hdr").assertIsNotEnabled().assertIsNotSelected()
+        rule.onNodeWithTag("exp:sdr").assertIsSelected()
+        rule.onNodeWithText(Str.t(R.string.exportui_note_hdr_no_pq)).assertExists()
+        rule.onNodeWithTag("exp:summary").assertTextContains("SDR Rec.709 · 10-bit", substring = true)
+        // HLG clips: offered (the saved choice applies)
+        pq = false
+        rule.waitForIdle()
+        rule.onNodeWithTag("exp:hdr").assertIsEnabled().assertIsSelected()
+        rule.onNodeWithTag("exp:summary").assertTextContains("HDR HLG · 10-bit", substring = true)
+        rule.onNodeWithText(Str.t(R.string.exportui_note_hdr_no_pq)).assertDoesNotExist()
+        rule.onNodeWithText(Str.t(R.string.exportui_note_hdr_no_hlg)).assertDoesNotExist()
+        rule.onNodeWithTag("exp:go").assertIsEnabled().performClick()
+        assertEquals(true, started?.hdr)
+    }
+    @Test fun wideHlgSwitchUpdatesTheWarningAndExportSettings() {
+        val clip = HlgAffected(17, "Camera.mp4", 62.125, se.gendut.klipp.engine.HlgRoute.Limit.HSL)
+        var started: ExportSettings? = null
+        rule.setContent {
+            KlippTheme { ExportDialog(ExportSettings(hlg = true), "film", 1080, 1920, 25.0, 90.0, true, null,
+                caps = Phone(mapOf(MimeTypes.VIDEO_H265 to 2160), true), hlgReady = true,
+                hlgAffected = listOf(clip), wideInputs = HlgInputs(emptyList(), true),
+                onDismiss = {}) { s, _ -> started = s } }
+        }
+        rule.onNodeWithTag("exp:affected").assertExists()
+        rule.onNodeWithTag("expTab:2").performScrollTo().performClick()
+        rule.onNodeWithTag("exp:wideGrade").performScrollTo().performClick()
+        rule.onNodeWithTag("exp:affected").assertDoesNotExist()
+        rule.onNodeWithTag("exp:go").performClick()
+        assertEquals(true, started?.wideGrade)
+    }
+
+    @Test fun filmAndCurveSwitchesUpdateTheirOwnWarnings() {
+        val curve = HlgAffected(17, "Camera.mp4", 2.0, se.gendut.klipp.engine.HlgRoute.Limit.HSL)
+        val film = HlgAffected(18, "Film.mp4", 5.0, se.gendut.klipp.engine.HlgRoute.Limit.FILM)
+        var started: ExportSettings? = null
+        rule.setContent {
+            KlippTheme { ExportDialog(ExportSettings(hlg = true), "film", 1080, 1920, 25.0, 90.0, true, null,
+                caps = Phone(mapOf(MimeTypes.VIDEO_H265 to 2160), true), hlgReady = true,
+                hlgAffected = listOf(curve, film), wideInputs = HlgInputs(emptyList(), true, listOf(film)),
+                filmInputs = HlgInputs(emptyList(), true, listOf(curve)), bothInputs = HlgInputs(emptyList(), true),
+                onDismiss = {}) { s, _ -> started = s } }
+        }
+        rule.onNodeWithTag("expTab:2").performScrollTo().performClick()
+        rule.onNodeWithTag("exp:wideFilm").performScrollTo().performClick()
+        rule.onNodeWithTag("exp:affected").performScrollTo().performClick()
+        rule.onNodeWithTag("exp:affected:17").assertExists()
+        rule.onNodeWithTag("exp:affected:18").assertDoesNotExist()
+        rule.onNodeWithTag("exp:affectedClose").performClick()
+        rule.onNodeWithTag("exp:wideGrade").performScrollTo().performClick()
+        rule.onNodeWithTag("exp:affected").assertDoesNotExist()
+        rule.onNodeWithTag("exp:go").performClick()
+        assertEquals(true, started?.wideFilm)
+        assertEquals(true, started?.wideGrade)
+    }
+
+    @Test fun limitedHighlightsAreNamedOnlyForAnActiveHlgExport() {
+        val affected = HlgAffected(17, "Camera.mp4", 62.125, se.gendut.klipp.engine.HlgRoute.Limit.LUT)
+        rule.setContent {
+            KlippTheme { ExportDialog(ExportSettings(hlg = true), "film", 1080, 1920, 25.0, 90.0, true, null,
+                caps = Phone(mapOf(MimeTypes.VIDEO_H265 to 2160), true), hlgReady = true, hdrPq = true,
+                hlgAffected = listOf(affected), onDismiss = {}) { _, _ -> } }
+        }
+        rule.onNodeWithTag("exp:summary").assertTextContains("HDR HLG", substring = true)
+        rule.onNodeWithTag("exp:affected").performScrollTo().performClick()
+        rule.onNodeWithText("00:01:02.125 · Camera.mp4").assertExists()
+        rule.onNodeWithText(Str.t(R.string.hlg_reason_lut)).assertExists()
+        rule.onNodeWithTag("exp:affectedClose").performClick()
+        rule.onNodeWithTag("expTab:2").performScrollTo().performClick()
+        rule.onNodeWithTag("exp:hdr").performScrollTo().performClick()
+        rule.onNodeWithTag("exp:summary").assertTextContains("HDR10 (PQ)", substring = true)
+        rule.onNodeWithTag("exp:affected").assertDoesNotExist()
+        rule.onNodeWithTag("exp:sdr").performScrollTo().performClick()
+        rule.onNodeWithTag("exp:summary").assertTextContains("SDR Rec.709", substring = true)
+    }
+
     @Test fun savedHlgThatCantBeMadeShowsSdr() = colourChips(ExportSettings(hlg = true), "exp:hlg")
 
     /** A saved HLG choice: Best compatibility makes an 8-bit H.264 SDR file, not HEVC HLG; with HLG on it isn't offered as chosen. */
@@ -107,7 +259,7 @@ class ExportDialogTest {
         }
         rule.waitForIdle()
         rule.onNodeWithTag("exp:summary").assertTextContains("HLG", substring = true)
-        rule.onNodeWithTag("exp:preset").performClick()
+        rule.onNodeWithTag("exp:preset").performScrollTo().performClick()
         rule.waitForIdle()
         rule.onNodeWithTag("exp:preset:COMPATIBLE").performClick()
         rule.waitForIdle()

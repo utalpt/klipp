@@ -1,9 +1,6 @@
 package se.gendut.klipp.engine
 
 import android.graphics.Bitmap
-import android.opengl.EGL14
-import android.opengl.EGLContext
-import android.opengl.EGLDisplay
 import android.opengl.GLES20
 import android.opengl.GLES30
 import android.opengl.GLUtils
@@ -46,8 +43,7 @@ object GlStill {
     @Volatile private var app: android.content.Context? = null
     fun init(context: android.content.Context) { app = context.applicationContext }
 
-    private var display: EGLDisplay? = null
-    private var context: EGLContext? = null
+    private var egl: OffscreenGl? = null
 
     private class Stage(val key: Any, val program: BaseGlShaderProgram)
     private var stages: List<Stage> = emptyList()
@@ -69,10 +65,10 @@ object GlStill {
      * [src] graded with [grade] and [look] (code values, as playback's chain sees them), null when this path doesn't
      * work (then the caller uses its own). Blocks until the image is done.
      */
-    fun apply(src: Bitmap, grade: ClipGrade, look: Look, filmRef: Int = 0): Bitmap? {
+    fun apply(src: Bitmap, grade: ClipGrade, look: Look, filmRef: Int = 0, filmUs: Long = 0L): Bitmap? {
         if (broken != null) return null
         val ctx = app ?: return null
-        val task = FutureTask { runCatching { render(ctx, src, grade, look, filmRef) }.getOrElse { e ->
+        val task = FutureTask { runCatching { render(ctx, src, grade, look, filmRef, filmUs) }.getOrElse { e ->
             broken = e.message ?: e.javaClass.simpleName
             se.gendut.klipp.CrashReport.note("still film off: $broken")
             freeAll()
@@ -85,16 +81,26 @@ object GlStill {
     }
 
     private fun ensureContext() {
-        if (context != null) return
-        val d = GlUtil.getDefaultEglDisplay()
-        val c = GlUtil.createEglContext(EGL14.EGL_NO_CONTEXT, d, 3, GlUtil.EGL_CONFIG_ATTRIBUTES_RGBA_8888)
-        GlUtil.createFocusedPlaceholderEglSurface(c, d)
-        display = d; context = c
+        if (egl != null) return
+        egl = OffscreenGl()
         if (!FilmGl.floatTargets()) error("no float render targets")
     }
 
-    private fun render(ctx: android.content.Context, src0: Bitmap, grade: ClipGrade, look: Look, filmRef: Int): Bitmap? {
-        val src = if (src0.config == Bitmap.Config.HARDWARE) src0.copy(Bitmap.Config.RGBA_F16, false) ?: return null else src0
+    private fun render(ctx: android.content.Context, src0: Bitmap, grade: ClipGrade, look: Look, filmRef: Int, filmUs: Long): Bitmap? {
+        // GLUtils.texSubImage2D can reject a packed 10-bit bitmap with
+        // GL_INVALID_ENUM. Expand to half floats before upload so we keep
+        // the extra precision and do not disable Film for the session.
+        val packed = android.os.Build.VERSION.SDK_INT >= 33 && src0.config == Bitmap.Config.RGBA_1010102
+        if (!packed && src0.config != Bitmap.Config.HARDWARE) return renderBitmap(ctx, src0, grade, look, filmRef, filmUs)
+        val copy = src0.copy(Bitmap.Config.RGBA_F16, false) ?: return null
+        return try {
+            renderBitmap(ctx, copy, grade, look, filmRef, filmUs)
+        } finally {
+            copy.recycle()
+        }
+    }
+
+    private fun renderBitmap(ctx: android.content.Context, src: Bitmap, grade: ClipGrade, look: Look, filmRef: Int, filmUs: Long): Bitmap? {
         ensureContext()
         val sw = src.width; val sh = src.height
         if (sw != w || sh != h) {
@@ -136,7 +142,7 @@ object GlStill {
         for (s in stages) {
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, otherFbo)
             GLES20.glViewport(0, 0, w, h)
-            s.program.drawFrame(cur, 0)
+            s.program.drawFrame(cur, filmUs)
             val t = cur; cur = other; other = t
             val f = curFbo; curFbo = otherFbo; otherFbo = f
         }
@@ -180,7 +186,7 @@ object GlStill {
     }
 
     private fun freeAll() {
-        val c = context ?: return
+        val e = egl ?: return
         runCatching {
             stages.forEach { runCatching { it.program.release() } }
             stages = emptyList()
@@ -189,8 +195,8 @@ object GlStill {
             if (flip != 0) GLES20.glDeleteProgram(flip)
         }
         input = 0; flip = 0; w = 0; h = 0
-        runCatching { GlUtil.destroyEglContext(display, c) }
-        context = null; display = null
+        runCatching { e.close() }
+        egl = null
     }
 
     private val quad: FloatBuffer = ByteBuffer.allocateDirect(8 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()

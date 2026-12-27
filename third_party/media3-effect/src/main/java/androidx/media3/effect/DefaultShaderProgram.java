@@ -294,7 +294,8 @@ public final class DefaultShaderProgram extends BaseGlShaderProgram
         outputColorInfo,
         sdrWorkingColorSpace,
         sampleWithNearest,
-        /* klippSdrYuv= */ false);
+        /* klippSdrYuv= */ false,
+        /* klippFinalTransfer= */ outputColorInfo.colorTransfer);
   }
 
   /**
@@ -307,7 +308,8 @@ public final class DefaultShaderProgram extends BaseGlShaderProgram
       ColorInfo outputColorInfo,
       @WorkingColorSpace int sdrWorkingColorSpace,
       boolean sampleWithNearest,
-      boolean klippSdrYuv)
+      boolean klippSdrYuv,
+      @C.ColorTransfer int klippFinalTransfer)
       throws VideoFrameProcessingException {
     boolean isInputTransferHdr = ColorInfo.isTransferHdr(inputColorInfo);
     boolean isExpandingColorGamut =
@@ -346,10 +348,17 @@ public final class DefaultShaderProgram extends BaseGlShaderProgram
           inputColorInfo.colorRange == C.COLOR_RANGE_FULL
               ? BT2020_FULL_RANGE_YUV_TO_RGB_COLOR_TRANSFORM_MATRIX
               : BT2020_LIMITED_RANGE_YUV_TO_RGB_COLOR_TRANSFORM_MATRIX);
+      // Klipp: the full range's black is 0 (see uKlippFullRange)
+      glProgram.setIntUniform(
+          "uKlippFullRange", inputColorInfo.colorRange == C.COLOR_RANGE_FULL ? 1 : 0);
+      // Klipp: the driver's scale of a 10-bit sample (see KlippYuv.hdrSampleScale)
+      glProgram.setFloatUniform("uKlippYuvScale", KlippYuv.hdrSampleScale(inputColorInfo));
       glProgram.setIntUniform("uInputColorTransfer", inputColorInfo.colorTransfer);
       glProgram.setIntUniform(
           "uApplyHdrToSdrToneMapping",
           outputColorInfo.colorSpace != C.COLOR_SPACE_BT2020 ? GL_TRUE : GL_FALSE);
+      glProgram.setIntUniform(
+          "uKlippOotf", klippOotf(inputColorInfo.colorTransfer, outputColorInfo, klippFinalTransfer));
     }
     glProgram.setExternalTexturesRequireNearestSampling(sampleWithNearest);
 
@@ -425,6 +434,23 @@ public final class DefaultShaderProgram extends BaseGlShaderProgram
         ImmutableList.copyOf(rgbMatrices),
         outputColorInfo.colorTransfer,
         outputIsHdr);
+  }
+
+  /**
+   * Klipp: HDR input into an HDR output of the other transfer goes through HLG's OOTF (BT.2100, 1000 cd/m², system
+   * gamma 1.2) – Media3 took PQ's display light as HLG's scene light (and the other way), so PQ's 203 cd/m² reference
+   * white became 70 % HLG instead of BT.2408's 75 % (mid tones about 28 % darker next to SDR clips and titles), and HLG
+   * in a PQ file came out brighter. 1 = PQ → HLG (the inverse OOTF), 2 = HLG → PQ (the OOTF), 0 = none. [output] is
+   * the sampling's own output; when that is linear (an HDR output's chain), [finalTransfer] is the file's.
+   */
+  static int klippOotf(
+      @C.ColorTransfer int inputTransfer, ColorInfo output, @C.ColorTransfer int finalTransfer) {
+    if (output.colorSpace != C.COLOR_SPACE_BT2020) return 0;
+    int target =
+        output.colorTransfer == C.COLOR_TRANSFER_LINEAR ? finalTransfer : output.colorTransfer;
+    if (inputTransfer == C.COLOR_TRANSFER_ST2084 && target == C.COLOR_TRANSFER_HLG) return 1;
+    if (inputTransfer == C.COLOR_TRANSFER_HLG && target == C.COLOR_TRANSFER_ST2084) return 2;
+    return 0;
   }
 
   private static DefaultShaderProgram createWithSampler(
@@ -518,13 +544,31 @@ public final class DefaultShaderProgram extends BaseGlShaderProgram
     this.textureMinFilter = textureMinFilter;
   }
 
+  private static String readShader(Context context, int id) throws IOException {
+    try (java.io.Reader reader = new java.io.InputStreamReader(
+        context.getResources().openRawResource(id), java.nio.charset.StandardCharsets.UTF_8)) {
+      StringBuilder source = new StringBuilder();
+      char[] buffer = new char[4096];
+      int count;
+      while ((count = reader.read(buffer)) != -1) source.append(buffer, 0, count);
+      return source.toString();
+    }
+  }
+
   private static GlProgram createGlProgram(
       Context context, int vertexShaderResId, int fragmentShaderResId)
       throws VideoFrameProcessingException {
 
     GlProgram glProgram;
     try {
-      glProgram = new GlProgram(context, vertexShaderResId, fragmentShaderResId);
+      if (fragmentShaderResId == R.raw.fragment_shader_transformation_external_yuv_es3
+          || fragmentShaderResId == R.raw.fragment_shader_transformation_hdr_internal_es3) {
+        String fragment = readShader(context, fragmentShaderResId)
+            .replace("// KLIPP_VIDEO_COLOR", KlippVideoColor.GLSL);
+        glProgram = new GlProgram(readShader(context, vertexShaderResId), fragment);
+      } else {
+        glProgram = new GlProgram(context, vertexShaderResId, fragmentShaderResId);
+      }
     } catch (IOException | GlUtil.GlException e) {
       throw new VideoFrameProcessingException(e);
     }

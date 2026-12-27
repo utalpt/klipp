@@ -138,9 +138,13 @@ object ExportGuard {
     /**
      * What the editor says about an export that ended while no screen watched: its name, and whether its file was saved
      * ([failure]: it failed, with this error, rather than being stopped); [place]: where a saved file went, as the
-     * folder is named (ExportPlace.labelOf) – null: not known.
+     * folder is named (ExportPlace.labelOf) – null: not known. [fileUri] and [fileMime]: the saved file, to open or share.
      */
-    data class Notice(val name: String, val saved: Boolean, val failure: String? = null, val place: String? = null)
+    data class Notice(val name: String, val saved: Boolean, val failure: String? = null, val place: String? = null, val detail: String? = null,
+                      val fileUri: Uri? = null, val fileMime: String? = null)
+
+    /** What a film is shared as (an export without a sound format of its own). */
+    const val FILM_MIME = "video/mp4"
 
     /** Set when the last export ended unseen (cut off with the process, ended with no screen); shown once by the editor. */
     var notice by androidx.compose.runtime.mutableStateOf<Notice?>(null)
@@ -152,7 +156,7 @@ object ExportGuard {
      */
     fun keep(c: Context, n: Notice) {
         notice = n
-        prefs(c).edit().putString("notice", n.name).putBoolean("noticeSaved", n.saved).putString("noticeInstall", installId(c))
+        prefs(c).edit().putString("notice", n.name).putString("noticeUri", n.fileUri?.toString()).putString("noticeMime", n.fileMime).putString("noticeDetail", n.detail).putBoolean("noticeSaved", n.saved).putString("noticeInstall", installId(c))
             .apply { if (n.failure != null) putString("noticeFailure", n.failure) else remove("noticeFailure") }
             .apply { if (n.place != null) putString("noticePlace", n.place) else remove("noticePlace") }.commit()
     }
@@ -160,7 +164,7 @@ object ExportGuard {
     /** The notice has been read: gone, from the preferences too. */
     fun dismiss(c: Context) {
         notice = null
-        prefs(c).edit().remove("notice").remove("noticeSaved").remove("noticeFailure").remove("noticePlace").remove("noticeInstall").commit()
+        prefs(c).edit().remove("notice").remove("noticeUri").remove("noticeMime").remove("noticeDetail").remove("noticeSaved").remove("noticeFailure").remove("noticePlace").remove("noticeInstall").commit()
     }
 
     /** The export's entries in Movies (MediaStore; tests put in their own). */
@@ -170,6 +174,12 @@ object ExportGuard {
         /** This app's own pending entries in Movies/Klipp made before [before] (seconds since 1970). */
         fun ownPending(c: Context, before: Long): List<Uri>
         fun delete(c: Context, uri: Uri)
+        /**
+         * A document in a chosen folder ([ExportPublish.Folder]), whose export was to be [length] bytes (0: not noted):
+         * true whole – the size, and it opens as a video –, false known to be cut off, null can't be told now (the folder
+         * or its provider can't be reached, it doesn't say the size). Only a false one is ever removed.
+         */
+        fun whole(c: Context, uri: Uri, length: Long): Boolean? = false
     }
 
     internal var entries: Entries = MediaStoreEntries
@@ -203,7 +213,13 @@ object ExportGuard {
     fun checkOnce(c: Context) {
         if (checked) return
         checked = true
-        interrupted(c)?.let { notice = it }
+        val recover = captureInterrupted(c)
+        Thread({
+            val previous = recover()
+            if (previous != null) android.os.Handler(android.os.Looper.getMainLooper()).post {
+                if (notice == null) notice = previous
+            }
+        }, "export-recovery").start()
         val since = processStart()
         Thread({ runCatching { sweep(c, since) } }, "export-sweep").start()
     }
@@ -219,19 +235,80 @@ object ExportGuard {
         private set
 
     /** The job has begun (in the foreground): marked before any work. */
-    fun begin(c: Context, name: String) {
+    fun begin(c: Context, name: String, soundMime: String? = null) {
         marked = name
-        prefs(c).edit().putString("running", name).putLong("since", System.currentTimeMillis()).putString("install", installId(c)).remove("file").remove("published").commit()
+        if (!prefs(c).edit().putString("running", name).putString("runningMime", soundMime).putLong("since", System.currentTimeMillis()).putString("install", installId(c)).remove("file").remove("length").remove("published").commit())
+            throw java.io.IOException("Could not save export recovery information")
     }
 
     /** The export's entry in Movies was made (pending, nothing written yet): recorded first, so a death leaves no trace. */
-    fun writing(c: Context, uri: Uri) {
-        prefs(c).edit().putString("file", uri.toString()).commit()
+    fun writing(c: Context, uri: Uri, length: Long = 0): Unit = synchronized(this) {
+        // (a provider may give a new document an old one's address: no longer a half file to remove)
+        written += uri.toString()
+        val left = leftOf(c).let { l -> org.json.JSONArray().apply { for (i in 0 until l.length()) l.getJSONObject(i).let { if (it.getString("uri") != uri.toString()) put(it) } } }
+        if (!prefs(c).edit().putString("file", uri.toString()).putLong("length", length).putString(LEFT, left.toString()).commit())
+            throw java.io.IOException("Could not save export recovery information")
+    }
+
+    /** Half-written documents a folder's provider didn't remove: tried again at the next starts ([removeLeft]). */
+    private const val LEFT = "left"
+    private const val LEFT_TRIES = 8
+    /** Addresses this process's exports have written to: never removed as an earlier one's half file. */
+    private val written: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
+    private fun leftOf(c: Context): org.json.JSONArray = runCatching { org.json.JSONArray(prefs(c).getString(LEFT, "[]")) }.getOrDefault(org.json.JSONArray())
+
+    private fun leftEntry(c: Context, uri: Uri, length: Long) =
+        org.json.JSONObject().put("uri", uri.toString()).put("length", length).put("install", installId(c))
+
+    /** The half file at [uri] (its export was to be [length] bytes) couldn't be removed: kept in mind. */
+    fun leave(c: Context, uri: Uri, length: Long): Unit = synchronized(this) {
+        if (uri.authority == MediaStore.AUTHORITY) return // (its pending entries: [sweep])
+        prefs(c).edit().putString(LEFT, leftOf(c).put(leftEntry(c, uri, length)).toString()).commit()
+    }
+
+    /**
+     * The half files still in mind removed, or forgotten: whole after all, gone, or not reachable at [LEFT_TRIES] starts.
+     * [but]: the one the ended export was writing, decided by its own check. Returns whether that one is whole.
+     */
+    private fun removeLeft(c: Context, but: Uri?): Boolean {
+        val list = synchronized(this) { leftOf(c) }
+        val done = HashSet<String>()
+        var saved = false
+        for (i in 0 until list.length()) {
+            val o = list.getJSONObject(i)
+            val u = Uri.parse(o.getString("uri"))
+            // (another installation's: not this one's to touch)
+            if (o.optString("install") != installId(c)) { done += u.toString(); continue }
+            when (runCatching { entries.whole(c, u, o.optLong("length")) }.getOrNull()) {
+                true -> { done += u.toString(); if (u == but) saved = true }
+                false -> if (u.toString() in written) done += u.toString() // (an export since has that address)
+                else runCatching { entries.delete(c, u) }.onSuccess { done += u.toString() }
+                    .onFailure { se.gendut.klipp.CrashReport.note("export: half file not removed: ${it.message}") }
+                null -> Unit
+            }
+        }
+        // (read again: an export begun meanwhile may have added its own)
+        synchronized(this) {
+            val now = leftOf(c)
+            val seen = (0 until list.length()).mapTo(HashSet()) { list.getJSONObject(it).getString("uri") }
+            val keep = org.json.JSONArray()
+            for (i in 0 until now.length()) {
+                val o = now.getJSONObject(i)
+                val u = o.getString("uri")
+                if (u in done) continue
+                if (u in seen) { val n = o.optInt("tries") + 1; if (n >= LEFT_TRIES) continue; o.put("tries", n) }
+                keep.put(o)
+            }
+            if (now.length() > 0) prefs(c).edit().apply { if (keep.length() == 0) remove(LEFT) else putString(LEFT, keep.toString()) }.commit()
+        }
+        return saved
     }
 
     /** The entry was published: the file is whole and in Movies. */
     fun published(c: Context) {
-        prefs(c).edit().putBoolean("published", true).commit()
+        // (not kept: the next start looks at the file itself, see [Entries.whole])
+        if (!prefs(c).edit().putBoolean("published", true).commit()) se.gendut.klipp.CrashReport.note("export: published mark not written")
     }
 
     /** Whether this export's file has been published (whole, in Movies). */
@@ -243,7 +320,7 @@ object ExportGuard {
     /** The job has ended (its end decided): the marks go. */
     fun end(c: Context) {
         marked = null
-        prefs(c).edit().remove("running").remove("since").remove("install").remove("file").remove("published").commit()
+        prefs(c).edit().remove("running").remove("runningMime").remove("since").remove("install").remove("file").remove("length").remove("published").commit()
     }
 
     /**
@@ -252,27 +329,41 @@ object ExportGuard {
      * interrupted, and its pending entry removed. Else the notice of one that ended unseen and was never shown ([keep]),
      * once. Clears the marks and removes the temporary files an export or a package leaves in the cache.
      */
-    fun interrupted(c: Context): Notice? {
+    fun interrupted(c: Context): Notice? = captureInterrupted(c)()
+
+    /** Detach only the previous process's marks and cache files before allowing
+     * another job. The returned work may block in an external provider. */
+    internal fun captureInterrupted(c: Context): () -> Notice? {
+        written.clear() // (a new process: nothing written yet)
         val p = prefs(c)
         val kept = p.getString("notice", null)?.takeIf { ours(c, p.getString("noticeInstall", null), null) }
-            ?.let { Notice(it, p.getBoolean("noticeSaved", false), p.getString("noticeFailure", null), p.getString("noticePlace", null)) }
-        p.edit().remove("notice").remove("noticeSaved").remove("noticeFailure").remove("noticePlace").remove("noticeInstall").apply()
+            ?.let { Notice(it, p.getBoolean("noticeSaved", false), p.getString("noticeFailure", null), p.getString("noticePlace", null), p.getString("noticeDetail", null),
+                p.getString("noticeUri", null)?.let(Uri::parse), p.getString("noticeMime", null)) }
+        p.edit().remove("notice").remove("noticeUri").remove("noticeMime").remove("noticeDetail").remove("noticeSaved").remove("noticeFailure").remove("noticePlace").remove("noticeInstall").apply()
         // (another installation's marks: dropped, nothing they name touched)
         val name = p.getString("running", null)?.takeIf { ours(c, p.getString("install", null), if (p.contains("since")) p.getLong("since", 0L) else null) }
+        val mime = p.getString("runningMime", null)
         val file = p.getString("file", null)?.let { Uri.parse(it) }
         var saved = p.getBoolean("published", false)
-        if (name != null && !saved && file != null) {
-            when (runCatching { entries.pending(c, file) }.getOrNull()) {
-                false -> saved = true
-                true -> runCatching { entries.delete(c, file) }.onFailure { se.gendut.klipp.CrashReport.note("export: pending entry not removed: ${it.message}") }
-                null -> Unit
-            }
-        }
-        p.edit().remove("running").remove("since").remove("install").remove("file").remove("published").apply()
-        c.cacheDir.listFiles { f -> (f.name.startsWith("export_") && f.name.endsWith(".mp4")) || (f.name.startsWith("package_") && f.name.endsWith(".klipp")) }
+        // a document in a chosen folder, not noted as published: whole or half is seen when its provider answers. It is
+        // moved to the ones kept in mind in the same write that clears the marks – the process may go again before that
+        val document = file?.takeIf { name != null && !saved && it.authority != MediaStore.AUTHORITY }
+        p.edit().apply { if (document != null) putString(LEFT, leftOf(c).put(leftEntry(c, document, p.getLong("length", 0L))).toString()) }
+            .remove("running").remove("runningMime").remove("since").remove("install").remove("file").remove("length").remove("published").commit()
+        c.cacheDir.listFiles { f -> (f.name.startsWith("export_") && (f.extension == "mp4" || SoundFormat.entries.any { it.ext == f.extension })) || (f.name.startsWith("package_") && f.name.endsWith(".klipp")) }
             ?.forEach { runCatching { it.delete() } }
-        // (where a saved file went, from its own address: the place chosen may have changed since)
-        return name?.let { Notice(it, saved, place = if (saved) ExportPlace.labelOf(c, file) else null) } ?: kept
+        return {
+            if (removeLeft(c, document)) saved = true
+            if (name != null && !saved && file != null && document == null) {
+                when (runCatching { entries.pending(c, file) }.getOrNull()) {
+                    false -> saved = true
+                    true -> runCatching { entries.delete(c, file) }.onFailure { se.gendut.klipp.CrashReport.note("export: pending entry not removed: ${it.message}") }
+                    null -> Unit
+                }
+            }
+            // (where a saved file went, from its own address: the place chosen may have changed since)
+            name?.let { Notice(it, saved, fileUri = file.takeIf { saved }, fileMime = (mime ?: FILM_MIME).takeIf { saved && file != null }, place = if (saved) ExportPlace.labelOf(c, file) else null) } ?: kept
+        }
     }
 
     /**
@@ -285,7 +376,7 @@ object ExportGuard {
         if (prefs(c).getString("running", null) != null) return 0
         val left = entries.ownPending(c, before)
         left.forEach { runCatching { entries.delete(c, it) } }
-        if (left.isNotEmpty()) se.gendut.klipp.CrashReport.note("export: ${left.size} half-written file(s) removed from Movies/Klipp")
+        if (left.isNotEmpty()) se.gendut.klipp.CrashReport.note("export: ${left.size} half-written file(s) removed from MediaStore")
         return left.size
     }
 }
@@ -311,22 +402,37 @@ internal object MediaStoreEntries : ExportGuard.Entries {
         }
     }
 
-    // (a file in a folder the user chose is a document, not a MediaStore entry: it has no pending mark – not noted as
-    // published, it is taken as half written)
+    // (a file in a folder the user chose is a document, not a MediaStore entry: it has no pending mark, see [whole])
     override fun pending(c: Context, uri: Uri): Boolean? =
         if (uri.authority != MediaStore.AUTHORITY) true
         else query(c, uri, null, null)?.use { if (it.moveToFirst()) it.getInt(1) == 1 else null }
 
+    override fun whole(c: Context, uri: Uri, length: Long): Boolean? {
+        val got = runCatching { c.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } }.getOrNull() ?: return null
+        // (longer than the export isn't what it wrote; as long, but not opening just now, isn't known to be cut off)
+        if (got < 0 || length <= 0 || got > length) return null
+        if (got < length) return false
+        val opens = runCatching {
+            val ex = android.media.MediaExtractor()
+            try { with(QtMeta) { ex.setSource(c, uri) }; ex.trackCount > 0 } finally { ex.release() }
+        }.getOrDefault(false)
+        return if (opens) true else null
+    }
+
     override fun ownPending(c: Context, before: Long): List<Uri> {
-        val base = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        return pendingIn(c, before, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, DIR) +
+            pendingIn(c, before, MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, "Music/Klipp/")
+    }
+
+    private fun pendingIn(c: Context, before: Long, base: Uri, dir: String): List<Uri> {
         val where = "${MediaStore.MediaColumns.IS_PENDING}=1 AND ${MediaStore.MediaColumns.OWNER_PACKAGE_NAME}=? AND ${MediaStore.MediaColumns.RELATIVE_PATH}=? AND ${MediaStore.MediaColumns.DATE_ADDED}<?"
-        return query(c, base, where, arrayOf(c.packageName, DIR, before.toString()))?.use { cur ->
+        return query(c, base, where, arrayOf(c.packageName, dir, before.toString()))?.use { cur ->
             buildList { while (cur.moveToNext()) add(android.content.ContentUris.withAppendedId(base, cur.getLong(0))) }
         }.orEmpty()
     }
 
     override fun delete(c: Context, uri: Uri) {
-        if (uri.authority != MediaStore.AUTHORITY) android.provider.DocumentsContract.deleteDocument(c.contentResolver, uri)
+        if (uri.authority != MediaStore.AUTHORITY) check(android.provider.DocumentsContract.deleteDocument(c.contentResolver, uri)) { "the provider kept it" }
         else c.contentResolver.delete(uri, null, null)
     }
 }

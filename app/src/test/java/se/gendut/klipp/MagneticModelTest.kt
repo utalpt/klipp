@@ -524,6 +524,9 @@ class MagneticModelTest {
         assertEquals(2, t.connectLevel(true, 12.5f, 1f))
         assertEquals(1, t.connectLevel(true, 6f, 3f))
         assertEquals(2, t.connectLevel(false, 3f, 2f))
+        // a locked track is passed over: the next free one, or a new one past them all
+        assertEquals(1, t.connectLevel(false, 30f, 1f))
+        assertEquals(2, t.connectLevel(false, 30f, 1f) { it == 1 })
         val full = MagTimeline((1..5).map { v(200L + it, 0f, 10f, level = it) })
         assertNull(full.connectLevel(true, 2f, 1f))
     }
@@ -596,6 +599,11 @@ class MagneticModelTest {
         val r = captioned().trim(2, inEdge = true, delta = 1f)!!
         near(-1f, r.captionShift[501L]!!); near(-1f, r.captionShift[502L]!!)
         assertFalse(500L in r.captionShift)
+        assertEquals(emptySet<Long>(), r.captionsCut)
+        // cut away past its beginning: it gives way (at either edge); a clip made longer cuts none
+        assertEquals(setOf(501L), captioned().trim(2, inEdge = true, delta = 2f)!!.captionsCut)
+        assertEquals(setOf(501L), captioned().trim(2, inEdge = false, delta = -4.5f)!!.captionsCut)
+        assertEquals(emptySet<Long>(), captioned().trim(2, inEdge = false, delta = 1f)!!.captionsCut)
     }
 
     /**

@@ -25,6 +25,8 @@
     <string name="projectcontroller_rename_failed">Kunde inte byta namn</string>
     <string name="projectcontroller_rename_failed_reason">Kunde inte byta namn: %1$s</string>
     <string name="projectcontroller_remove_failed">Kunde inte ta bort</string>
+    <string name="projectcontroller_captions_no_room">En undertext får inte plats där</string>
+    <string name="clipboard_tracks_changed">Spåren har ändrats sedan kopieringen. Kopiera klippen igen</string>
     <string name="projectcontroller_edit_failed">Redigeringen misslyckades</string>
     <string name="projectcontroller_generic_failed">Det gick inte</string>
     <string name="projectcontroller_sync_lock_blocks_ripple">Synklåst spår hindrar ripple – lås upp spåret</string>
@@ -105,11 +107,16 @@
         <item quantity="one">Synkat på ljudet: %1$d klipp flyttat</item>
         <item quantity="other">Synkat på ljudet: %1$d klipp flyttade</item>
     </plurals>
+    <string name="projectcontroller_sync_would_cover">Inget ändrades: i synk skulle ett klipp täcka ”%1$s” på samma spår. Lägg det ena på ett annat spår och synka igen.</string>
     <string name="projectcontroller_sync_nothing">Redan i synk</string>
+    <string name="projectcontroller_sync_unsure">Inget ändrades: ljudet gav ingen säker träff för %1$s</string>
+    <string name="projectcontroller_sync_trimmed">En bildruta kortare för att ligga exakt rätt: %1$s</string>
+    <string name="projectcontroller_sync_reversed">Inget ändrades: %1$s spelas baklänges och kan inte synkas via ljudet</string>
     <string name="projectcontroller_sync_failed">Kunde inte synka på ljudet: %1$s</string>
     <string name="projectcontroller_import_project_failed">Kunde inte importera projektet: %1$s</string>
     <string name="projectcontroller_not_a_package">filen är inte ett Klipp-projekt</string>
     <string name="projectcontroller_package_newer">det gjordes av en nyare version av Klipp – uppdatera Klipp för att öppna det</string>
+    <string name="projectcontroller_out_of_space">det är fullt där filen ska sparas – frigör utrymme och försök igen</string>
     <string name="projectcontroller_import_no_space">det finns inte tillräckligt med ledigt utrymme på telefonen för att packa upp det (det behöver ungefär filens storlek, med 100 MB över)</string>
     <string name="projectcontroller_package_too_large">projektet är för stort för ett Klipp-projektpaket</string>
     <string name="projectcontroller_copy_save_failed">Projektet kunde inte sparas, så ingen kopia gjordes – de senaste ändringarna hade saknats i den. Frigör lite utrymme på telefonen och försök igen.</string>
@@ -123,6 +130,7 @@
     <string name="projectcontroller_track_change_failed">Kunde inte ändra spåret</string>
     <string name="projectcontroller_timeline_empty">Tidslinjen är tom</string>
     <string name="projectcontroller_no_music">Ingen musik på A%1$d</string>
+    <string name="projectcontroller_unduck_own_curves">Volymkurvorna på spåret är ritade eller ändrade för hand och ligger kvar. Ändra dem i klippets volym.</string>
     <string name="projectcontroller_no_speech">Inget tal på de andra ljudspåren att ducka mot</string>
     <string name="projectcontroller_ducking_failed">Duckningen gick inte: %1$s</string>
     <string name="projectcontroller_no_audio">Det finns inget ljud på tidslinjen</string>
@@ -253,9 +261,21 @@
     <string name="tts_hint">Skriv vad rösten ska säga</string>
     <string name="tts_add">Lägg till vid spelhuvudet</string>
     <string name="tts_busy">Skapar …</string>
-    <string name="tts_failed">Telefonen har ingen egen röst för språket (en röst som behöver nätet används inte: texten stannar på telefonen)</string>
+    <string name="tts_failed">Rösten finns inte längre på telefonen. Välj en annan eller hämta den igen.</string>
+    <string name="tts_error">Texten gick inte att läsa upp. Försök igen, eller med en kortare text.</string>
+    <string name="tts_engine">Telefonens talmotor saknas eller svarar inte. Kontrollera telefonens röstinställningar.</string>
+    <string name="tts_none">Telefonen har inga röster som fungerar utan nät. Hämta en i telefonens röstinställningar.</string>
+    <string name="tts_missing">Telefonen har ingen nedladdad röst för språket: %1$s. Välj ett annat språk eller hämta en röst.</string>
+    <string name="tts_language">Språk</string>
+    <string name="tts_voice">Röst</string>
+    <string name="tts_voice_n">Röst %1$d</string>
+    <string name="tts_listen">Lyssna</string>
+    <string name="tts_stop">Stoppa</string>
+    <string name="tts_local">Använder bara röster som finns på telefonen.</string>
+    <string name="tts_more">Hämta fler röster</string>
     <string name="projectcontroller_undo_caption_style">Undertextstil</string>
     <string name="projectcontroller_undo_delete_caption_tracks">Ta bort tomma undertextspår</string>
+    <string name="projectcontroller_import_elsewhere">Importen blev klar efter att ett annat projekt öppnats – inget lades till</string>
     <string name="projectcontroller_relink_elsewhere">Mappsökningen blev klar efter att ett annat projekt öppnats – inget länkades</string>
     <string name="projectcontroller_relinked">Hittade %1$d av %2$d saknade filer</string>
     <string name="projectcontroller_relink_failed">%1$s gick inte att öppna</string>
@@ -274,4 +294,19 @@
     <string name="projectcontroller_pack_importing">Importerar %1$s</string>
     <string name="projectcontroller_pack_saving_kept">Sparar ett behållet paket</string>
     <string name="source_changed">%1$s har ändrats – det som gjordes av den gamla filen (proxyer, vågformer, renderingar) görs om; dess transkript, stabilisering, rörelseoskärpa och spårning togs bort</string>
+    <string name="import_mpeg_stream">%1$s kan inte importeras: MPEG-TS- och MPEG-PS-filer (.ts, .mts, .m2ts, .mpg) stöds inte. Gör om filen till MP4 först.</string>
+    <string name="import_unreadable_file">%1$s kan inte importeras: Klipp kan inte läsa den här sortens fil.</string>
+    <string name="import_picture_unsupported">%1$s kan inte importeras: bildformatet stöds inte. Spara bilden som JPEG, PNG eller TIFF.</string>
+    <string name="import_tiff_unsupported">%1$s kan inte importeras: den här sortens TIFF stöds inte (%2$s). Spara bilden som JPEG, PNG eller okomprimerad TIFF.</string>
+    <string name="import_video_undecodable">%1$s kan inte importeras: telefonen kan inte avkoda videon (%2$s).</string>
+    <string name="import_sound_undecodable">%1$s kan inte importeras: telefonen kan inte avkoda ljudet (%2$s).</string>
+    <string name="import_sound_warning">Telefonen kan inte avkoda ljudet i %1$s (%2$s). Bilden fungerar – stäng av klippets ljud innan du exporterar.</string>
+    <plurals name="import_more_refused">
+        <item quantity="one">%1$s (och %2$d fil till importerades inte)</item>
+        <item quantity="other">%1$s (och %2$d filer till importerades inte)</item>
+    </plurals>
+    <string name="projectcontroller_delete_failed">Det gick inte att radera projektet. Kontrollera lagringsutrymmet och försök igen.</string>
+    <string name="gallery_load_failed">Det gick inte att öppna stillbildsgalleriet.</string>
+    <string name="gallery_save_failed">Det gick inte att spara stillbilden. Kontrollera lagringsutrymmet och försök igen.</string>
+    <string name="gallery_delete_failed">Det gick inte att ta bort stillbilden från galleriet.</string>
 </resources>

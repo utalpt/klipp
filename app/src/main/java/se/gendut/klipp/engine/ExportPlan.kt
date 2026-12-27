@@ -18,6 +18,8 @@ interface EncoderInfo {
     fun tenBit(mime: String): Support
     /** HDR (HLG/PQ, 10-bit HEVC). */
     val hdr: Support
+    /** HDR kept as PQ ([pq]) or HLG – checked for the transfer the file gets, not just either (review of 519). */
+    fun keeps(pq: Boolean): Support = hdr
     /** Dolby Vision 8.4 (an HLG base layer). */
     val dolbyVision: Support get() = Support.NO
 }
@@ -51,6 +53,7 @@ object PhoneEncoders : EncoderInfo {
     }
 
     override val hdr: Support get() = if (EncoderCaps.hdrSupported) Support.YES else Support.NO
+    override fun keeps(pq: Boolean): Support = if (EncoderCaps.keeps(pq)) Support.YES else Support.NO
 
     override val dolbyVision: Support get() = if (EncoderCaps.dolbyVisionSupported) Support.YES else Support.NO
 }
@@ -84,9 +87,11 @@ data class ExportPlan(
     val ok: Boolean get() = errors.isEmpty()
 
     /** Something to tell about the plan; [fix] = settings that would avoid it (offered as a button). */
-    data class Issue(val kind: Kind, val codec: String? = null, val other: String? = null, val fix: ExportSettings? = null)
+    /** [names]: the clips it is about ([Kind.HDR_SDR_VIDEO]), as shown ([clipList]). */
+    data class Issue(val kind: Kind, val codec: String? = null, val other: String? = null, val fix: ExportSettings? = null, val names: String? = null)
 
     enum class Kind {
+        NO_SOUND, SOUND_UNAVAILABLE, WAV_TOO_LARGE,
         /** No codec can make the size (error). */
         SIZE_NONE,
         /** The chosen codec can't make the size, [other] can – the export uses [other]. */
@@ -108,13 +113,26 @@ data class ExportPlan(
          * tone-mapped, see FrameHolds) and are never passed off as HDR – the file is SDR.
          */
         HDR_STILLS,
+        /**
+         * HDR wanted, but the timeline has SDR video: Media3 can't take SDR video into an HDR export (it stopped with
+         * "Video frame processing error") – the file is SDR. [Issue.names] says which clips.
+         */
+        HDR_SDR_VIDEO,
         /** HLG from OpenDRT wanted, but not every graded clip ends in OpenDRT (or the phone can't encode HDR): SDR. */
         HLG_NOT_READY,
         /** Dolby Vision wanted, the phone has no Dolby Vision encoder: the HDR file is plain HEVC. */
         DV_NONE,
+        /**
+         * Dolby Vision wanted for an export that keeps HDR as PQ (its first HDR clip is PQ): Dolby Vision 8.4 is HLG
+         * underneath, and the phone's encoder silently made a plain HDR10 file – the file is HEVC, and it is said.
+         */
+        DV_PQ,
     }
 
     companion object {
+        /** Clip names for a message: the first three, then "…". */
+        fun clipList(names: List<String>): String = names.take(3).joinToString(", ") + if (names.size > 3) ", …" else ""
+
         /**
          * @param anyHdr some video clip is HDR; [anyTenBit] some clip is 10-bit (null = not known yet: Auto stays
          *   8-bit in the plan); [graded] some clip or the timeline has a grade
@@ -126,7 +144,23 @@ data class ExportPlan(
             hlgReady: Boolean = false,
             /** The timeline shows a freeze frame or a picture (SDR images, see [Kind.HDR_STILLS]). */
             stills: Boolean = false,
+            /** The names of the timeline's SDR video clips (see [Kind.HDR_SDR_VIDEO]). */
+            sdrVideo: List<String> = emptyList(),
+            /** Keeping HDR keeps PQ: the first HDR clip is PQ (see HdrKeep.keepsPq and [Kind.DV_PQ]). */
+            hdrPq: Boolean = false,
+            hasSound: Boolean = true,
+            soundSupported: Boolean = true,
+            wavTooLarge: Boolean = false,
         ): ExportPlan {
+            if (s.soundOnly) {
+                val issues = when {
+                    !hasSound -> listOf(Issue(Kind.NO_SOUND))
+                    !soundSupported -> listOf(Issue(Kind.SOUND_UNAVAILABLE))
+                    wavTooLarge -> listOf(Issue(Kind.WAV_TOO_LARGE))
+                    else -> emptyList()
+                }
+                return ExportPlan(s.copy(audio = true, hdr = false, hlg = false, dolby = false), 0, 0, 0.0, false, false, issues, emptyList())
+            }
             val errors = ArrayList<Issue>()
             val warnings = ArrayList<Issue>()
             val (w, h) = s.outputSize(projectW, projectH)
@@ -135,10 +169,10 @@ data class ExportPlan(
 
             // HLG from the grades' OpenDRT: HEVC Main10, BT.2020 / HLG
             if (s.hlg) {
-                if (hlgReady && caps.hdr != Support.NO) {
-                    val dv = dolbyVision(s, caps, warnings)
+                if (hlgReady && caps.keeps(pq = false) != Support.NO) {
+                    val dv = dolbyVision(s, caps, w, h, warnings)
                     val st = s.copy(hdr = false, dolby = dv, codec = if (dv) MimeTypes.VIDEO_DOLBY_VISION else MimeTypes.VIDEO_H265, bitDepth = 10)
-                    if (caps.size(st.codec, w, h) == Support.NO) errors += Issue(Kind.SIZE_NONE, st.codec)
+                    checkHdrFormat(st.codec, w, h, fps, caps, errors, warnings)
                     return ExportPlan(st, w, h, fps, tenBit = true, hdr = false, errors, warnings, hlg = true)
                 }
                 warnings += Issue(Kind.HLG_NOT_READY)
@@ -149,16 +183,18 @@ data class ExportPlan(
                 when {
                     graded -> warnings += Issue(Kind.HDR_GRADED)
                     stills -> warnings += Issue(Kind.HDR_STILLS)
-                    caps.hdr == Support.NO -> warnings += Issue(Kind.HDR_TO_SDR)
+                    sdrVideo.isNotEmpty() -> warnings += Issue(Kind.HDR_SDR_VIDEO, names = clipList(sdrVideo))
+                    // (the transfer the file keeps: a phone may encode HLG but not PQ – Media3 then tone mapped unasked)
+                    caps.keeps(hdrPq) == Support.NO -> warnings += Issue(Kind.HDR_TO_SDR)
                     else -> hdr = true
                 }
             }
             if (hdr) {
                 // the clips' own HDR (e.g. a Dolby Vision recording's HLG base, cut) – as Dolby Vision the encoder makes
                 // new dynamic metadata from the exported frames
-                val dv = dolbyVision(s, caps, warnings)
+                val dv = if (s.dolby && hdrPq) { warnings += Issue(Kind.DV_PQ); false } else dolbyVision(s, caps, w, h, warnings)
                 val st = s.copy(hlg = false, dolby = dv, codec = if (dv) MimeTypes.VIDEO_DOLBY_VISION else MimeTypes.VIDEO_H265)
-                if (caps.size(st.codec, w, h) == Support.NO) errors += Issue(Kind.SIZE_NONE, st.codec)
+                checkHdrFormat(st.codec, w, h, fps, caps, errors, warnings)
                 return ExportPlan(st, w, h, fps, tenBit = false, hdr = true, errors, warnings)
             }
 
@@ -187,10 +223,20 @@ data class ExportPlan(
             return ExportPlan(st, w, h, fps, tenBit, hdr = false, errors, warnings)
         }
 
-        /** Dolby Vision for an HDR file: wanted and the phone has the encoder (wanted without one: [Kind.DV_NONE]). */
-        private fun dolbyVision(s: ExportSettings, caps: EncoderInfo, warnings: MutableList<Issue>): Boolean {
+        private fun checkHdrFormat(codec: String, w: Int, h: Int, fps: Double, caps: EncoderInfo,
+                                   errors: MutableList<Issue>, warnings: MutableList<Issue>) {
+            when (caps.size(codec, w, h)) {
+                Support.NO -> errors += Issue(Kind.SIZE_NONE, codec)
+                Support.UNKNOWN -> warnings += Issue(Kind.SIZE_UNKNOWN, codec)
+                Support.YES -> Unit
+            }
+            if (errors.isEmpty() && caps.rate(codec, w, h, fps) == Support.NO)
+                warnings += Issue(Kind.RATE_UNLISTED, codec)
+        }
+
+        private fun dolbyVision(s: ExportSettings, caps: EncoderInfo, w: Int, h: Int, warnings: MutableList<Issue>): Boolean {
             if (!s.dolby) return false
-            if (caps.dolbyVision == Support.YES) return true
+            if (caps.dolbyVision == Support.YES && caps.size(MimeTypes.VIDEO_DOLBY_VISION, w, h) != Support.NO) return true
             warnings += Issue(Kind.DV_NONE)
             return false
         }
@@ -250,4 +296,11 @@ enum class ExportPreset {
         fun of(s: ExportSettings, w: Int, h: Int, fps: Double, caps: EncoderInfo): ExportPreset =
             entries.firstOrNull { it != CUSTOM && it.apply(s, w, h, fps, caps) == s } ?: CUSTOM
     }
+}
+
+/** Preflight and Copy first must see the same tracks as the sound mixer, at the original sequence length. */
+internal fun soundExportSnapshot(s: Snapshot, master: Float): Snapshot {
+    val q = s.sequence ?: return s
+    val solo = q.audio.any { it.solo }
+    return s.copy(sequence = q.copy(video = emptyList(), audio = q.audio.filter { CompositionBuilder.trackPlays(it, solo, master) }))
 }

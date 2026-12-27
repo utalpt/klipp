@@ -25,6 +25,8 @@
     <string name="projectcontroller_rename_failed">Couldn\'t rename</string>
     <string name="projectcontroller_rename_failed_reason">Couldn\'t rename: %1$s</string>
     <string name="projectcontroller_remove_failed">Couldn\'t remove</string>
+    <string name="projectcontroller_captions_no_room">A caption has no room there</string>
+    <string name="clipboard_tracks_changed">The tracks have changed since the copy. Copy the clips again</string>
     <string name="projectcontroller_edit_failed">The edit failed</string>
     <string name="projectcontroller_generic_failed">That didn\'t work</string>
     <string name="projectcontroller_sync_lock_blocks_ripple">A sync-locked track prevents the ripple – unlock the track</string>
@@ -105,11 +107,16 @@
         <item quantity="one">Synced by sound: %1$d clip moved</item>
         <item quantity="other">Synced by sound: %1$d clips moved</item>
     </plurals>
+    <string name="projectcontroller_sync_would_cover">Nothing was changed: in sync, a clip would cover “%1$s” on the same track. Put one of them on another track and sync again.</string>
     <string name="projectcontroller_sync_nothing">Already in sync</string>
+    <string name="projectcontroller_sync_unsure">Nothing was changed: no sure match in the sound for %1$s</string>
+    <string name="projectcontroller_sync_trimmed">One frame shorter to line up exactly: %1$s</string>
+    <string name="projectcontroller_sync_reversed">Nothing was changed: %1$s plays backwards and can\'t be matched by its sound</string>
     <string name="projectcontroller_sync_failed">Couldn\'t sync by sound: %1$s</string>
     <string name="projectcontroller_import_project_failed">Couldn\'t import the project: %1$s</string>
     <string name="projectcontroller_not_a_package">the file isn\'t a Klipp project</string>
     <string name="projectcontroller_package_newer">it was made by a newer version of Klipp – update Klipp to open it</string>
+    <string name="projectcontroller_out_of_space">there is no space left where the file goes – free some space and try again</string>
     <string name="projectcontroller_import_no_space">there isn\'t enough free space on the phone to unpack it (it needs about the size of the file, with 100 MB left over)</string>
     <string name="projectcontroller_package_too_large">the project is too large for a Klipp project package</string>
     <string name="projectcontroller_copy_save_failed">The project couldn\'t be saved, so no copy was made – the newest changes would have been missing from it. Free some space on the phone and try again.</string>
@@ -123,6 +130,7 @@
     <string name="projectcontroller_track_change_failed">Couldn\'t change the track</string>
     <string name="projectcontroller_timeline_empty">The timeline is empty</string>
     <string name="projectcontroller_no_music">No music on A%1$d</string>
+    <string name="projectcontroller_unduck_own_curves">The volume curves on this track were drawn or changed by hand and are kept. Change them in the clip’s volume.</string>
     <string name="projectcontroller_no_speech">No speech on the other audio tracks to duck against</string>
     <string name="projectcontroller_ducking_failed">Ducking failed: %1$s</string>
     <string name="projectcontroller_no_audio">There\'s no audio on the timeline</string>
@@ -253,9 +261,21 @@
     <string name="tts_hint">Type what the voice should say</string>
     <string name="tts_add">Add at playhead</string>
     <string name="tts_busy">Creating…</string>
-    <string name="tts_failed">This phone has no voice of its own for the language (a voice that needs the network isn\'t used: the text stays on the phone)</string>
+    <string name="tts_failed">The voice is no longer on the phone. Choose another one, or download it again.</string>
+    <string name="tts_error">The text couldn\'t be read aloud. Try again, or with a shorter text.</string>
+    <string name="tts_engine">The phone\'s speech engine is missing or doesn\'t answer. Check the phone\'s speech settings.</string>
+    <string name="tts_none">This phone has no voices that work offline. Download one in the phone\'s speech settings.</string>
+    <string name="tts_missing">The phone has no downloaded voice for this language: %1$s. Choose another language, or download a voice.</string>
+    <string name="tts_language">Language</string>
+    <string name="tts_voice">Voice</string>
+    <string name="tts_voice_n">Voice %1$d</string>
+    <string name="tts_listen">Listen</string>
+    <string name="tts_stop">Stop</string>
+    <string name="tts_local">Uses only voices stored on this phone.</string>
+    <string name="tts_more">Get more voices</string>
     <string name="projectcontroller_undo_caption_style">Caption style</string>
     <string name="projectcontroller_undo_delete_caption_tracks">Delete empty caption tracks</string>
+    <string name="projectcontroller_import_elsewhere">The import ended after another project was opened – nothing was added</string>
     <string name="projectcontroller_relink_elsewhere">The folder search ended after another project was opened – nothing was linked</string>
     <string name="projectcontroller_relinked">Found %1$d of %2$d missing files</string>
     <string name="projectcontroller_relink_failed">%1$s could not be opened</string>
@@ -274,4 +294,19 @@
     <string name="projectcontroller_pack_importing">Importing %1$s</string>
     <string name="projectcontroller_pack_saving_kept">Saving a kept package</string>
     <string name="source_changed">%1$s has changed – what was made of the old file (proxies, waveforms, renders) is made again; its transcript, stabilization, motion blur and tracking were removed</string>
+    <string name="import_mpeg_stream">%1$s can\'t be imported: MPEG transport and program streams (.ts, .mts, .m2ts, .mpg) aren\'t supported. Convert the file to MP4 first.</string>
+    <string name="import_unreadable_file">%1$s can\'t be imported: Klipp can\'t read this kind of file.</string>
+    <string name="import_picture_unsupported">%1$s can\'t be imported: this picture format isn\'t supported. Save it as JPEG, PNG or TIFF.</string>
+    <string name="import_tiff_unsupported">%1$s can\'t be imported: this kind of TIFF isn\'t supported (%2$s). Save it as JPEG, PNG or an uncompressed TIFF.</string>
+    <string name="import_video_undecodable">%1$s can\'t be imported: the phone can\'t decode its video (%2$s).</string>
+    <string name="import_sound_undecodable">%1$s can\'t be imported: the phone can\'t decode its sound (%2$s).</string>
+    <string name="import_sound_warning">The phone can\'t decode the sound of %1$s (%2$s). The picture works; mute the clip\'s sound before you export.</string>
+    <plurals name="import_more_refused">
+        <item quantity="one">%1$s (and %2$d more file wasn\'t imported)</item>
+        <item quantity="other">%1$s (and %2$d more files weren\'t imported)</item>
+    </plurals>
+    <string name="projectcontroller_delete_failed">Could not delete the project. Check device storage and try again.</string>
+    <string name="gallery_load_failed">Could not open the still gallery.</string>
+    <string name="gallery_save_failed">Could not save the still. Check device storage and try again.</string>
+    <string name="gallery_delete_failed">Could not remove the still from the gallery.</string>
 </resources>

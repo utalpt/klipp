@@ -101,11 +101,16 @@ import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
 
   // The frame that is sent downstream and is not done processing yet.
   @Nullable private FrameInfo currentFrame;
-  @Nullable private FrameInfo lastRegisteredFrame;
+  @Nullable private volatile FrameInfo lastRegisteredFrame;
   private boolean automaticReregistration;
 
   @Nullable private Future<?> forceSignalEndOfStreamFuture;
-  @Nullable private CountDownLatch releaseAllFramesLatch;
+  // Klipp: which end of stream the timer was set for. Its task can be queued already when a flush
+  // cancels the timer. Accessed on the GL thread.
+  private long endOfStreamGeneration;
+  // Klipp: volatile, and read once where it is used (see countDownIfAllFramesReleased): the thread
+  // that waits for it clears it as soon as it is released, while the GL thread can still be here.
+  @Nullable private volatile CountDownLatch releaseAllFramesLatch;
 
   private volatile boolean shouldRejectIncomingFrames;
   @Nullable private volatile RuntimeException releaseAllFramesException;
@@ -154,14 +159,19 @@ import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
                 () -> {
                   DebugTraceUtil.logEvent(COMPONENT_VFP, EVENT_SURFACE_TEXTURE_INPUT, C.TIME_UNSET);
                   if (ExternalTextureManager.this.automaticReregistration) {
-                    pendingFrames.add(checkNotNull(lastRegisteredFrame));
-                  }
-                  if (shouldRejectIncomingFrames) {
-                    surfaceTexture.updateTexImage();
-                    pendingFrames.poll();
-                    if (releaseAllFramesLatch != null && pendingFrames.isEmpty()) {
-                      releaseAllFramesLatch.countDown();
+                    @Nullable FrameInfo registered = lastRegisteredFrame;
+                    if (registered != null) {
+                      pendingFrames.add(registered);
                     }
+                  }
+                  // Klipp: a non-cancellable SurfaceTexture callback can outlive
+                  // the registration cleared by flush. Drain it on the GL thread.
+                  if (shouldRejectIncomingFrames || pendingFrames.isEmpty()) {
+                    surfaceTexture.updateTexImage();
+                    if (shouldRejectIncomingFrames) {
+                      pendingFrames.poll();
+                    }
+                    countDownIfAllFramesReleased();
                     return;
                   }
 
@@ -316,6 +326,12 @@ import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
   protected void flush() throws VideoFrameProcessingException {
     externalShaderProgramInputCapacity = 0;
     currentFrame = null;
+    // Klipp: nor the end of the stream sought away from. Its timer went off during the next one,
+    // removed the frames registered there and refused those still to come.
+    currentInputStreamEnded = false;
+    cancelForceSignalEndOfStreamTimer();
+    // Do not carry texture credits across a seek into the next clip.
+    removeAllSurfaceTextureFrames();
     pendingFrames.clear();
     lastRegisteredFrame = null;
     super.flush();
@@ -338,9 +354,7 @@ import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
           } catch (RuntimeException e) {
             releaseAllFramesException = e;
             Log.e(TAG, "Failed to remove texture frames", e);
-            if (this.releaseAllFramesLatch != null) {
-              this.releaseAllFramesLatch.countDown();
-            }
+            releaseAllFramesLatch.countDown();
           }
         });
     try {
@@ -361,14 +375,22 @@ import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
 
   private void restartForceSignalEndOfStreamTimer() {
     cancelForceSignalEndOfStreamTimer();
+    long generation = endOfStreamGeneration;
     forceSignalEndOfStreamFuture =
         scheduledExecutorService.schedule(
-            () -> videoFrameProcessingTaskExecutor.submit(this::forceSignalEndOfStream),
+            () ->
+                videoFrameProcessingTaskExecutor.submit(
+                    () -> {
+                      if (generation == endOfStreamGeneration && currentInputStreamEnded) {
+                        forceSignalEndOfStream();
+                      }
+                    }),
             SURFACE_TEXTURE_TIMEOUT_MS,
             MILLISECONDS);
   }
 
   private void cancelForceSignalEndOfStreamTimer() {
+    endOfStreamGeneration++;
     if (forceSignalEndOfStreamFuture != null) {
       forceSignalEndOfStreamFuture.cancel(/* mayInterruptIfRunning= */ false);
     }
@@ -406,10 +428,20 @@ import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
     while (availableFrameCount > 0) {
       availableFrameCount--;
       surfaceTexture.updateTexImage();
-      pendingFrames.remove();
+      pendingFrames.poll();
     }
-    if (releaseAllFramesLatch != null && pendingFrames.isEmpty()) {
-      releaseAllFramesLatch.countDown();
+    countDownIfAllFramesReleased();
+  }
+
+  /**
+   * Klipp: releases the thread waiting in {@link #releaseAllRegisteredFrames()}. Checking the field
+   * and then reading it again threw a NullPointerException when that thread cleared it in between,
+   * and the player stopped (seen while scrubbing).
+   */
+  private void countDownIfAllFramesReleased() {
+    @Nullable CountDownLatch latch = releaseAllFramesLatch;
+    if (latch != null && pendingFrames.isEmpty()) {
+      latch.countDown();
     }
   }
 
@@ -423,7 +455,11 @@ import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
     surfaceTexture.updateTexImage();
     availableFrameCount--;
 
-    FrameInfo currentFrame = pendingFrames.element();
+    @Nullable FrameInfo currentFrame = pendingFrames.peek();
+    if (currentFrame == null) {
+      // No matching input left. Keep the shader capacity for the next frame.
+      return;
+    }
     this.currentFrame = currentFrame;
 
     externalShaderProgramInputCapacity--;

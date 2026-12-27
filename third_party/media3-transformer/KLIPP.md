@@ -7,6 +7,24 @@ https://github.com/androidx/media), with a few changes. The module replaces the 
 
 ## Changes
 
+- `CompositionPlayer.java`, `KlippSilenceMediaSource.java` (long live playback): pass the absolute clip end
+  to the generated PCM stream while retaining the source timeline. ClippingMediaPeriod admits packets by
+  start time. A 2.5 s cut at 48 kHz inside a longer file admitted 118 × 1024 frames instead of 120000.
+  AudioGraphInputAudioSink queues all the bytes with unknown item duration. DefaultAudioMixer advances
+  each source by frame count and limits input to 500 ms beyond output. The extra silence consumes the
+  shared reading period's lead over successive cuts, until a seek flushes the graph. In both traces
+  video format lead drops at cuts 43 and 72, 29 × 832 frames (503 ms) of excess apart. The precise
+  lead also depends on downstream buffering. KlippSilenceMediaSourceTest compares both paths.
+  Only playback silence changes. The continuous audio mix, export and pre-render paths are unchanged.
+
+- `SequenceRenderersFactory.SequenceVideoRenderer`, `KlippWarmPlayback`: with video prewarming
+  off, opt each sequence into ExoPlayer's spare decoder during drain (see its KLIPP.md). Synchronous
+  decoder changes made outgoing frames late at rotation and codec cuts. Test builds can switch this
+  off on the running player with `cut_trace` (`warm_codec`). The composite trace gives elapsed ms
+  from start, worker timings in `parts` (check, detach, attach) and `used switchMs`, and playback
+  time inside the handover helper in `blockedMs` (dispatch plus collection, excluding the gap
+  between renders and ordinary codec init). On discard this includes synchronous cleanup.
+
 - `MuxerWrapper.addTrackFormat`: a QuickTime (`mdta`) metadata entry with an empty value is not passed to the muxer
   (`isEmptyMdtaEntry`). Media3 copies a source's metadata into what it writes; Blackmagic Camera leaves its project,
   title and director fields empty, and Android's own MP4 reader (MediaExtractor, MediaMetadataRetriever, the media
@@ -61,6 +79,16 @@ https://github.com/androidx/media), with a few changes. The module replaces the 
   silence track) is made at the mix's rate when `KlippAudio.playbackMixSampleRate` is set; Media3's
   `SilenceMediaSource` is always 44.1 kHz and was resampled to the mix at every item. A copy of `SilenceMediaSource`
   (Apache 2.0) with the sample rate as a parameter.
+- `CompositionPlayer.java` (`handleSetPlayWhenReady`): a pause asked for during scrubbing mode holds when the mode is
+  turned off. Media3 remembers that the player was playing when the mode came on and plays on afterwards, whatever was
+  asked meanwhile: a drag begun during playback could turn the mode on a moment before the pause, and the film ran on
+  under a paused app (OnePlus, test 590). `ScrubPauseTest` in the app.
+- `PlaybackAudioGraphWrapper.java` (`klippSetScrubbing`), `CompositionPlayer.setScrubbingModeEnabled`,
+  `SequenceRenderersFactory.java`: no audio is decoded, mixed or primed in scrubbing mode, and its seeks are put off to one
+  reset when the mode ends. Every seek of a drag rebuilt the program's audio track (vivo, test 597). Also trace points for
+  the decoder's reset and first picture.
+- `VideoSampleExporter.isMuxerInputEnded`, new `KlippLastFrame.java`: an encoder that ends without the very last picture
+  (Exynos, now and then) ends the file one frame earlier instead of failing the export; any other lost picture still does.
 - `TransformerUtil.java` (`getValidColor`, new `klippUntaggedSdr`), `VideoSampleExporter.java`: a file that gives its
   matrix and range but no transfer (the Xiaomi 17 Ultra's log video, stock MiLog or a camera mod's S-Log3: BT.2020,
   full range, transfer unspecified) is SDR with its own matrix and range instead of BT.709 limited – sampled as BT.709
@@ -76,3 +104,66 @@ https://github.com/androidx/media), with a few changes. The module replaces the 
   the app all along). After the close every per-sample call through the wrapper answers "not now" (no input buffer,
   not queued, try again later), which the asset loaders handle until they are released right after.
   `TransformerShutdownTest` (app tests): an injected first error and a cancel, each followed by late calls.
+- `DefaultEncoderFactory.java` (new `klippOperatingRate`, `klippListedMaxFps`, `videoFormatHook`): a video encoder
+  asked to run as fast as possible (Media3's `Integer.MAX_VALUE`, or 1000 on some chips) gets the fastest frame rate
+  it lists for the size instead (never below the film's). The OnePlus's HEVC encoder in VBR, given `MAX_VALUE` or 1000,
+  never found its bitrate again after a black stretch (a gap, a fade to black): the rest of an export came out at
+  0.1–1 of 7 Mbit/s, blurred. At 240 or 480 (what it lists) the bitrate comes back at once and the export is as fast;
+  H.264 and AV1 were the same either way. `videoFormatHook`: the app sees (and in test builds adds to) the encoder's
+  format before the encoder is made. `OperatingRateTest` (app tests).
+- New `KlippHdrOutput.java`, `TransformerInternal.createDecodedSampleExporter`, `MuxerWrapper.klippOutputPath`: an export
+  that keeps HDR writes the transfer the app names for its output file, not the first input format's. Media3 takes the
+  output colour from whichever sequence's first input reaches the sample exporter first – with several layers the upper
+  layer's first clip (measured on a OnePlus, build 518: PQ under HLG gave an HLG file, HLG under PQ a PQ file), while the
+  app had placed titles, the black for empty stretches and its Dolby Vision decision for the bottom track's first HDR
+  clip. Only with `HDR_MODE_KEEP_HDR` and an HDR first input; each input is still converted from its own transfer.
+  Since build 520 the same place also replaces the first input's static HDR metadata (mastering display, MaxCLL/MaxFALL,
+  which describe one source, not the composition): PQ gets every value 0 – "unknown" in CTA-861.3/ST 2086 – and HLG none
+  (`KlippHdrOutput.staticInfoFor`). Given none for PQ, a OnePlus encoder wrote values of its own (BT.2020, 1000 nits,
+  MaxCLL 1000, MaxFALL 200). `TransformerUtil.getOutputMimeTypeAndHdrModeAfterFallback` reads
+  `KlippHdrOutput.noHdrEncoderForTest` (test builds: no HDR encoder, so Media3's fallback from keeping HDR to tone mapping
+  happens and the app can be shown to refuse it).
+- New `KlippTimeTrace.java`, log points in `SequenceRenderersFactory` (`SequenceVideoRenderer.onStreamChanged`,
+  `processOutputBuffer`), `ExoAssetLoaderVideoRenderer.feedConsumerFromDecoder` and `VideoEncoderGraphInput.onMediaItemChanged`
+  (test builds, 525): each item's and frame's times as Media3 forms them – the preview's renderer offset, period position
+  and composition offset per stream and each frame's buffer, stream and composition time; the export's decoder time per
+  frame and the offset it adds per item – for measuring an item's start against the timeline's. Only read; off (no sink)
+  unless the app's trace is on.
+- 526 (test builds): the trace's ids – each stream and frame line names its renderer, stream serial, reset count, period,
+  item, the item's key (its `KlippPreroll` effect object) and the period's place in the window (`positionInWindowUs`),
+  `onPositionReset` logs a `reset` line, the export's item and decoder lines name the item – so a frame can be tied to its
+  item and stream without the stream's own line. Only read; no timestamp changes.
+- New `KlippFrameTimes.java` (test builds' prototype, 526, off by default): with a sink set,
+  `SequenceVideoRenderer.processOutputBuffer` reports each frame it hands on – the item's key, the renderer, its reset
+  count, the shared video graph’s flush count, the period, the period's place in the window and the frame's composition time – before the frame goes on, and
+  `onPositionReset`/`onDisabled` report renderer resets independently of graph flushes. `VideoEncoderGraphInput.
+  onMediaItemChanged` tells each `KlippFrameFill` among the item's effects the offset it adds to that item's frames
+  (`klippItemOffset`), before the item's input stream is registered. Nothing changes a timestamp: with no sink and the
+  default planner the code paths are Media3's.
+
+- `SequenceAssetLoader.klippItemLengthUs` (581), used there and in `VideoEncoderGraphInput` (the picture's offsets): in an export or render a silent item moves the next one by its own length
+  in the sequence, also when its file ended a little before it. Media3 added what the file gave: a clip played to its
+  file's last frame could be up to a frame short, and every clip after it came that much early – measured, a sixth clip
+  1.2 source frames ahead of its sound. The app fills the item's last slots with its last frame (KlippFrameFill).
+
+### AAC-LC export
+
+For the Android C2 AAC-LC encoder, DefaultCodec and AudioSampleExporter account for the two
+1024-frame blocks before the decoded signal. KlippAac rounds up the last packet and allows
+enough input to drain the delay even when EOS does not flush it. Packets beyond that boundary
+are discarded on encoders that drain themselves. Recheck with impulses at both ends at 44.1
+and 48 kHz on a Media3 upgrade. Other encoders and passthrough are unchanged.
+- New `KlippCancel.java`, `TransformerInternal.cancel`: cancel() waits at most 4 s for the release, which then goes on on
+  its own thread. Without a limit a hardware encoder that hangs held the app's main thread for good (ANR) when an export
+  was cancelled. `stallForTest`: a release that takes long, for tests.
+- `CompositionPlayer.java`: a player that never got a composition is released in full too; it left its playback thread
+  running (test 600).
+- `ExportException.MissingVideoFrames` says the last time written and the last time sent, so the log tells a lost last
+  frame from one lost on the way.
+
+## Register all video layers before the first frame
+
+TransformerInternal passes the video sequence indices to VideoSampleExporter. Klipp registers
+them in order at graph initialization. An image loader can queue a transparent gap before
+another loader requests its input. Waiting to register that input until then lets the compositor
+emit a frame without the bottom layer. Stream formats and effects still arrive per item.

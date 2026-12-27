@@ -42,9 +42,9 @@ Its focus: **log video, RAW video and HDR** from phone cameras, graded and expor
 - 🎥 **Movement presets** Punch-in and Shake, beside Klipp's Zoom in / out - ordinary keyframes, still editable
 - 🖐️ **Drag to reframe** a filling clip on the monitor: it stops at the frame's edge for good, so no black shows (Klipp's lets go when pushed on)
 - ⏱️ **Standard frame rates** for phone clips (58.6 → 60)
-- 📤 **Export screen** with progress, time left and speed · clip count on the edit page
-- 🌗 **Titles in HDR exports** that keep HDR (HDR · keep, Dolby Vision · keep HDR): titles and captions at HDR reference white (75 % HLG), and an empty stretch on a layer in HDR black, so the export doesn't stop
-- 📥 **Import:** Pictures, delete files from the phone, a picture on ProRes and CineForm cards, tags on the cards (the log curve the file names, Xiaomi's LOG or Rawr's, HLG / PQ, DOLBY VISION, 10-BIT, the codec, LOG? for a MotionCam pair Klipp doesn't read) and a Log chip · ℹ️ **Clip details** (ⓘ): the last picked clip's specs - video or RAW (.mcraw, .rraw, DNG, .CRAW) - with HDR10's mastering display, MaxCLL and MaxFALL, and a Dolby Vision clip's brightness in nits from its own metadata
+- 📤 **Export screen** with progress, time left and speed, the screen kept on while exporting · clip count on the edit page
+- 🌗 **Titles in HDR exports** that keep HDR (Keep source HDR, Dolby Vision · keep HDR): titles and captions at 400 nits (at the 203-nit reference white they read as grey beside the clips' highlights), and an empty stretch on a layer in HDR black, so the export doesn't stop. In Klipp too since 0.23.0-alpha.17, its own version after Klipp Lab's (#25)
+- 📥 **Import:** delete files from the phone, a picture on ProRes and CineForm cards, tags on the cards (the log curve the file names, Xiaomi's LOG or Rawr's, HLG / PQ, DOLBY VISION, 10-BIT, the codec, LOG? for a MotionCam pair Klipp doesn't read) and a Log chip · ℹ️ **Clip details** (ⓘ): the last picked clip's specs - video or RAW (.mcraw, .rraw, DNG, .CRAW) - with HDR10's mastering display, MaxCLL and MaxFALL, and a Dolby Vision clip's brightness in nits from its own metadata. Tags and Clip details in Klipp too since 0.23.0-alpha.17 (#23)
 - 🎬 **Blackmagic Camera MOV** files open (Android refused their empty metadata fields) · **iPhone spatial audio** (APAC), which Android can't decode, is left off the timeline instead of coming in as a silent clip (in Klipp too since 0.23.0-alpha.16, #20, #21)
 - 🎛️ **Insta360 I-Log** as an input (X6 and Luna): suggested for a clip from the X6 that says it's I-Log; a clip exported from Insta360's app is picked by hand. Klipp Lab doesn't edit 360 video: reframe it to a flat video in Insta360's app first
 - 🎛️ **GoPro GP-Log2** (suggested for a clip straight from the camera) and **Xiaomi Mi-Log** as inputs · **Settings → Pipeline → Xiaomi LOG clips**: S-Log3 (George Kiarie's mod, default) or Mi-Log (stock camera)
@@ -100,7 +100,12 @@ Its focus: **log video, RAW video and HDR** from phone cameras, graded and expor
 </details>
 
 <details open>
-<summary><b>🔁 Sent to Klipp and merged</b> (Klipp 0.21.0-beta.2: #4–#10 · Klipp 0.22.0-beta.1: #12, #13 · Klipp 0.23.0-alpha.2: #14, #15 · Klipp 0.23.0-alpha.7)</summary>
+<summary><b>🔁 Sent to Klipp and merged</b> (Klipp 0.21.0-beta.2: #4–#10 · Klipp 0.22.0-beta.1: #12, #13 · Klipp 0.23.0-alpha.2: #14, #15 · Klipp 0.23.0-alpha.7 · Klipp 0.23.0-alpha.17: #23, #25)</summary>
+
+- Taken into Klipp 0.23.0-alpha.17 by Flabbjaxaren, adapted (discussion #23): clip details, tags on the import cards,
+  HDR10 and Dolby Vision brightness, and the log inputs Insta360 I-Log, Xiaomi Mi-Log, GoPro GP-Log2, Apple Log 2,
+  MotionCam exports and the Xiaomi LOG clips setting; exports that keep HDR with titles and empty stretches, in his
+  own version after Klipp Lab's (#25)
 
 - Taken into Klipp 0.23.0-alpha.7 by Flabbjaxaren, in his own code: CineForm import, the matte and the cinema formats
   with Fill / Fit, the film cards, the picker's sort, Select all and pull to refresh, Loop, Zoom in / out, the 3 / 5 s and

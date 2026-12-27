@@ -56,7 +56,18 @@ import java.util.concurrent.atomic.AtomicLong;
       boolean isLast,
       @IntRange(from = 0) long positionOffsetUs) {
     boolean isSurfaceAssetLoaderMediaItem = isMediaItemForSurfaceAssetLoader(editedMediaItem);
-    durationUs = editedMediaItem.getDurationAfterEffectsApplied(durationUs);
+    // Klipp (see KLIPP.md): the next item starts where the timeline has it, also after a file that ended early
+    durationUs =
+        SequenceAssetLoader.klippItemLengthUs(
+            editedMediaItem, editedMediaItem.getDurationAfterEffectsApplied(durationUs));
+    // Klipp (test builds' prototype, 526): each fill of the item is told the offset added to its frames, here where it is
+    // added, before the item's stream is registered (KlippFrameFill.Planner#onItemOffset; the default planner ignores it)
+    for (int i = 0; i < editedMediaItem.effects.videoEffects.size(); i++) {
+      if (editedMediaItem.effects.videoEffects.get(i) instanceof androidx.media3.effect.KlippFrameFill) {
+        ((androidx.media3.effect.KlippFrameFill) editedMediaItem.effects.videoEffects.get(i))
+            .klippItemOffset(initialTimestampOffsetUs + mediaItemOffsetUs.get());
+      }
+    }
     if (decodedFormat != null) {
       decodedFormat = applyDecoderRotation(decodedFormat);
       videoGraph.registerInputStream(
@@ -67,6 +78,26 @@ import java.util.concurrent.atomic.AtomicLong;
           decodedFormat,
           editedMediaItem.effects.videoEffects,
           /* offsetToAddUs= */ initialTimestampOffsetUs + mediaItemOffsetUs.get());
+    }
+    // Klipp (test builds): the item's offset as added to its frames, and the length the next one starts after
+    if (KlippTimeTrace.on()) {
+      KlippTimeTrace.log(
+          "itemin export graph="
+              + System.identityHashCode(this)
+              + " input="
+              + inputIndex
+              + " item="
+              + System.identityHashCode(editedMediaItem)
+              + " offsetToAdd="
+              + (initialTimestampOffsetUs + mediaItemOffsetUs.get())
+              + " duration="
+              + durationUs
+              + " decoded="
+              + (decodedFormat != null)
+              + " clipStart="
+              + editedMediaItem.mediaItem.clippingConfiguration.startPositionUs
+              + " clipEnd="
+              + editedMediaItem.mediaItem.clippingConfiguration.endPositionUs);
     }
     mediaItemOffsetUs.addAndGet(durationUs);
   }

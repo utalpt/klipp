@@ -1,5 +1,7 @@
 package se.gendut.klipp
 
+import se.gendut.klipp.engine.HlgRoute.Limit as HlgLimit
+
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.animation.AnimatedVisibility
@@ -35,6 +37,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.aspectRatio
@@ -69,6 +72,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
@@ -79,7 +84,6 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.gestures.horizontalDrag
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.positionChange
-import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -94,9 +98,14 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.collectLatest
 import se.gendut.klipp.engine.playable
+import se.gendut.klipp.engine.seenVideo
+import se.gendut.klipp.engine.visibleVideo
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.semantics.hideFromAccessibility
 import kotlin.math.abs
 import kotlin.math.sign
 import kotlin.math.roundToInt
@@ -107,6 +116,42 @@ internal val MODES = listOf(R.string.app_mode_edit, R.string.app_mode_color, R.s
 internal val MODE_ICONS = listOf(Ic.Edit, Ic.Color_, Ic.Audio)
 /** The program monitor is never smaller than this in portrait. */
 private val MIN_MONITOR_H = 120.dp
+internal val LocalMonitorDivider = androidx.compose.runtime.compositionLocalOf { false }
+
+internal fun monitorKey(project: String?, aspect: Float): String {
+    val shape = "%.3f".format(java.util.Locale.ROOT, aspect)
+    return if (project == null) shape else "project:$project:$shape"
+}
+
+// A change of transport layout moves the divider by a whole toolbar. Choose once
+// from the window and sequence geometry, never from the user's current drag position.
+internal data class PreviewLimits(val max: androidx.compose.ui.unit.Dp, val beside: Boolean)
+
+internal fun previewLimits(
+    width: androidx.compose.ui.unit.Dp, height: androidx.compose.ui.unit.Dp,
+    available: androidx.compose.ui.unit.Dp, transport: androidx.compose.ui.unit.Dp,
+    aspect: Float, inspecting: Boolean, canUseSides: Boolean, hasPicture: Boolean,
+): PreviewLimits {
+    val inner = width - 16.dp
+    val extra = transport + EDIT_ROW_H
+    val maxByWidth = if (hasPicture) inner / aspect + 4.dp else height
+    // Keep the header, tabs, scrubber and first controls accessible. Both transport
+    // arrangements consume the same total space (the picture takes over both rows).
+    val panelLimit = if (inspecting) available - extra - 28.dp - 258.dp else height
+    val ceiling = minOf(height * 0.55f, maxByWidth, panelLimit).coerceAtLeast(MIN_MONITOR_H)
+    val railLimit = (inner - SIDE_TRANSPORT_MIN * 2) / aspect + 4.dp - extra
+    val beside = inspecting && canUseSides && aspect < 1f &&
+        railLimit >= minOf(ceiling, defaultPreviewHeight(width, height, aspect))
+    return PreviewLimits(if (beside) minOf(railLimit, ceiling) else ceiling, beside)
+}
+
+internal fun maxEditorSplit(usableWidth: androidx.compose.ui.unit.Dp, minimum: Float): Float =
+    (1f - SHEET_OVER_TIMELINE_MIN / (usableWidth - 14.dp).coerceAtLeast(1.dp)).coerceIn(minimum, 0.75f)
+
+// Keep room for controls below tall pictures. Manual resizing is bounded by the usable area.
+internal fun defaultPreviewHeight(width: androidx.compose.ui.unit.Dp, height: androidx.compose.ui.unit.Dp, aspect: Float) =
+    minOf(width / aspect, height * 0.30f).coerceAtLeast(MIN_MONITOR_H)
+
 
 /**
  * Short messages (what happened, why something can't be done). A message shows once, in the topmost window that has a
@@ -216,6 +261,8 @@ private fun KlippAppContent(
     val grade = remember { ColorGrade() }
     val mix = remember { AudioMix() }
     val gs = remember { GradeState() }
+    // the color page's dock: the selected tool's main control lies there, beside undo and redo
+    val colorDock = remember { ColorDock() }
     /** The look values that last became an undo step (or were loaded). */
     val lookMark = remember { arrayOfNulls<LookValues>(1) }
     /** The master fader and the normalization that last became an undo step (or were loaded). */
@@ -264,17 +311,46 @@ private fun KlippAppContent(
     // a ProRes / CineForm item opens in the source once converted (before that it has no file to show); a message says so
     fun openableSource(m: se.gendut.klipp.engine.MediaInfo): Boolean {
         if (controller == null || controller.uriOf(m.id) != null) return true
-        toaster.show(Str.t(R.string.app_source_still_converting, m.name))
+        // an APV file this phone can't decode, without a copy: the question again
+        controller.originalUriOf(m.id)?.let { u -> if (se.gendut.klipp.engine.ProRes.apvUndecided(listOf(u)).isNotEmpty()) { se.gendut.klipp.engine.ProRes.askApv(listOf(u)) { m.name }; return false } }
+        // (one that failed was said to be on its way still)
+        val st = controller.proResStatus(m.id)
+        toaster.show(if (st is se.gendut.klipp.engine.ProRes.Status.Failed) Str.t(R.string.prores_failed, m.name, st.message) else Str.t(R.string.app_source_still_converting, m.name))
         return false
     }
     /** The export job (it belongs to the export service, not to this screen: a new screen finds it running). */
     val exportJob = se.gendut.klipp.engine.ExportJobs.status
+    // Klipp Lab: the screen stays on while an export runs - with the screen off the phone stops giving the app its GPU and
+    // encoder, and Media3 gives up after 10 s without a sample ("Muxer error"; 17U: screen timeout 60 s into an export)
+    val keepOnView = androidx.compose.ui.platform.LocalView.current
+    val exportingNow = exportJob?.active == true
+    androidx.compose.runtime.DisposableEffect(exportingNow) {
+        keepOnView.keepScreenOn = exportingNow
+        onDispose { keepOnView.keepScreenOn = false }
+    }
     var confirmNew by remember { mutableStateOf(false) }
     var showProjects by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
     var showAppSettings by remember { mutableStateOf(false) }
     /** The picture in full screen (double tap on it); tap there = play/pause, double tap or back = out again. */
     var fullscreen by remember { mutableStateOf(false) }
+    // a keyboard's space bar (see HardwareKeys)
+    androidx.compose.runtime.SideEffect {
+        HardwareKeys.playPause = if (showProjects || showSettings || showAppSettings || mediaOpen || sourceMedia != null) null else ({
+            if (!state.playing && state.playhead >= state.projectEnd - 0.05f) state.playhead = 0f
+            state.playing = !state.playing
+        })
+    }
+    // (the picture shown now stands in for the new surface until it has drawn)
+    val monitorCover = remember { SurfaceCover() }
+    var fullJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    fun showFull(on: Boolean) {
+        if (fullJob?.isActive == true) return
+        fullJob = scope.launch {
+            monitorCover.handOver(controller?.snapshot?.playable()?.sequence, state.monitorTime())
+            fullscreen = on
+        }
+    }
     // messages from the timeline (locked track …)
     androidx.compose.runtime.DisposableEffect(state, toaster) { state.onNotice = { toaster.show(it) }; onDispose { state.onNotice = null } }
     // the "playhead locked in the center by default" setting
@@ -302,36 +378,73 @@ private fun KlippAppContent(
     // settings (importMcraw: a placeholder at once, its develop in its place when ready); the progress shows in a strip
     // that takes no touches
     var mcrawProgress by remember { mutableStateOf<String?>(null) }
-    fun importPicked(uris: List<android.net.Uri>, raw: se.gendut.klipp.engine.CrawSettings = se.gendut.klipp.engine.CrawSettings()) {
+    /** The latest import, and the media items it has brought in so far: selected in the media panel. */
+    var importRun by remember { mutableIntStateOf(0) }
+    var freshMedia by remember { mutableStateOf<List<Long>>(emptyList()) }
+    /** One file is on its way in, and then the media item it became: opened in the source monitor. */
+    var importingOne by remember { mutableStateOf(false) }
+    var openFresh by remember { mutableStateOf<se.gendut.klipp.engine.MediaInfo?>(null) }
+    /** A file still being converted (ProRes): opened once it can be, if that is soon and the media panel still waits. */
+    var openWhenReady by remember { mutableStateOf<Long?>(null) }
+    /** The files picked in import [run], for the project load [epoch] they were picked in. */
+    fun importPicked(uris: List<android.net.Uri>, run: Int, epoch: Long, bin: Long?, raw: se.gendut.klipp.engine.CrawSettings = se.gendut.klipp.engine.CrawSettings()) {
         val c = controller ?: return
         if (uris.isEmpty()) return
-        scope.launch {
-            // Klipp Lab: in the order they were picked
-            try { importMcraw(context, uris, onEach = { c.import(it, keepOrder = true, crawSettings = raw) }) { mcrawProgress = it } } finally { mcrawProgress = null }
+        val straightOn = AppPrefs.addOnImport(context)
+        // one file opens by itself, with its in and out points; several are shown in the media panel (in the folder they
+        // were picked from), selected and ready to be added (with "add imported clips to the timeline" they are there already, and nothing opens)
+        val one = !straightOn && uris.size == 1
+        // (what is shown belongs to the latest import: an earlier one that took longer to look through goes in quietly)
+        if (run == importRun && epoch == c.projectEpoch) {
+            freshMedia = emptyList()
+            openWhenReady = null
+            importingOne = one
+            if (one) mediaOpen = false else if (!straightOn) mediaOpen = true
         }
-        if (!AppPrefs.addOnImport(context)) mediaOpen = true
+        fun arrived(ids: List<Long>) {
+            if (run != importRun) return
+            importingOne = false
+            if (straightOn || ids.isEmpty() || c.projectEpoch != epoch) return
+            if (!one) { if (mediaOpen) freshMedia = freshMedia + ids.filter { it !in freshMedia }; return }
+            // (onto the editor as it was left: not over something opened while the file was read)
+            if (state.playing || state.scrubbing || state.inspecting || fullscreen || addSheet != null || mediaOpen || showSettings || showProjects) return
+            openFresh = c.snapshot.media.firstOrNull { it.id == ids.first() }
+        }
+        scope.launch {
+            var handed = false
+            try { importMcraw(context, uris, onEach = { handed = true; c.import(it, raw, epoch, bin, keepOrder = true) { ids -> arrived(ids) } }) { mcrawProgress = it } }
+            finally { mcrawProgress = null; if (!handed && run == importRun) importingOne = false }
+        }
     }
     /**
      * Picked files (the system picker or Klipp's own) go in; with RAW video among them – any format – its develop is
      * asked first (log, EI, quality, quick import: RawImportDialog), the same for all (an RGB-cell .CRAW, developed on the
      * CPU, gets the same EI and quality and the nearest log it can make).
      */
-    var pendingRawImport by remember(controller, controller?.currentId) { mutableStateOf<List<android.net.Uri>?>(null) }
+    var pendingRawImport by remember(controller, controller?.currentId) { mutableStateOf<Pair<List<android.net.Uri>, Long?>?>(null) }
+    var pickBin by remember(controller, controller?.currentId) { mutableStateOf<Long?>(null) }
     fun pick(uris: List<android.net.Uri>) {
-        if (controller == null || uris.isEmpty()) return
+        val c = controller ?: return
+        if (uris.isEmpty()) return
+        val bin = pickBin
+        val run = ++importRun
+        val epoch = c.projectEpoch
+        // (what an earlier import still showed or waited to open is no longer asked for)
+        importingOne = false
+        openWhenReady = null
         scope.launch {
             val raw = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { uris.count { se.gendut.klipp.engine.RawKind.of(context, it) != null } }
-            if (raw > 0) pendingRawImport = uris else importPicked(uris)
+            if (raw > 0) { if (epoch == c.projectEpoch && run == importRun) pendingRawImport = uris to bin } else importPicked(uris, run, epoch, bin)
         }
     }
     val picker = rememberVideoPicker { uris -> pick(uris) }
-    pendingRawImport?.let { files ->
+    pendingRawImport?.let { (files, bin) ->
         val count = remember(files) { files.size }
-        RawImportDialog(count, onClose = { pendingRawImport = null }) { importPicked(files, McrawFolder.crawSettings(context)) }
+        RawImportDialog(count, onClose = { pendingRawImport = null }) { controller?.let { importPicked(files, ++importRun, it.projectEpoch, bin, McrawFolder.crawSettings(context)) } }
     }
     // Klipp Lab: Klipp's own video picker (previews of log video, newest first); its "Files app" opens the system one
     var videoPicker by remember { mutableStateOf(false) }
-    fun openImport() { videoPicker = true }
+    fun openImport(bin: Long? = null) { pickBin = bin; videoPicker = true }
     // an imported LUT goes into the timeline look, or into a node if the import was started from there
     var lutTarget by remember { mutableStateOf<((String) -> Unit)?>(null) }
     // Klipp Lab: several .cube files and .zip packs at once (a zip's folders become groups)
@@ -358,6 +471,8 @@ private fun KlippAppContent(
     LaunchedEffect(gs) { McpBridge.gradesOf = { HashMap(gs.grades) }; McpBridge.gradeState = gs }
     // (the test build's bridge sets the timeline look's LUT as the Look panel does)
     if (BuildConfig.TEST_HOOKS) LaunchedEffect(grade) { McpBridge.timelineLook = grade }
+    if (BuildConfig.TEST_HOOKS) LaunchedEffect(playback) { McpBridge.playbackRef = playback }
+    LaunchedEffect(controller) { controller?.onCaptionsImported = { id -> state.captionTrack = id; state.captionImports++ } }
     LaunchedEffect(controller) { controller?.captionPicker = { captionPicker.launch(arrayOf("application/x-subrip", "text/vtt", "text/*", "application/octet-stream", "*/*")) } }
     // (a caption track saved as .srt: the place the user picks goes to the controller, which keeps the file waiting on
     // disk – also when the app was made again while the picker was open, B10)
@@ -373,14 +488,29 @@ private fun KlippAppContent(
     // an export that ended while no screen watched (cut off with the process, ended with the app left or closed): a
     // dialog that stays until read (a toast would be gone, or pushed aside by "Project restored") – saved only if its
     // file is whole in Movies
+    fun sendFile(uri: android.net.Uri, mime: String, share: Boolean) {
+        val intent = if (share) android.content.Intent(android.content.Intent.ACTION_SEND)
+            .setType(mime).putExtra(android.content.Intent.EXTRA_STREAM, uri)
+        else android.content.Intent(android.content.Intent.ACTION_VIEW).setDataAndType(uri, mime)
+        intent.addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        runCatching {
+            context.startActivity(android.content.Intent.createChooser(intent, null).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+        }.onFailure { toaster.show(Str.t(R.string.sound_open_failed)) }
+    }
     se.gendut.klipp.engine.ExportGuard.notice?.let { n ->
         val tag = when { n.saved -> "exportSavedLate"; n.failure != null -> "exportFailedLate"; else -> "exportInterrupted" }
         val close = { se.gendut.klipp.engine.ExportGuard.dismiss(context) }
         androidx.compose.material3.AlertDialog(
             onDismissRequest = close,
             title = { Text(stringResource(when { n.saved -> R.string.app_export_saved_late_title; n.failure != null -> R.string.app_export_failed_title; else -> R.string.app_export_interrupted_title })) },
-            text = { androidx.compose.foundation.layout.Column { Text(if (n.failure != null) stringResource(R.string.app_export_failed, se.gendut.klipp.engine.Reasons.short(n.failure)) else if (n.saved) stringResource(R.string.app_export_saved_late, n.name, n.place ?: se.gendut.klipp.engine.ExportPlace.label(context)) else stringResource(R.string.app_export_interrupted, n.name))
-                // a message (an action refused, an error) shows in the dialog, not behind it
+            text = { androidx.compose.foundation.layout.Column { Text(if (n.failure != null) stringResource(R.string.app_export_failed, se.gendut.klipp.engine.Reasons.short(n.failure)) else if (n.saved) stringResource(R.string.app_export_saved_late, n.name, n.place ?: se.gendut.klipp.engine.ExportPlace.label(context)) + (n.detail?.let { "\n$it" } ?: "") else stringResource(R.string.app_export_interrupted, n.name))
+                if (n.saved && n.fileUri != null && n.fileMime != null) {
+                    androidx.compose.foundation.layout.FlowRow(Modifier.fillMaxWidth().padding(top = 18.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        PillButton(stringResource(R.string.sound_share), { sendFile(n.fileUri, n.fileMime, true) }, Modifier.testTag("exp:shareFile"), icon = Ic.Share, on = true)
+                        PillButton(stringResource(R.string.projectsscreen_open), { sendFile(n.fileUri, n.fileMime, false) }, Modifier.testTag("exp:openFile"), icon = Ic.Play)
+                    }
+                }
                 MessageHost(inline = true)
             } },
             confirmButton = {
@@ -400,7 +530,7 @@ private fun KlippAppContent(
             AppPrefs.setNotifyAsked(context)
             notifyPermission.launch(android.Manifest.permission.POST_NOTIFICATIONS)
         }
-        if (!se.gendut.klipp.engine.CompositionBuilder.exportHasContent(c.snapshot)) { toaster.show(Str.t(R.string.app_timeline_empty)); return }
+        if (!se.gendut.klipp.engine.CompositionBuilder.exportHasContent(c.snapshot) && c.snapshot.sequence?.audio?.any { it.clips.isNotEmpty() } != true) { toaster.show(Str.t(R.string.app_timeline_empty)); return }
         // Klipp Lab: MotionCam / Rawr clips still in their placeholder or quick (half size) develop: the export waits for the full ones
         val drafts = c.snapshot.media.count { m -> c.uriOf(m.id).let { se.gendut.klipp.engine.McrawStore.isDraft(context, it) || se.gendut.klipp.engine.Placeholder.isPlaceholder(it) } }
         if (drafts > 0) {
@@ -418,8 +548,14 @@ private fun KlippAppContent(
     fun runExport(settings: se.gendut.klipp.engine.ExportSettings, name: String) {
         val c = controller ?: return
         // (also asked here: "Try again" after a refused start comes straight here, with the timeline as it is now)
-        if (!se.gendut.klipp.engine.CompositionBuilder.exportHasContent(c.snapshot)) { toaster.show(Str.t(R.string.app_timeline_empty)); return }
-        se.gendut.klipp.engine.ExportSettings.save(context, c.currentId, settings)
+        if (!settings.soundOnly && !se.gendut.klipp.engine.CompositionBuilder.exportHasContent(c.snapshot)) { toaster.show(Str.t(R.string.app_timeline_empty)); return }
+        if (!settings.soundOnly) {
+            val drafts = c.snapshot.media.count { m -> c.uriOf(m.id).let { se.gendut.klipp.engine.McrawStore.isDraft(context, it) || se.gendut.klipp.engine.Placeholder.isPlaceholder(it) } }
+            if (drafts > 0) { toaster.show(Str.p(R.plurals.mcraw_export_wait, drafts, drafts)); return }
+        }
+        // (Sound only is remembered when it was a choice: a project that has no picture yet can export nothing else)
+        val picture = se.gendut.klipp.engine.CompositionBuilder.exportHasContent(c.snapshot)
+        se.gendut.klipp.engine.ExportSettings.save(context, c.currentId, if (picture) settings else settings.copy(soundOnly = false))
         lastExportAsk = settings to name
         // Klipp Lab: HLG with MotionCam clips – the OpenDRT they need goes into their grades (one undo step, seen in Color)
         if (settings.hlg) {
@@ -431,12 +567,23 @@ private fun KlippAppContent(
         val graded = inUse.any { !it.isNeutral } || !lookOf(grade).isNeutral
         val st = (if (graded) settings.copy(hdr = false) else settings).let { if (it.hlg && !hlgReadyOf(inUse, lookOf(grade))) it.copy(hlg = false) else it }
         // a ProRes clip that couldn't be converted can't be exported (nothing decodes it): said, nothing started
-        c.proResFailure()?.let { (n, why) -> toaster.show(Str.t(R.string.app_export_prores_failed, n, why)); return }
+        val snap = if (st.soundOnly) se.gendut.klipp.engine.soundExportSnapshot(c.snapshot, mixMaster(mix)) else c.snapshot
+        // APV the phone can't decode, without a playable copy: nothing started (it failed late, at 88 %) – asked again
+        val sound = st.audio || st.soundOnly
+        c.apvUndecided(snap, sound, mixMaster(mix)).takeIf { it.isNotEmpty() }?.let { m ->
+            se.gendut.klipp.engine.ProRes.askApv(m.keys) { m[it].orEmpty() }
+            toaster.show(Str.t(R.string.app_export_apv_needs_copy, m.values.joinToString(", ")))
+            return
+        }
+        c.proResFailure(snap, sound, mixMaster(mix))?.let { (n, why) -> toaster.show(Str.t(R.string.app_export_prores_failed, n, why)); return }
+        // a file the film needs is missing: said, nothing made (it came out with black where the clip was, "saved")
+        c.missingInUse(snap, audio = sound, master = mixMaster(mix)).takeIf { it.isNotEmpty() }?.let { toaster.show(Str.t(R.string.app_export_missing_media, it.joinToString(", "))); return }
+        // a developed single picture without a length: its clip would be missing from the film, "saved"
+        if (!st.soundOnly) c.lengthlessInUse(snap).takeIf { it.isNotEmpty() }?.let { toaster.show(Str.t(R.string.app_export_lengthless, it.joinToString(", "))); return }
         // everything the export reads, taken now: the job outlives this screen (and its controller)
-        val snap = c.snapshot
         val uris = c.frozenUris()
         // ProRes clips still being converted: the export waits for them first
-        val proRes = c.proResWaiting()
+        val proRes = c.proResWaiting(snap, sound, mixMaster(mix))
         val look = lookOf(grade)
         val master = mixMaster(mix)
         val boost = mix.normBoostDb
@@ -467,7 +614,7 @@ private fun KlippAppContent(
                     se.gendut.klipp.engine.ExportJobs.summary = before.replaceFirst(Regex("\\b(HEVC|AV1)\\b(?! 10-bit)"), "$1 10-bit")
             }
         }
-        se.gendut.klipp.engine.ExportJobs.start(context, name) { ctx, onProgress ->
+        se.gendut.klipp.engine.ExportJobs.start(context, name, st.soundFormat.mime.takeIf { st.soundOnly }) { ctx, onProgress ->
             if (proRes.isNotEmpty()) try { se.gendut.klipp.engine.ProRes.await(ctx, proRes) }
                 catch (e: kotlin.coroutines.cancellation.CancellationException) { throw e } catch (e: Exception) { return@start Result.failure(e) }
             se.gendut.klipp.engine.Exporter.export(ctx, snap, uris, name, look, master, grades, st, side, boost, onProgress)
@@ -492,9 +639,15 @@ private fun KlippAppContent(
         val j = exportJob ?: return@LaunchedEffect
         when (j.phase) {
             se.gendut.klipp.engine.ExportJobs.Phase.SAVED -> {
-                haptics.confirm(); toaster.show(Str.t(R.string.app_export_saved, j.place ?: se.gendut.klipp.engine.ExportPlace.labelOf(context, j.uri)) + (j.message?.let { " · $it" } ?: ""))
+                haptics.confirm()
+                // a sound file and, outside simple mode (which has a button of its own for it), a film: with Open and Share
+                if (!shareNext && (j.soundMime != null || (!state.simple && j.uri != null))) {
+                    se.gendut.klipp.engine.ExportGuard.keep(context, se.gendut.klipp.engine.ExportGuard.Notice(
+                        j.name, true, place = j.place, detail = j.message, fileUri = j.uri, fileMime = j.soundMime ?: se.gendut.klipp.engine.ExportGuard.FILM_MIME))
+                } else toaster.show(Str.t(R.string.app_export_saved, j.place ?: se.gendut.klipp.engine.ExportPlace.labelOf(context, j.uri)) + (j.message?.let { " · $it" } ?: ""))
                 // simple mode's Save and share: the phone's share sheet for the file
-                if (shareNext) j.uri?.let { u -> runCatching {
+                if (shareNext && j.soundMime != null && j.uri != null) sendFile(j.uri, j.soundMime, true)
+                else if (shareNext) j.uri?.let { u -> runCatching {
                     context.startActivity(android.content.Intent.createChooser(android.content.Intent(android.content.Intent.ACTION_SEND)
                         .setType("video/*").putExtra(android.content.Intent.EXTRA_STREAM, u).addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION), null)
                         .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -538,8 +691,26 @@ private fun KlippAppContent(
         val q = controller.snapshot.sequence
         val inUse = gradesInUse(controller.snapshot, gs.grades)
         val graded = inUse.any { !it.isNeutral } || !lookOf(grade).isNeutral
-        val anyHdr = remember(controller.revision) { se.gendut.klipp.engine.CompositionBuilder.anyHdr(context, controller.snapshot) { controller.uriOf(it) } }
-        val stills = remember(controller.revision) { anyHdr && se.gendut.klipp.engine.CompositionBuilder.anyStills(controller.snapshot) { controller.uriOf(it) } }
+        // the clips' HDR facts, worked out off the main thread by the export's own probes (every file read, as the export
+        // reads it) – once for this project state, these grades and the floating-point setting, and again when an HDR
+        // answer arrives; one worked out for an older state is never used (its key differs), and until this state's is
+        // there Export can't be pressed (review of 519: the dialog kept what it computed before the probes were done)
+        val snap = controller.snapshot
+        val gradesNow = gs.grades.toMap()
+        val hdrKey = listOf(controller.revision, se.gendut.klipp.engine.Perf.hdrAnswers, gradesNow, androidx.media3.effect.KlippPrecision.highPrecision)
+        val factsNow by androidx.compose.runtime.produceState<ExportHdrFacts?>(null, hdrKey) {
+            value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching { exportHdrFacts(context, snap, gradesNow, hdrKey) { controller.uriOf(it) } }.getOrNull()
+            }
+        }
+        val facts = factsNow?.takeIf { it.key == hdrKey }
+        val anyHdr = facts?.anyHdr == true
+        val stills = facts?.stills == true
+        val sdrVideo = facts?.sdrVideo.orEmpty()
+        // keeping HDR keeps the first HDR clip's transfer: PQ can't be Dolby Vision 8.4 (HLG underneath)
+        // (what HLG makes of the clips: HDR clips without a film go in as HDR, graded or not – see hlgInputs)
+        val hlgIn = facts?.hlgIn ?: HlgInputs(inUse, false)
+        val hdrPq = facts?.hdrPq == true
         // 10-bit sources (Auto bit depth follows them) – read from the files, off the main thread
         val anyTen by androidx.compose.runtime.produceState<Boolean?>(null, controller.revision) {
             value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
@@ -550,6 +721,9 @@ private fun KlippAppContent(
         CompositionLocalProvider(LocalSimple provides state.simple) {
         ExportDialog(
             initial = remember { se.gendut.klipp.engine.ExportSettings.load(context, controller.currentId) },
+            hasVideo = se.gendut.klipp.engine.CompositionBuilder.exportHasContent(controller.snapshot),
+            projectRate = q?.sampleRate?.takeIf { it > 0 } ?: 48000,
+            hasSound = se.gendut.klipp.engine.CompositionBuilder.hasSound(controller.snapshot, mixMaster(mix)),
             defaultName = remember { "Klipp_" + java.text.SimpleDateFormat("yyyyMMdd_HHmm", java.util.Locale.ROOT).format(java.util.Date()) },
             seqW = q?.width ?: 1920, seqH = q?.height ?: 1080, projectFps = controller.snapshot.fps, seconds = q?.duration ?: 0.0,
             hdrPossible = anyHdr && se.gendut.klipp.engine.EncoderCaps.hdrSupported,
@@ -558,13 +732,23 @@ private fun KlippAppContent(
             hdrBlocked = when {
                 graded -> stringResource(R.string.app_hdr_blocked)
                 stills -> stringResource(R.string.app_hdr_blocked_stills)
+                // SDR video can't go into an HDR export (Media3 refuses it): named, so it can be found
+                sdrVideo.isNotEmpty() -> stringResource(R.string.app_hdr_blocked_sdr_video, se.gendut.klipp.engine.ExportPlan.clipList(sdrVideo))
                 else -> null
             },
             hdrStills = !graded && stills,
+            hdrSdrVideo = if (graded || stills) emptyList() else sdrVideo,
+            canMatchShots = sdrVideo.isNotEmpty(),
+            hdrPq = hdrPq,
+            hlgAffected = hlgIn.affected,
+            wideInputs = facts?.wideInputs,
+            filmInputs = facts?.filmInputs, bothInputs = facts?.bothInputs,
+            hdrChecking = facts == null,
+            hdrUnknown = facts?.unknown.orEmpty(),
             anyTenBit = anyTen,
             hlgReady = hlgReadyOf(inUse, lookOf(grade)),
             hlgWhyNot = hlgWhyNot(inUse, lookOf(grade)),
-            hlgSdrNote = hlgSdrNote(inUse),
+            hlgSdrNote = hlgIn.note(),
             // (a Mono project exports one channel – said in the options, see CompositionBuilder)
             projectMono = q?.mono == true,
             onDismiss = { exportAsk = false },
@@ -574,7 +758,7 @@ private fun KlippAppContent(
     }
     // on the color page playback goes round in the clip being graded, never on through the timeline; so too while a
     // video clip's own panel (its picture) is open
-    if (controller != null && playback != null) PlaybackSync(controller, playback, state,
+    if (controller != null && playback != null) PlaybackSync(controller, playback, state, grades = gs,
         loopRange = {
             val clip = when {
                 gs.active -> currentColorClip(colorClipsOf(controller), state)
@@ -597,13 +781,20 @@ private fun KlippAppContent(
         voiceJob[0] = scope.launch {
             state.playing = false
             voiceStart = state.playhead.toDouble()
+            voice.startTime = state.playhead
             for (n in 3 downTo 1) { voice.phase = n; haptics.tick(); kotlinx.coroutines.delay(700) }
             val ok = runCatching { recorder.start() }
             if (ok.isFailure) { voice.phase = 0; toaster.show(Str.t(R.string.app_mic_failed, ok.exceptionOrNull()?.message ?: "")); return@launch }
             voice.phase = -1
             voice.startedAt = System.currentTimeMillis()
             playback.recordingMute = true
+            voice.recordingFrom = android.os.SystemClock.elapsedRealtime()
+            voice.lead = null
             state.playing = true
+            // the microphone is on before the film moves (its start takes a moment, longer the heavier the film): how much,
+            // told once the playhead is well under way
+            androidx.compose.runtime.snapshotFlow { voice.phase != -1 || state.playhead - voice.startTime > 0.25f }.first { it }
+            if (voice.phase == -1) voice.lead = voice.leadAt(state.playhead)
         }
     }
     /**
@@ -613,14 +804,16 @@ private fun KlippAppContent(
     fun stopVoice(leaving: Boolean = false) {
         if (voice.phase in 1..3) { voiceJob[0]?.cancel(); voiceJob[0] = null; voice.phase = 0; return }
         if (voice.phase != -1) return
+        // (a take stopped before that: told now)
+        val lead = voice.lead ?: voice.leadAt(state.playhead)
         state.playing = false
         playback?.recordingMute = false
         voice.phase = 0
         val f = recorder.stop()
         if (f == null) { toaster.show(Str.t(R.string.app_nothing_recorded)); return }
         val name = Str.t(R.string.app_voiceover_name, java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date()))
-        if (leaving) controller?.placeRecordingBeforeLeaving(f, voiceStart, voice.track, name)
-        else controller?.placeRecording(f, voiceStart, voice.track, name)
+        if (leaving) controller?.placeRecordingBeforeLeaving(f, voiceStart, voice.track, name, lead)
+        else controller?.placeRecording(f, voiceStart, voice.track, name, lead)
     }
     val micPermission = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) startVoice() else toaster.show(Str.t(R.string.app_mic_permission))
@@ -652,11 +845,26 @@ private fun KlippAppContent(
     }
     // recording stops if playback stops (end of the timeline, pause)
     LaunchedEffect(state.playing) { if (!state.playing && voice.phase == -1) stopVoice() }
+    // the timeline's sound and other apps': theirs gives way while the film plays, a call or an alarm stops the film
+    val focus = remember(context) { se.gendut.klipp.engine.PlaybackFocus(context) { state.playing = false } }
+    LaunchedEffect(state.playing) { if (state.playing) focus.take() else focus.leave() }
+    androidx.compose.runtime.DisposableEffect(focus) { onDispose { focus.leave() } }
     // the app goes to the background (home, the screen locked, a call): a countdown is called off and a recording stops
     // with its take placed – it went on with the app unseen, its microphone cut off by the system (R05)
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
     androidx.compose.runtime.DisposableEffect(lifecycle) {
-        val obs = androidx.lifecycle.LifecycleEventObserver { _, e -> if (e == androidx.lifecycle.Lifecycle.Event.ON_STOP && voice.phase != 0) stopVoice() }
+        val obs = androidx.lifecycle.LifecycleEventObserver { _, e ->
+            if (e != androidx.lifecycle.Lifecycle.Event.ON_STOP) return@LifecycleEventObserver
+            if (voice.phase != 0) stopVoice()
+            // the film and the source monitor stop too: they played on, heard with nothing on screen – and unwatched, since
+            // the loop that stops at the end runs with the screen's frames
+            // (now, not when the screen next follows [state]: with nothing shown it doesn't, and a start still waiting for
+            // its first frame would come after all)
+            state.playing = false
+            playback?.pause(playheadSec(state.playhead))
+            focus.leave()
+            sourcePlayback?.player?.pause()
+        }
         lifecycle.addObserver(obs)
         onDispose { lifecycle.removeObserver(obs) }
     }
@@ -674,7 +882,7 @@ private fun KlippAppContent(
                 audioKey = { loudnessKey(c.projectEpoch, c.snapshot.sequence, c::uriOf) },
                 voiceOver = voice,
                 duck = { t, db -> c.autoDuck(t, db) },
-                unduck = { t -> c.removeDucking(t) },
+                unduck = { t -> c.removeDucking(t, onlyDucking = true) },
                 addSound = { file, name, secs -> state.playing = false; c.placeSound(file, state.playhead.toDouble(), secs, name) },
                 trackFx = { i ->
                     AfxRackOps(
@@ -700,7 +908,10 @@ private fun KlippAppContent(
     if (playback != null) LaunchedEffect(playback) {
         var lastFollows: Map<Long, se.gendut.klipp.engine.Follow>? = null
         var lastPins: Map<Long, se.gendut.klipp.engine.CornerPin>? = null
-        androidx.compose.runtime.snapshotFlow { gs.revision }.debounce(200).collect {
+        // (a clip's first blend mode is one press, not a drag, and shows only once the players have changed: at once)
+        androidx.compose.runtime.snapshotFlow { gs.revision }.debounce { _ ->
+            if (PictureSwitch.firstBlend(state.blendOpen, playback.grades, gs.grades, playback.apart)) 0L else 200L
+        }.collect {
             val g = HashMap(gs.grades)
             if (g != playback.grades) {
                 playback.grades = g
@@ -710,8 +921,44 @@ private fun KlippAppContent(
             val f = HashMap(gs.follows)
             if (f != lastFollows) { if (lastFollows != null) controller?.requestSave(); lastFollows = f }
             // corner pins are saved with the grades too
-            val p = HashMap(gs.pins)
+            val p = gs.savedPins()
             if (p != lastPins) { if (lastPins != null) controller?.requestSave(); lastPins = p }
+        }
+    }
+    // a blend mode being tried out plays live, whatever is pre-rendered (BlendRoutes): once the choice has rested the ready
+    // file is taken in – never while playing or scrubbing
+    if (playback != null) LaunchedEffect(playback) {
+        androidx.compose.runtime.snapshotFlow { gs.revision to playback.blendsPrepared }.debounce(se.gendut.klipp.engine.BlendRoutes.REST_MS + 500).collectLatest {
+            // (until it has rested: the background work waits as long, see BackgroundWork)
+            while (playback.blendTried) {
+                androidx.compose.runtime.snapshotFlow { !state.playing && !state.scrubbing }.first { it }
+                playback.refresh(state.playhead.toDouble())
+                // (a photo made ready rests much later: no refreshing meanwhile – a press or a closed panel begins this anew)
+                if (playback.blendTried) kotlinx.coroutines.delay(playback.blendRestsIn.coerceAtLeast(500))
+            }
+        }
+    }
+    // the blend modes of a photo are on the screen: its layer is made ready before the first press (F0928, BlendRoutes) –
+    // only while paused, and when the old picture can stand in for the change (asked again for each new plan)
+    if (playback != null) LaunchedEffect(playback) {
+        androidx.compose.runtime.snapshotFlow { state.blendOpen to playback.shownPlan }.collectLatest { (id, _) ->
+            // (closed for a moment only – another tab and back – changes nothing)
+            if (id == null) { if (!playback.blendReady) return@collectLatest; kotlinx.coroutines.delay(1000) }
+            androidx.compose.runtime.snapshotFlow { !state.playing }.first { it }
+            // (canHideChange: not in a drag, but already while a seek onto the photo waits for its frame behind its still)
+            while (state.playing || playback.wantsPlayback || !playback.canHideChange()) kotlinx.coroutines.delay(50)
+            playback.prepareBlend(id, state.playhead.toDouble())
+        }
+    }
+    // and the proxies let go of their codecs as soon as they are opened, not first when the layer is made: the seek that
+    // must land (or be hidden) before that waited for them (F0928). Its own effect: a new plan doesn't let them go on
+    if (playback != null) LaunchedEffect(playback) {
+        androidx.compose.runtime.snapshotFlow { state.blendOpen }.collectLatest { id ->
+            if (id == null) return@collectLatest
+            androidx.compose.runtime.snapshotFlow { state.playing to playback.shownPlan }.first { (playing, _) -> !playing && playback.blendPreparable(id) }
+            se.gendut.klipp.engine.BackgroundWork.waitFor(se.gendut.klipp.engine.BlendRoutes.READY_MS) {
+                androidx.compose.runtime.snapshotFlow { playback.planApart }.first { id in it }
+            }
         }
     }
     // a transition's motion blur (kept by the app, not the engine): to playback and saved, once the finger rests
@@ -762,13 +1009,17 @@ private fun KlippAppContent(
                 se.gendut.klipp.engine.VideoPipeline.previewShort, se.gendut.klipp.engine.VideoPipeline.renderFull, se.gendut.klipp.engine.FrameSnap.revision, se.gendut.klipp.engine.RenderCache.hold,
                 // a proxy finished (or was made again in another format): the chunks from it have other keys and are rendered again
                 se.gendut.klipp.engine.Proxies.revision,
+                // a source's shape known: what is covered (StackCover) is no stack to render
+                se.gendut.klipp.engine.CoverSizes.revision,
                 // the look over stacked layers without the screen effect: the stacked parts are needed rendered (A15-F32)
                 se.gendut.klipp.engine.LookOrder.rendersStack(playback?.look))
         }.debounce(1200).collectLatest {
             val snap = controller.snapshot
             val grades = HashMap(gs.grades)
+            // (the transitions' blur as the chunks are keyed: rendered with that, not with what it is by then)
+            val side = se.gendut.klipp.engine.ProjectSide.frozen()
             val chunks = runCatching {
-                se.gendut.klipp.engine.CompositionBuilder.previewPlan(snap, controller::uriOf)
+                se.gendut.klipp.engine.CompositionBuilder.previewPlan(snap, controller::uriOf, blur = side.blurOf)
                     ?.let { p -> se.gendut.klipp.engine.RenderCache.chunks(p, { id -> grades[id] }, controller::uriOf, snap.fps, se.gendut.klipp.engine.VideoPipeline.renderShortFor(p.width, p.height)) }
             }.getOrNull().orEmpty()
             se.gendut.klipp.engine.RenderCache.states = chunks.map { se.gendut.klipp.engine.RenderCache.ChunkState(it.a, it.b, se.gendut.klipp.engine.RenderCache.isReady(it), it.heavy || se.gendut.klipp.engine.RenderCache.isSlow(it)) }
@@ -777,8 +1028,10 @@ private fun KlippAppContent(
             // layers overlap than live playback carries (RenderCache.LIVE_UPPER_LAYERS: until rendered, the top ones are left out)
             // and, when the look can't be drawn over the whole stack on the screen (LookPath.RENDERED, A15-F32), every stretch
             // with an upper layer: shown only from its render (until then without the upper layers, said on the monitor)
-            val windows = se.gendut.klipp.engine.RenderCache.transitionWindows(snap) + se.gendut.klipp.engine.RenderCache.overloadWindows(snap, controller::uriOf) +
-                (if (se.gendut.klipp.engine.LookOrder.rendersStack(playback?.look)) se.gendut.klipp.engine.RenderCache.stackWindows(snap, controller::uriOf) else emptyList())
+            // (stacks counted as playback plays them: what an opaque full-frame clip covers is no layer – StackCover)
+            val cover = { p: se.gendut.klipp.engine.LayerPlan -> se.gendut.klipp.engine.RenderCache.covered(p, { id -> grades[id] }, { item -> se.gendut.klipp.engine.CoverSizes.of(controller.uriOf(item)) }) }
+            val windows = se.gendut.klipp.engine.RenderCache.transitionWindows(snap) + se.gendut.klipp.engine.RenderCache.overloadWindows(snap, controller::uriOf, cover) +
+                (if (se.gendut.klipp.engine.LookOrder.rendersStack(playback?.look)) se.gendut.klipp.engine.RenderCache.stackWindows(snap, controller::uriOf, cover) else emptyList())
             val all = se.gendut.klipp.engine.RenderCache.renderAll
             val range = se.gendut.klipp.engine.RenderCache.renderRange
             fun asked(c: se.gendut.klipp.engine.RenderCache.Chunk) = all && (range == null || (c.a < range.endInclusive - 1e-6 && c.b > range.start + 1e-6))
@@ -810,19 +1063,20 @@ private fun KlippAppContent(
             // not while playing (rendering takes decoders and power from the picture); scrubbing, zooming and editing go on beside it
             rendering = renderScope.launch {
                 se.gendut.klipp.engine.RenderCache.failure = null
-                val r = se.gendut.klipp.engine.RenderCache.render(context, snap, controller::uriOf, grades, todo, canWork = { !state.playing && !se.gendut.klipp.engine.BackgroundWork.exporting }) {
+                val r = se.gendut.klipp.engine.RenderCache.render(context, snap, controller::uriOf, grades, todo, canWork = { !state.playing && !se.gendut.klipp.engine.BackgroundWork.held }, side = side) {
                     se.gendut.klipp.engine.RenderCache.states = chunks.map { se.gendut.klipp.engine.RenderCache.ChunkState(it.a, it.b, se.gendut.klipp.engine.RenderCache.isReady(it), it.heavy || se.gendut.klipp.engine.RenderCache.isSlow(it)) }
                     // into playback only once it's stopped (a rebuild during playback stutters)
                     scope.launch { androidx.compose.runtime.snapshotFlow { state.playing }.first { !it }; se.gendut.klipp.engine.RenderCache.bump() }
                 }
                 r.onFailure { e ->
                     if (e is kotlinx.coroutines.CancellationException) throw e
-                    se.gendut.klipp.CrashReport.note("pre-render: ${e.message}")
+                    se.gendut.klipp.CrashReport.note("pre-render failed: ${se.gendut.klipp.engine.causesOf(e)}")
                     android.util.Log.w("Klipp", "pre-render failed", e)
                     se.gendut.klipp.engine.RenderCache.renderAll = false
                     se.gendut.klipp.engine.RenderCache.renderRange = null
                     se.gendut.klipp.engine.RenderCache.failure = se.gendut.klipp.engine.RenderCache.reasonOf(e)
-                    toaster.show(Str.t(R.string.app_render_failed, e.message ?: e.javaClass.simpleName))
+                    // (without the codec's whole configuration: that is in the log)
+                    toaster.show(Str.t(R.string.app_render_failed, se.gendut.klipp.engine.RenderCache.reasonOf(e)))
                 }
                 if (r.isSuccess) {
                     // consecutive finished chunks are joined (one item in the player), into playback when paused
@@ -910,6 +1164,7 @@ private fun KlippAppContent(
                 }
             }
             gs.setAll(changes, record = false)
+            gs.forgetFor(ids)
             // (the engine can reuse an id after an undo: a new clip is not disconnected because an old one was)
             val s = state.magSide
             if (ids.any { it in s.disconnected || it in s.points }) state.magSide = MagSide(s.disconnected - ids.toSet(), s.points - ids.toSet())
@@ -1022,14 +1277,25 @@ private fun KlippAppContent(
     // timeline look: a change that has rested a while becomes an undo step (undo restores the values without a new step)
     LaunchedEffect(grade, state) {
         lookMark[0] = LookValues.of(grade)
-        androidx.compose.runtime.snapshotFlow { LookValues.of(grade) }
-            .debounce(500)
-            .collect { now ->
-                val before = lookMark[0] ?: now
-                if (now == before) return@collect
+        // (an undo/redo's values are put back a moment later: until then what is shown is no change of its own)
+        val applying = intArrayOf(0)
+        val put = { v: LookValues -> lookMark[0] = v; applying[0]++; scope.launch { try { v.applyTo(grade) } finally { applying[0]-- } }; Unit }
+        val settle = { now: LookValues ->
+            val before = lookMark[0] ?: now
+            if (now != before && applying[0] == 0) {
                 lookMark[0] = now
-                state.recordSide("Look", { lookMark[0] = before; scope.launch { before.applyTo(grade) } }, { lookMark[0] = now; scope.launch { now.applyTo(grade) } })
+                state.recordSide("Look", { put(before) }, { put(now) })
             }
+            state.pendingChange = false
+        }
+        // (Undo right after a change: the change first becomes its step, and is what Undo takes back)
+        state.settlePending = { settle(LookValues.of(grade)) }
+        try {
+            kotlinx.coroutines.coroutineScope {
+                launch { androidx.compose.runtime.snapshotFlow { LookValues.of(grade) }.collect { state.pendingChange = it != lookMark[0] && applying[0] == 0 } }
+                androidx.compose.runtime.snapshotFlow { LookValues.of(grade) }.debounce(500).collect { settle(it) }
+            }
+        } finally { state.settlePending = null; state.pendingChange = false }
     }
     // the color panel drives the real video
     if (playback != null) LaunchedEffect(playback) {
@@ -1060,6 +1326,30 @@ private fun KlippAppContent(
         if (target != page.targetValue.roundToInt()) haptics.press()
         scope.launch { page.animateTo(target.toFloat(), Springs.page()) }
     }
+    /** A file in the source monitor (its picture, its text, in and out points), over the edit page. */
+    fun openSource(m: se.gendut.klipp.engine.MediaInfo, text: Boolean = false) {
+        // (one still being converted can't be shown yet: said, and its card in the media panel shows how far it is)
+        if (!openableSource(m)) { mediaOpen = true; openWhenReady = m.id; return }
+        openWhenReady = null
+        if (text) state.sourceInText = true
+        state.playing = false
+        playback?.player?.pause()
+        sourceMedia = m
+        mediaOpen = false
+        goTo(0)
+    }
+    LaunchedEffect(mediaOpen) { if (!mediaOpen) { freshMedia = emptyList(); openWhenReady = null } }
+    LaunchedEffect(openWhenReady, controller) {
+        val id = openWhenReady ?: return@LaunchedEffect
+        val c = controller ?: return@LaunchedEffect
+        val epoch = c.projectEpoch
+        // (a long conversion opens nothing by itself: by then something else is being done)
+        kotlinx.coroutines.withTimeoutOrNull(20_000) { androidx.compose.runtime.snapshotFlow { c.revision; c.uriOf(id) != null }.first { it } }
+        val m = c.snapshot.media.firstOrNull { it.id == id }
+        openWhenReady = null
+        if (mediaOpen && m != null && c.projectEpoch == epoch && c.uriOf(id) != null) openSource(m)
+    }
+    LaunchedEffect(openFresh) { openFresh?.let { openSource(it); openFresh = null } }
     // (a badge's "Open in advanced mode" goes to the page of the tool it opens)
     androidx.compose.runtime.DisposableEffect(state) { state.onShowPage = { goTo(it) }; onDispose { state.onShowPage = null } }
     // the edit page's row for an empty selection: what is added. Each opens its sheet over the edit page (it used to
@@ -1092,6 +1382,8 @@ private fun KlippAppContent(
     }
     fun undo() { if (state.undo()) { haptics.confirm(); toaster.show(Str.t(R.string.app_undone)) } }
     fun redo() { if (state.redo()) { haptics.confirm(); toaster.show(Str.t(R.string.app_redone)) } }
+    // (the clip sheet's head has them where the floating bar steps aside for it)
+    state.undoRedo = { u -> if (u) undo() else redo() }
 
     // Playback
     LaunchedEffect(state.playing) {
@@ -1110,97 +1402,73 @@ private fun KlippAppContent(
     @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
     val imeUp = androidx.compose.foundation.layout.WindowInsets.isImeVisible
     LaunchedEffect(imeUp, state.editingCaption, state.inspecting) { state.typingInPanel = imeUp && (state.editingCaption || state.inspecting) }
+    val timelineLook = remember(grade) { { lookOf(grade) } }
     CompositionLocalProvider(LocalGradeState provides gs,
+        LocalTimelineLook provides timelineLook,
         LocalSafeZone provides se.gendut.klipp.engine.SafeZones.byKey(state.safeZone),
         LocalSimple provides state.simple) {
     BoxWithConstraints(
         Modifier
             .fillMaxSize()
             .background(K.Bg)
-            // Global multi-finger gestures: 2-finger tap = undo, 3-finger tap = redo, 3-finger swipe = switch mode
+            // A tap with two fingers = undo, anywhere in the editor. (Three fingers are the phone's own on many phones –
+            // it takes them before they have moved – so nothing in Klipp is on them, and they reach nothing here.)
             .pointerInput(Unit) {
                 awaitEachGesture {
                     val first = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                     val t0 = first.uptimeMillis
                     var maxCount = 1
-                    var three = false
-                    var swiping = false
-                    var startX = 0f
-                    var base = 0f
                     var twoMoved = false
-                    var lifted = false
-                    val vt = VelocityTracker()
+                    var cancelled = false
                     var endTime = t0
                     while (true) {
                         val ev = awaitPointerEvent(PointerEventPass.Initial)
+                        if (ev.isSystemCancel()) cancelled = true
                         val pressed = ev.changes.filter { it.pressed }
                         endTime = ev.changes.maxOf { it.uptimeMillis }
                         if (pressed.size > maxCount) maxCount = pressed.size
                         fingers = pressed.size
-                        if (pressed.size >= 3 && !three) {
-                            three = true
-                            startX = pressed.map { it.position.x }.average().toFloat()
-                            base = page.value
-                        }
                         if (maxCount == 2 && ev.changes.any { abs(it.position.x - it.previousPosition.x) + abs(it.position.y - it.previousPosition.y) > 0.5f }) {
                             val total = ev.changes.sumOf { (abs(it.position.x - it.previousPosition.x) + abs(it.position.y - it.previousPosition.y)).toDouble() }
                             if (total > 2.0) twoMoved = true
                         }
-                        if (three) {
-                            if (pressed.size < 3) lifted = true
-                            if (pressed.isNotEmpty() && !lifted) {
-                                val cx = pressed.map { it.position.x }.average().toFloat()
-                                vt.addPosition(ev.changes.first().uptimeMillis, androidx.compose.ui.geometry.Offset(cx, 0f))
-                                val dx = cx - startX
-                                if (!swiping && abs(dx) > viewConfiguration.touchSlop * 2) swiping = true
-                                if (swiping) {
-                                    var p = base - dx / size.width
-                                    if (p < 0f) p *= 0.3f
-                                    if (p > MODES.lastIndex) p = MODES.lastIndex + (p - MODES.lastIndex) * 0.3f
-                                    scope.launch { page.snapTo(p) }
-                                }
-                            }
-                            ev.changes.forEach { it.consume() }
-                        }
+                        if (maxCount >= 3) ev.changes.forEach { it.consume() }
                         if (pressed.isEmpty()) break
                     }
                     fingers = 0
                     val dur = endTime - t0
-                    if (DEBUG_GESTURES) println("GEST three=$three swiping=$swiping max=$maxCount v=${vt.calculateVelocity().x} page=${page.value} base=$base dur=$dur")
-                    if (three) {
-                        if (swiping) {
-                            val v = vt.calculateVelocity().x
-                            val cur = base.roundToInt()
-                            val moved = page.value - base
-                            var target = page.value.roundToInt()
-                            if (v < -500f || moved > 0.22f) target = cur + 1
-                            else if (v > 500f || moved < -0.22f) target = cur - 1
-                            goTo(target)
-                        } else if (dur < 400) redo()
-                    } else if (maxCount == 2 && !twoMoved && dur < 300) {
-                        undo()
-                    }
+                    if (DEBUG_GESTURES) println("GEST max=$maxCount cancelled=$cancelled moved=$twoMoved dur=$dur")
+                    // (fingers the system took away – GestureCancel.kt – are no tap)
+                    if (!cancelled && maxCount == 2 && !twoMoved && dur < 300) undo()
                 }
             }
     ) {
         val landscape = maxWidth > maxHeight
-        // the program monitor's height in portrait (drag the handle under the transport; double tap = the project's shape
-        // again). By default the picture's own shape (16:9, 4:3, 9:16…, up to 55 % of the screen), so no grey bands are
-        // left around it, and a height set by hand is kept per shape – one height for every project left a 16:9 picture
-        // in a square box after a portrait project
-        // (derived: an edit changes the snapshot, the shape seldom – the editor doesn't recompose on every edit for it)
+        val windowW = maxWidth
+        val windowH = maxHeight
+        val hasSequence by remember(controller) { derivedStateOf { controller?.snapshot?.sequence != null } }
+        // A switching project keeps the previous snapshot until its new sequence is available.
+        val monitorProject = controller?.snapshotProject
         val picShape by remember(controller) { derivedStateOf {
             val q = controller?.snapshot?.sequence
             if (q != null && q.width > 0 && q.height > 0) q.width.toFloat() / q.height else 16f / 9f
         } }
-        val shapeKey = "%.3f".format(java.util.Locale.ROOT, picShape)
-        val defaultMonitorH = maxWidth / picShape
-        val maxMonitorH = maxHeight * 0.55f
+        val shapeKey = monitorKey(monitorProject, picShape)
+        val defaultMonitorH = defaultPreviewHeight(maxWidth, maxHeight, picShape)
+        val onEdit by remember { derivedStateOf { page.value.roundToInt() == 0 } }
+        val inspectingClip = state.inspecting && state.selected != null && onEdit && sourceMedia == null
+        var rowWidth by remember(maxWidth) { mutableStateOf(maxWidth) }
         // landscape: the picture's share of the width (the rest is the timeline; the dock under the picture follows it)
         // – never so narrow that the transport and the dock don't fit beside each other's controls (360 dp)
-        var splitSet by remember { androidx.compose.runtime.mutableFloatStateOf(AppPrefs.landscapeSplit(context)) }
+        var splitSet by remember(monitorProject) { androidx.compose.runtime.mutableFloatStateOf(AppPrefs.landscapeSplit(context, monitorProject)) }
         val minSplit = (360.dp / maxWidth).coerceIn(0.3f, AppPrefs.LANDSCAPE_SPLIT)
-        val split = splitSet.coerceIn(minSplit, 0.75f)
+        val splitAsSet = splitSet.coerceIn(minSplit, 0.75f)
+        // a sheet over the timeline (the caption style, see DockSheet): its column is kept wide enough for the sheet –
+        // a picture column set wider gives way while it shows, and comes back
+        val splitRoom by androidx.compose.animation.core.animateFloatAsState(
+            if (state.sheetOverTimeline || inspectingClip) maxEditorSplit(rowWidth, minSplit) else 0.75f,
+            androidx.compose.animation.core.tween(220), label = "splitRoom")
+        val split = minOf(splitAsSet, splitRoom)
         // the height the user dragged to for this shape (kept), else the default for the window as it is now – a default
         // remembered once was the landscape one when the app started on its side, and the portrait picture was then twice
         // as tall
@@ -1210,11 +1478,25 @@ private fun KlippAppContent(
         val colorKey = "color_$shapeKey"
         var colorMonitorH by remember(shapeKey) { mutableStateOf(AppPrefs.monitorHeightFor(context, colorKey).takeIf { it > 0f }?.dp) }
         val onColor by remember { derivedStateOf { page.value.roundToInt() == 1 } }
-        var draggingMonitor by remember { mutableStateOf(false) }
+        var draggingMonitor by remember(shapeKey, landscape) { mutableStateOf(false) }
         // the picture changes height when the page is passed (smoothly), follows the finger at once while dragged
         val monitorH by androidx.compose.animation.core.animateDpAsState(
-            (if (onColor) colorMonitorH else null) ?: userMonitorH ?: defaultMonitorH,
+            if (state.graphExpanded && onEdit && state.inspecting) MIN_MONITOR_H
+            else (if (onColor) colorMonitorH else null) ?: userMonitorH ?: defaultMonitorH,
             if (draggingMonitor) androidx.compose.animation.core.snap() else androidx.compose.animation.core.tween(220), label = "monitorH")
+        // a sheet pinned to its content's height (the caption style, see DockSheet): the picture fits itself into the room
+        // above it – what the sheet changes shows there, and a portrait picture's lower part was under the sheet. Its
+        // height as set stays; it comes back as the sheet goes
+        // (where the picture starts and how high the transport is are measured, and read only while a sheet is pinned:
+        // read always, every move of the picture composed the whole editor once more)
+        val monitorTop = remember { mutableStateOf(0.dp) }
+        val transportH = remember { mutableStateOf(50.dp) }
+        val sheetBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+        val roomBelowTop by rememberUpdatedState(maxHeight - sheetBottom - 8.dp)
+        val sheetRoom by remember { derivedStateOf { (state.pinnedSheet ?: state.panelReserve)?.let { (roomBelowTop - monitorTop.value - it.dp).coerceAtLeast(MIN_MONITOR_H) } } }
+        val lastSheetRoom = remember { arrayOf(maxHeight) }
+        sheetRoom?.let { lastSheetRoom[0] = it }
+        val sheetFit by androidx.compose.animation.core.animateFloatAsState(if (sheetRoom != null) 1f else 0f, androidx.compose.animation.core.tween(220), label = "sheetFit")
         // the picture's scrub speed while it is dragged (shown as a badge on the picture)
         var monitorTier by remember { mutableIntStateOf(0) }
         /** The clips the color page grades: the video clips of all video tracks, in timeline order. */
@@ -1237,7 +1519,7 @@ private fun KlippAppContent(
                 state,
                 enabled = !state.inspecting && sourceMedia == null && (!gs.active || grading && gs.pick == null && gs.compare == null && gs.windowEdit == null),
                 haptics = haptics,
-                onTier = { monitorTier = it }, onDoubleTap = { state.playing = false; fullscreen = true },
+                onTier = { monitorTier = it }, onDoubleTap = { state.playing = false; showFull(true) },
                 within = if (grading) ({ currentColorClip(clipsNow.value, state)?.let { it.start..(it.end - 1f / FPS).coerceAtLeast(it.start) } }) else null,
                 pictureZoom = controller != null && playback != null && !grading && pictureZoomable(state, gs) && hasPicture(controller),
                 // hold to compare: the clip being graded without its grade while a finger is held on the picture
@@ -1247,25 +1529,29 @@ private fun KlippAppContent(
             )
             // the picture a little in from the screen's edges, with square corners (rounded ones looked like a crop)
             Box(mod.padding(start = 8.dp, end = 8.dp, top = 4.dp).clipToBounds().background(Color.Black).then(pictureTouch).testTag("monitorArea"), contentAlignment = Alignment.Center) {
-                if (controller != null && playback != null) ProgramMonitor(controller, playback, state, gs, lookOf(grade), Modifier.fillMaxSize(), onFullscreen = { state.playing = false; fullscreen = true }) { if (controller.snapshot.media.isEmpty()) openImport() else mediaOpen = true }
+                if (controller != null && playback != null) ProgramMonitor(controller, playback, state, gs, lookOf(grade), Modifier.fillMaxSize(), onFullscreen = { state.playing = false; showFull(true) }, cover = monitorCover) { if (controller.snapshot.media.isEmpty()) openImport() else mediaOpen = true }
                 else Monitor(state, grade, title)
                 ScrubSpeedBadge(monitorTier, Modifier.align(Alignment.TopCenter).padding(top = 8.dp))
                 // the color page's tools over the picture: compare, scopes, full screen
-                if (grading) ColorViewerTools(state, gs, clips, lookOf(grade), onFullscreen = { state.playing = false; fullscreen = true })
+                if (grading) Box(Modifier.fillMaxSize().graphicsLayer { alpha = if (monitorCover.taking) 0f else 1f }) { ColorViewerTools(state, gs, clips, lookOf(grade), onFullscreen = { state.playing = false; showFull(true) }) }
                 // the program's audio level (what is heard, after the master)
-                else if (controller != null) ProgramMeter(state.playing, Modifier.align(Alignment.CenterEnd).padding(end = 6.dp, top = 10.dp, bottom = 10.dp).width(16.dp).fillMaxHeight())
+                else if (controller != null) ProgramMeter(state.playing, Modifier.align(Alignment.CenterEnd).padding(end = 6.dp, top = 10.dp, bottom = 10.dp).width(16.dp).fillMaxHeight().graphicsLayer { alpha = if (monitorCover.taking) 0f else 1f })
                 // the platforms' safe zones over the picture (edit page, a portrait sequence only; kept in the project)
                 if (!grading && controller != null && playback != null && hasPicture(controller) && controller.portrait) {
                     val q = controller.snapshot.sequence
                     SafeZoneButton(state, vertical = q != null && q.height * 9 == q.width * 16, onChanged = { controller.requestSave() },
-                        modifier = Modifier.align(Alignment.TopEnd).padding(top = 6.dp, end = 28.dp))
+                        modifier = Modifier.align(Alignment.TopEnd).padding(top = 6.dp, end = 28.dp).graphicsLayer { alpha = if (monitorCover.taking) 0f else 1f })
                 }
             }
         }
 
         /** The top area: the source when one is open, otherwise the program monitor and the transport. */
         @Composable
-        fun TopArea(fill: Boolean, monitorMod: Modifier) {
+        fun TopArea(
+            fill: Boolean, monitorMod: Modifier, transportMod: Modifier = Modifier,
+            /** The transport beside the picture, [side] wide, shown as far as [sideShown] (0..1): see SideTransport. */
+            side: androidx.compose.ui.unit.Dp = 0.dp, sideShown: () -> Float = { 0f },
+        ) {
             val src = sourceMedia
             AnimatedContent(
                 targetState = src,
@@ -1278,8 +1564,11 @@ private fun KlippAppContent(
             ) { media ->
                 val srcUri = media?.let { controller?.uriOf(it.id) }
                 if (media != null && controller != null && sourcePlayback != null && srcUri != null) {
+                    // On return from fullscreen or rotation, start with the latest persisted in/out points.
+                    val initialMedia = remember(media.id) { controller.snapshot.media.firstOrNull { it.id == media.id } ?: media }
                     SourcePanel(
-                        media, srcUri, sourcePlayback, state,
+                        initialMedia, srcUri, sourcePlayback, state,
+                        onFullscreen = { sourcePlayback.player.pause(); fullscreen = true },
                         setMarks = { a, b -> controller.setMarks(media.id, a, b) },
                         edit = { ow, done -> controller.editFromSource(media.id, state.playhead.toDouble(), ow, done) },
                         onClose = { sourceMedia = null },
@@ -1296,8 +1585,13 @@ private fun KlippAppContent(
                         },
                     )
                 } else Column(if (fill) Modifier.fillMaxHeight() else Modifier) {
-                    MonitorArea(monitorMod)
-                    if (!state.typingInPanel) Transport(state)
+                    Box(monitorMod) {
+                        MonitorArea(Modifier.fillMaxSize())
+                        // (in the black beside the picture: the monitor's own padding, as MonitorArea has it)
+                        if (side > 0.dp && sideShown() > 0f) SideTransport(state, side,
+                            Modifier.matchParentSize().padding(start = 8.dp, end = 8.dp, top = 4.dp).graphicsLayer { alpha = sideShown() })
+                    }
+                    if (!state.typingInPanel) Transport(state, transportMod)
                 }
             }
         }
@@ -1311,7 +1605,10 @@ private fun KlippAppContent(
             val frontPage by remember { derivedStateOf { page.value.roundToInt() } }
             // clipped: the pages beside the shown one stay composed one page width away – in landscape, where the pages
             // have the right side only, the one before lay over the picture and the top bar on the left
-            BoxWithConstraints(mod.clipToBounds()) {
+            // (not upwards: the loupe over a trimmed edge reaches up over the transport – see EdgeLoupe.kt)
+            BoxWithConstraints(mod.drawWithContent {
+                clipRect(top = -LOUPE_H.toPx()) { this@drawWithContent.drawContent() }
+            }) {
                 val pageW = constraints.maxWidth.toFloat()
                 for (i in MODES.indices) {
                     // key: each page keeps its state when an adjacent page enters or leaves during a swipe
@@ -1345,7 +1642,7 @@ private fun KlippAppContent(
                                         // simple mode: the look, four adjustments and log footage – on the same nodes
                                         if (state.simple) SimpleColorPage(state, gs, colorClips(), timelineLook = !lookOf(grade).isNeutral,
                                             onImportLut = { cb -> lutTarget = cb; lutPicker.launch(arrayOf("*/*")) })
-                                        else ColorPage(state, gs, colorClips(), lookOf(grade),
+                                        else CompositionLocalProvider(LocalColorDock provides colorDock) { ColorPage(state, gs, colorClips(), lookOf(grade),
                                             onImportLut = { cb -> lutTarget = cb; lutPicker.launch(arrayOf("*/*")) },
                                             rawControls = { clip ->
                                                 val raw = controller.crawSettings(clip.item)
@@ -1357,7 +1654,7 @@ private fun KlippAppContent(
                                             },
                                         ) {
                                             ColorPanel(grade, { lutTarget = null; lutPicker.launch(arrayOf("*/*")) }, scroll = false)
-                                        }
+                                        } }
                                     } else ColorPanel(grade, null)
                                     else -> { controller?.revision; AudioPanel(mix, state, audioTools, dockTabs = true) }
                                 }
@@ -1380,36 +1677,85 @@ private fun KlippAppContent(
         }
 
         if (fullscreen) {
-            FullViewer(state, controller, playback, sourcePlayback, sourceMedia, grade, title, gs) { fullscreen = false }
+            FullViewer(state, controller, playback, sourcePlayback, sourceMedia, grade, title, gs, monitorCover) { showFull(false) }
         } else {
         if (landscape) {
             // landscape: picture (and source) on the left, the modes with the timeline on the right; the split between
             // them can be dragged (the grip between them; double tap = back to 46 %)
-            val rowPx = with(density) { maxWidth.toPx() }
-            Row(Modifier.fillMaxSize().safeArea()) {
+            val rowPx = with(density) { (rowWidth - 14.dp).coerceAtLeast(1.dp).toPx() }
+            val compactSource = maxHeight < 500.dp && sourceMedia?.let { controller?.uriOf(it.id) } != null && sourcePlayback != null
+            Row(Modifier.fillMaxSize().safeArea().onSizeChanged {
+                rowWidth = with(density) { it.width.toDp() }
+            }) {
                 Column(Modifier.weight(split).fillMaxHeight()) {
-                    topBar()
+                    // The source has its own back button. Keep the workspace bar out of the picture on short screens.
+                    if (!compactSource) topBar()
                     Column(Modifier.weight(1f)) { TopArea(fill = true, monitorMod = Modifier.fillMaxWidth().weight(1f)) }
                     // room for the floating toolbar under the picture (the timeline keeps the whole right side)
                     if (sourceMedia == null) Spacer(Modifier.height(92.dp))
                 }
-                SplitHandle(
-                    onDrag = { dx -> splitSet = (split + dx / rowPx).coerceIn(minSplit, 0.75f) },
-                    onEnd = { AppPrefs.setLandscapeSplit(context, split) },
-                    onReset = { haptics.tick(); splitSet = AppPrefs.LANDSCAPE_SPLIT; AppPrefs.setLandscapeSplit(context, splitSet) },
-                )
-                Box(Modifier.weight(1f - split).fillMaxHeight()) {
+                androidx.compose.runtime.key(monitorProject) { SplitHandle(
+                    onDrag = { dx -> splitSet = (minOf(splitSet, splitRoom) + dx / rowPx).coerceIn(minSplit, splitRoom) },
+                    onEnd = { AppPrefs.setLandscapeSplit(context, splitSet, monitorProject) },
+                    onReset = { haptics.tick(); splitSet = AppPrefs.LANDSCAPE_SPLIT; AppPrefs.setLandscapeSplit(context, splitSet, monitorProject) },
+                ) }
+                // (where the timeline's column starts: a sheet that lies over it starts there)
+                // (the clip sheet lies over the timeline here: the edit page's row of tools steps aside, the sheet goes up to the top)
+                val rowGone by animateFloatAsState(if (state.inspecting && state.selected != null && onEdit && sourceMedia == null) 1f else 0f,
+                    androidx.compose.animation.core.tween(220), label = "rowGone")
+                // (read here, in composition: a read inside SideEffect isn't followed, and the row stayed)
+                val gone = rowGone
+                androidx.compose.runtime.SideEffect { state.sideTransport = gone }
+                Box(Modifier.weight(1f - split).fillMaxHeight().onGloballyPositioned { c ->
+                    c.positionInRoot().x.let { x -> if (abs(x - (state.timelineLeftPx ?: -9f)) > 0.5f) state.timelineLeftPx = x }
+                }) {
                     Pages(Modifier.fillMaxSize())
                 }
             }
         } else {
         Column(Modifier.fillMaxSize().safeArea()) {
             topBar()
-            TopArea(fill = false, monitorMod = Modifier.fillMaxWidth().height(monitorH.coerceIn(MIN_MONITOR_H, maxMonitorH.coerceAtLeast(MIN_MONITOR_H))))
-            if (sourceMedia == null && !state.typingInPanel) MonitorHandle(
+            val limits = previewLimits(windowW, windowH, windowH - monitorTop.value - sheetBottom,
+                transportH.value, picShape, inspectingClip, !state.simple && controller != null,
+                hasSequence && sourceMedia == null)
+            val maxMonitorH = limits.max
+            val setH = monitorH.coerceIn(MIN_MONITOR_H, maxMonitorH)
+            // (fitted above a pinned sheet: towards the room there, as far as the sheet has come)
+            // Keep the fitted height through the exit as well, including the space for playback.
+            val fitRoom = lastSheetRoom[0]
+            val lastFit = remember { arrayOf(fitRoom) }
+            if (sheetRoom != null) lastFit[0] = if (state.panelReserve != null && fitRoom >= MIN_MONITOR_H + transportH.value)
+                fitRoom - transportH.value else fitRoom
+            val fitHeight = lastFit[0]
+            val shownH = if (sheetFit > 0f) androidx.compose.ui.unit.lerp(setH, minOf(setH, fitHeight), sheetFit) else setH
+            // the transport when the sheet lies over it (a tall picture): not shown, not touched – a strip of its play button
+            // showed between the picture and the sheet
+            val room = sheetRoom
+            // the clip sheet in a portrait project (advanced mode): the transport moves into the black beside the tall
+            // picture and the edit page's row of tools goes, the picture growing into their room – the sheet stays where
+            // it was. Only where the columns beside the picture have the room
+            val grownH = shownH + transportH.value + EDIT_ROW_H
+            val side = sideRoom(windowW - 16.dp, grownH - 4.dp, picShape)
+            val sideWanted = limits.beside && !state.typingInPanel && room == null
+            val sideF by animateFloatAsState(if (sideWanted) 1f else 0f, androidx.compose.animation.core.tween(220), label = "sideTransport")
+            val gone = sideF
+            androidx.compose.runtime.SideEffect { state.sideTransport = gone }
+            val transportUnder = room != null && minOf(setH, fitHeight) + transportH.value > room + 8.dp + 1.dp
+            val transportShown by androidx.compose.animation.core.animateFloatAsState(if (transportUnder) 0f else 1f, androidx.compose.animation.core.tween(160), label = "transportShown")
+            TopArea(fill = false, side = side, sideShown = { sideF }, monitorMod = Modifier.fillMaxWidth().height(shownH + (transportH.value + EDIT_ROW_H) * sideF)
+                .onGloballyPositioned { c -> with(density) { c.positionInRoot().y.toDp() }.let { if (abs(it.value - monitorTop.value.value) > 0.5f) monitorTop.value = it } },
+                // (collapsed from outside: its own height is still measured whole)
+                transportMod = Modifier.collapseBy { sideF }.onSizeChanged { with(density) { it.height.toDp() }.let { h -> if (abs(h.value - transportH.value.value) > 0.5f) transportH.value = h } }
+                    .graphicsLayer { alpha = transportShown }
+                    .then(if (transportUnder) Modifier.pointerInput(Unit) {
+                        awaitPointerEventScope { while (true) awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() } }
+                    }.semantics { hideFromAccessibility() } else Modifier))
+            val showDivider = sourceMedia == null && !state.typingInPanel && !state.graphExpanded
+            if (showDivider) androidx.compose.runtime.key(shapeKey, onColor) { MonitorHandle(
+                inspecting = state.inspecting && state.selected != null && onEdit,
                 onDrag = { dy ->
                     draggingMonitor = true
-                    fun next(h: androidx.compose.ui.unit.Dp) = (h + with(density) { dy.toDp() }).coerceIn(MIN_MONITOR_H, maxMonitorH.coerceAtLeast(MIN_MONITOR_H))
+                    fun next(h: androidx.compose.ui.unit.Dp) = (h.coerceIn(MIN_MONITOR_H, maxMonitorH) + with(density) { dy.toDp() }).coerceIn(MIN_MONITOR_H, maxMonitorH)
                     if (onColor) colorMonitorH = next(colorMonitorH ?: userMonitorH ?: defaultMonitorH)
                     else userMonitorH = next(userMonitorH ?: defaultMonitorH)
                 },
@@ -1423,8 +1769,10 @@ private fun KlippAppContent(
                     if (onColor) { colorMonitorH = null; AppPrefs.setMonitorHeightFor(context, colorKey, 0f) }
                     else { userMonitorH = null; AppPrefs.setMonitorHeightFor(context, shapeKey, 0f) }
                 },
-            )
-            Pages(Modifier.weight(1f).fillMaxWidth())
+            ) }
+            CompositionLocalProvider(LocalMonitorDivider provides showDivider) {
+                Pages(Modifier.weight(1f).fillMaxWidth())
+            }
         }
         }
 
@@ -1434,7 +1782,14 @@ private fun KlippAppContent(
         // hidden only while the source is shown: a source with no file yet (a ProRes clip still converting) leaves the
         // program monitor in view, and the bar with it
         val sourceShown = sourceMedia?.let { m -> controller?.let { c -> c.revision; c.uriOf(m.id) } } != null
-        val bottomBar by remember(sourceShown) { derivedStateOf { !sourceShown || page.value.roundToInt() != 0 } }
+        // (in portrait the clip sheet has undo and redo in its head: the bar steps aside for it, the sheet gets its room)
+        val bottomBar by remember(sourceShown, landscape) { derivedStateOf {
+            val tab = page.value.roundToInt()
+            // The portrait gallery has its own controls down to the bottom
+            // of the screen. The floating undo buttons covered Grab still.
+            val gridOpen = tab == 1 && !state.simple && gs.grid && gs.active
+            (!sourceShown || tab != 0) && (landscape || (!gridOpen && !(state.inspecting && state.selected != null && tab == 0)))
+        } }
         AnimatedVisibility(
             bottomBar,
             enter = slideInVertically(spring(0.7f, 400f)) { it } + fadeIn(),
@@ -1448,11 +1803,17 @@ private fun KlippAppContent(
             // (in landscape the chip floats over the timeline instead: under the picture there is room for the dock
             // only, and the chip lay over the transport's frame buttons)
             if (!landscape) SelectionChip(state, { page.value })
+            // on the color page, while a node's tools show: undo and redo beside the tools' rail (which goes down to the
+            // page's bottom), in line with the tool's main control
+            val inTools by remember { derivedStateOf { page.value.roundToInt() == 1 && gs.active && !state.simple && colorDock.tools } }
+            val lead by animateDpAsState(if (inTools) ToolRailWidth else 0.dp, spring(0.8f, 500f), label = "undoLead")
             Row(verticalAlignment = Alignment.CenterVertically) {
-                UndoRedo(state, ::undo, ::redo)
+                Spacer(Modifier.width(lead.coerceAtLeast(0.dp)))
+                UndoRedo(state, ::undo, ::redo, inPanel = inTools)
                 Spacer(Modifier.width(8.dp))
                 Dock(state, { page.value }, audioTabs(mix, audioTools != null, audioTools?.trackFx != null && !state.simple,
-                    controller?.let { c -> c.revision; c.snapshot.sequence?.audio?.any { t -> t.afx.any { it.on } } } == true), Modifier.weight(1f))
+                    controller?.let { c -> c.revision; c.snapshot.sequence?.audio?.any { t -> t.afx.any { it.on } } } == true), Modifier.weight(1f),
+                    colorDock = colorDock.takeIf { gs.active && !state.simple })
             }
         }
         }
@@ -1466,12 +1827,15 @@ private fun KlippAppContent(
         // the color page's scope, floating over the whole screen (move it, size it by its corner; advanced mode)
         if (!fullscreen && gs.active && controller != null && playback != null && !state.simple && gs.scopeKind > 0) {
             val sc = colorClips().let { currentColorClip(it, state) }
-            if (sc != null) FloatingScope(gs.pictureBounds, ScopePlace.aspectOf(gs.scopeKind)) { m -> Scopes(sc, state, gs, gs.scopeKind, lookOf(grade), m) }
+            if (sc != null) Box(Modifier.fillMaxSize().graphicsLayer { alpha = if (monitorCover.taking) 0f else 1f }) {
+                FloatingScope(gs.pictureBounds, ScopePlace.aspectOf(gs.scopeKind)) { m -> Scopes(sc, state, gs, gs.scopeKind, lookOf(grade), m) }
+            }
         }
 
         // Finger indicator for multi-finger gestures
         AnimatedVisibility(
-            visible = fingers >= 2,
+            // (two only: three do nothing)
+            visible = fingers == 2,
             enter = scaleIn(spring(0.4f, 500f)) + fadeIn(),
             exit = scaleOut() + fadeOut(),
             modifier = Modifier.align(Alignment.Center)
@@ -1481,10 +1845,10 @@ private fun KlippAppContent(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                repeat(fingers.coerceAtMost(5)) { Box(Modifier.size(14.dp).clip(RoundedCornerShape(7.dp)).background(K.Primary)) }
+                repeat(2) { Box(Modifier.size(14.dp).clip(RoundedCornerShape(7.dp)).background(K.Primary)) }
                 Spacer(Modifier.width(4.dp))
                 Text(
-                    stringResource(if (fingers >= 3) R.string.app_gesture_three else R.string.app_gesture_two),
+                    stringResource(R.string.app_gesture_two),
                     color = K.OnSurface, fontSize = 13.sp, fontWeight = FontWeight.SemiBold
                 )
             }
@@ -1493,34 +1857,37 @@ private fun KlippAppContent(
         // a caption or a clip opened in its editor (tapped in the timeline while a sheet is open): the sheet makes way
         LaunchedEffect(state.inspecting, state.editingCaption) { if (state.inspecting || state.editingCaption) addSheet = null }
         followPersonFor?.let { id -> controller?.let { c -> FollowPersonSheet(state, c, id) { followPersonFor = null } } }
-        when (addSheet) {
-            AddAction.SOUND -> audioTools?.addSound?.let { add ->
-                // simple mode: Sounds, with the mockup's two switches under the list (ducking, a fade at the film's end)
-                val footer: (@Composable () -> Unit)? = if (state.simple) ({
-                    // (simple mode's switch: only the ducking's own curves – one drawn by hand stays)
-                    SimpleSoundSwitches(state, { ts, on, done -> controller?.simpleDucking(ts, on, done) ?: done() },
-                        { ids, end, on -> controller?.fadeSoundsAtEnd(ids, end, on) ?: Result.success(0) })
-                }) else null
-                SoundFxSheet(onDismiss = { addSheet = null }, speech = true, title = if (state.simple) stringResource(R.string.simple_sounds) else null, footer = footer,
-                    inUse = { controller?.mediaInUse() ?: se.gendut.klipp.engine.MediaRefs.Inventory.UNKNOWN }) { file, name, secs -> add(file, name, secs); addSheet = null }
-            }
-            AddAction.VOICE -> VoiceSheet(voice) { addSheet = null }
-            AddAction.TITLE -> TitleSheet(state) { addSheet = null }
-            AddAction.CAPTIONS -> CaptionsSheet(state) { addSheet = null }
-            AddAction.FILTER -> DockSheet("simpleFilter", { addSheet = null }) { close ->
-                SheetHeader(stringResource(R.string.simple_filter)) { close() }
-                Box(Modifier.fillMaxWidth().weight(1f)) {
-                    SimpleColorPage(state, gs, colorClips(), timelineLook = !lookOf(grade).isNeutral,
-                        onImportLut = { cb -> lutTarget = cb; lutPicker.launch(arrayOf("*/*")) })
+        CompositionLocalProvider(LocalPlacementHost provides onEdit) {
+            when (addSheet) {
+                AddAction.SOUND -> audioTools?.addSound?.let { add ->
+                    // simple mode: Sounds, with the mockup's two switches under the list (ducking, a fade at the film's end)
+                    val footer: (@Composable () -> Unit)? = if (state.simple) ({
+                        // (simple mode's switch: only the ducking's own curves – one drawn by hand stays)
+                        SimpleSoundSwitches(state, { ts, on, done -> controller?.simpleDucking(ts, on, done) ?: done() },
+                            { ids, end, on -> controller?.fadeSoundsAtEnd(ids, end, on) ?: Result.success(0) })
+                    }) else null
+                    SoundFxSheet(onDismiss = { addSheet = null }, editor = state, speech = true, title = if (state.simple) stringResource(R.string.simple_sounds) else null, footer = footer,
+                        inUse = { controller?.mediaInUse() ?: se.gendut.klipp.engine.MediaRefs.Inventory.UNKNOWN }) { file, name, secs -> add(file, name, secs); addSheet = null }
                 }
+                AddAction.VOICE -> VoiceSheet(voice, state) { addSheet = null }
+                AddAction.TITLE -> TitleSheet(state) { addSheet = null }
+                AddAction.CAPTIONS -> CaptionsSheet(state) { addSheet = null }
+                AddAction.FILTER -> DockSheet("simpleFilter", { addSheet = null }, low = true,
+                    placement = Placement(state, PanelTask.FILTER), overTimeline = true, timelineLeft = state.timelineLeftPx) { close ->
+                    SheetHeader(stringResource(R.string.simple_filter)) { close() }
+                    Box(Modifier.fillMaxWidth().weight(1f)) {
+                        SimpleColorPage(state, gs, colorClips(), timelineLook = !lookOf(grade).isNeutral,
+                            onImportLut = { cb -> lutTarget = cb; lutPicker.launch(arrayOf("*/*")) })
+                    }
+                }
+                else -> {}
             }
-            else -> {}
         }
 
         if (controller != null && sourcePlayback != null) {
-            MediaSheet(mediaOpen, remember(controller) { controllerLibrary(controller) }, ::openImport, onOpen = { if (openableSource(it)) { state.playing = false; playback?.player?.pause(); sourceMedia = it; mediaOpen = false; goTo(0) } }, onClose = { mediaOpen = false },
-                onOpenText = { if (openableSource(it)) { state.sourceInText = true; state.playing = false; playback?.player?.pause(); sourceMedia = it; mediaOpen = false; goTo(0) } })
-            ExportOverlay(exportJob?.takeIf { it.active }?.percent, mixing = exportJob?.takeIf { it.active }?.mixing, checking = exportJob?.takeIf { it.active }?.checking) { se.gendut.klipp.engine.ExportJobs.cancel(se.gendut.klipp.engine.ExportJobs.Reason.USER) }
+            MediaSheet(mediaOpen, remember(controller) { controllerLibrary(controller) }, ::openImport, onOpen = { openSource(it) },
+                onClose = { mediaOpen = false }, onOpenText = { openSource(it, text = true) }, fresh = freshMedia)
+            ExportOverlay(exportJob?.takeIf { it.active }?.percent, mixing = exportJob?.takeIf { it.active }?.mixing, checking = exportJob?.takeIf { it.active }?.checking, film = exportJob?.takeIf { it.active }?.film) { se.gendut.klipp.engine.ExportJobs.cancel(se.gendut.klipp.engine.ExportJobs.Reason.USER) }
         }
 
         } // end of the editor (not full screen)
@@ -1539,6 +1906,30 @@ private fun KlippAppContent(
             )
         }
 
+        // APV files this phone has no decoder for (imported, or in an opened project or package): a playable copy made
+        // on the phone (HEVC, 10-bit where the encoder takes it; the original stays as it is) – or skipped
+        val apvAsk = se.gendut.klipp.engine.ProRes.apvAsk
+        if (apvAsk.isNotEmpty() && controller != null) {
+            val keys = apvAsk.keys.toList()
+            val skip = { se.gendut.klipp.engine.ProRes.skipApv(keys) }
+            androidx.compose.material3.AlertDialog(
+                onDismissRequest = skip,
+                title = { Text(stringResource(R.string.apv_ask_title)) },
+                text = { androidx.compose.foundation.layout.Column {
+                    Text(androidx.compose.ui.res.pluralStringResource(R.plurals.apv_ask_text, keys.size, apvAsk.values.joinToString(", "), keys.size))
+                    MessageHost(inline = true)
+                } },
+                confirmButton = { FlatTextButton(onClick = { se.gendut.klipp.engine.ProRes.acceptApv(context, keys) }, modifier = Modifier.testTag("apvCopy")) { Text(stringResource(R.string.apv_ask_copy)) } },
+                dismissButton = { FlatTextButton(onClick = skip, modifier = Modifier.testTag("apvSkip")) { Text(stringResource(R.string.apv_ask_skip)) } },
+                containerColor = K.SurfaceHigh,
+            )
+        }
+
+        // another project is being opened: no touches on the one still shown (see ProjectController.switching)
+        if (controller != null && controller.switching > 0) Box(Modifier.fillMaxSize().pointerInput(Unit) {
+            awaitPointerEventScope { while (true) awaitPointerEvent().changes.forEach { it.consume() } }
+        })
+
         // the projects page slides in over everything
         if (controller != null) {
             AnimatedVisibility(
@@ -1551,6 +1942,7 @@ private fun KlippAppContent(
                 androidx.activity.compose.BackHandler { showProjects = false }
                 ProjectsScreen(backend, onSettings = { showAppSettings = true }) { showProjects = false }
             }
+            PackageFailedDialog(remember(controller) { controllerProjects(controller) })
             if (showSettings) {
                 val q = controller.snapshot.sequence
                 // the matte, applied with Save
@@ -1622,7 +2014,8 @@ private fun KlippAppContent(
 
         // the MotionCam / CRAW develops' progress (and the LUT import's): a strip that doesn't block - the develop goes on in
         // the background and the clips already in can be edited
-        val developStatus17u = mcrawProgress ?: se.gendut.klipp.engine.McrawStore.working?.let { "Developing $it" } ?: se.gendut.klipp.engine.LutStore.status
+        // Klipp Lab: with the LUT import's too; over the import picker it shows inside the picker (VideoPickerScreen's status)
+        val developStatus17u = mcrawProgress ?: se.gendut.klipp.engine.McrawStore.working?.let { stringResource(R.string.mcraw_status, it) } ?: se.gendut.klipp.engine.LutStore.status
         AnimatedVisibility(
             videoPicker,
             enter = slideInVertically(spring(0.8f, 380f)) { it / 4 } + fadeIn(),
@@ -1652,13 +2045,13 @@ private fun KlippAppContent(
 
         // the MotionCam develops' progress: a strip that doesn't block – it takes no touches, and the clips already in can
         // be edited (a develop from the RAW settings, and quick develops' full ones, show here too)
-        // (over the import picker it shows inside the picker, above Select all / Import - VideoPickerScreen's status)
         if (!videoPicker) developStatus17u?.let { text ->
-            Text(text, color = K.OnSurface, fontSize = 13.sp, maxLines = 2,
-                modifier = Modifier.align(Alignment.TopCenter).windowInsetsPadding(WindowInsets.safeDrawing).padding(top = 80.dp, start = 16.dp, end = 16.dp)
-                    .clip(RoundedCornerShape(12.dp)).background(K.SurfaceHigh.copy(alpha = 0.92f)).padding(horizontal = 14.dp, vertical = 8.dp)
-                    .testTag("mcraw:progress"))
+            ProgressStrip(text, "mcraw:progress")
         }
+        // one file on its way in: said when it takes a moment (a big picture, a check that reads far into the file)
+        var slowImport by remember { mutableStateOf(false) }
+        LaunchedEffect(importingOne) { slowImport = false; if (importingOne) { kotlinx.coroutines.delay(400); slowImport = true } }
+        if (slowImport && mcrawProgress == null) ProgressStrip(stringResource(R.string.medialibrary_importing), "import:progress")
         Help17uHost() // Klipp Lab: long-press help
         // a save that failed: the work is in memory only – said for as long as it lasts, with Try again (F03)
         controller?.saveProblem?.let { why ->
@@ -1669,6 +2062,15 @@ private fun KlippAppContent(
         MessageHost(Modifier.align(Alignment.TopCenter).windowInsetsPadding(WindowInsets.safeDrawing).padding(top = 70.dp), toaster = toaster, layer = 0)
     }
     }
+}
+
+/** What goes on in the background, at the top of the screen: it takes no touches. */
+@Composable
+private fun androidx.compose.foundation.layout.BoxScope.ProgressStrip(text: String, tag: String) {
+    Text(text, color = K.OnSurface, fontSize = 13.sp, maxLines = 2,
+        modifier = Modifier.align(Alignment.TopCenter).windowInsetsPadding(WindowInsets.safeDrawing).padding(top = 80.dp, start = 16.dp, end = 16.dp)
+            .clip(RoundedCornerShape(12.dp)).background(K.SurfaceHigh.copy(alpha = 0.92f)).padding(horizontal = 14.dp, vertical = 8.dp)
+            .testTag(tag))
 }
 
 /** Unsaved work ([why] the last save failed), with Try again – shown until a save succeeds. */
@@ -1693,6 +2095,7 @@ fun RoundIcon(
     haptic: Boolean = true,
     /** The long-press help's tag (see [HelpTexts]); null = none. */
     helpTag: String? = null,
+    label: String? = null,
     onClick: () -> Unit,
 ) {
     val haptics = rememberHaptics()
@@ -1704,9 +2107,17 @@ fun RoundIcon(
             .combinedClickable(enabled = enabled, interactionSource = src, indication = null, onLongClick = longHelp(desc, HelpTexts.of(helpTag))) {
                 if (haptic) haptics.press()
                 onClick()
-            },
+            }
+            // (a button that can't be pressed now still says what it is for)
+            .then(if (enabled) Modifier else Modifier.helpOnLongPress(desc, HelpTexts.of(helpTag))),
         contentAlignment = Alignment.Center
-    ) { Icon(icon, desc, tint = tint, modifier = Modifier.size(24.dp)) }
+    ) {
+        if (label == null) Icon(icon, desc, tint = tint, modifier = Modifier.size(24.dp))
+        else Box(Modifier.size(44.dp, 38.dp).background(K.SurfaceHighest, RoundedCornerShape(16.dp))
+            .semantics { contentDescription = desc }, contentAlignment = Alignment.Center) {
+            Text(label, color = tint, fontSize = 15.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+        }
+    }
 }
 
 /** Go to a typed time. */
@@ -1824,6 +2235,9 @@ internal fun LabelPicker(current: ClipLabel?, onPick: (ClipLabel?) -> Unit) {
     }
 }
 
+
+/** The least width of the timeline's column while a sheet lies over it (a phone held sideways): the sheet's rows need it. */
+internal val SHEET_OVER_TIMELINE_MIN = 340.dp
 /** The grip between the picture and the timeline in landscape: drag sideways; double tap = back to the default. */
 @Composable
 private fun SplitHandle(onDrag: (Float) -> Unit, onEnd: () -> Unit, onReset: () -> Unit) {
@@ -1844,15 +2258,15 @@ private fun SplitHandle(onDrag: (Float) -> Unit, onEnd: () -> Unit, onReset: () 
 
 /** The grip under the transport: drag to make the picture taller or shorter; double tap = back to the project's shape. */
 @Composable
-private fun MonitorHandle(onDrag: (Float) -> Unit, onEnd: () -> Unit, onReset: () -> Unit) {
+private fun MonitorHandle(inspecting: Boolean, onDrag: (Float) -> Unit, onEnd: () -> Unit, onReset: () -> Unit) {
     // (the gestures stay while the handle does: they call the latest lambdas – the shape the height is kept for changes
     // with the project)
     val drag by rememberUpdatedState(onDrag)
     val end by rememberUpdatedState(onEnd)
     val reset by rememberUpdatedState(onReset)
     Box(
-        Modifier.fillMaxWidth().height(14.dp)
-            .pointerInput(Unit) { detectVerticalDragGestures(onDragEnd = { end() }) { ch, dy -> ch.consume(); drag(dy) } }
+        Modifier.fillMaxWidth().height(if (inspecting) 28.dp else 14.dp)
+            .pointerInput(Unit) { detectVerticalDragGestures(onDragEnd = { end() }, onDragCancel = { end() }) { ch, dy -> ch.consume(); drag(dy) } }
             .pointerInput(Unit) { detectTapGestures(onDoubleTap = { reset() }) }
             .testTag("monitorHandle"),
         contentAlignment = Alignment.Center,
@@ -1884,13 +2298,148 @@ data class LookValues(val exposure: Float, val contrast: Float, val temp: Float,
  * deleted clips (for undo) and of its other sequences – those must not decide what the export can be: one of them
  * without OpenDRT kept HLG greyed out for good, and one with any grade blocked keeping HDR.
  */
+/**
+ * What the HLG export makes of the seen clips (see hlgInputs). [sdr]: the grades of those that don't go in as HDR – SDR
+ * clips, those whose grade ends in OpenDRT and HDR clips tone mapped to SDR before their grade; [hdrIn]: some HDR clip
+ * keeps its HDR range (HlgRoute.keepsHdr); [toneMapped]: HDR clips tone mapped to SDR before their grade
+ * (HlgRoute.TONE_MAPPED), [eightBit]: because the chain is 8-bit (floating point off) rather than for their nodes.
+ */
+/** What the export dialog shows about the clips' HDR (see exportHdrFacts); [key]: the state it was worked out for. */
+data class ExportHdrFacts(
+    val key: Any, val anyHdr: Boolean, val stills: Boolean, val sdrVideo: List<String>, val hlgIn: HlgInputs, val hdrPq: Boolean,
+    /** Seen clips whose HDR can't be told (the export stops on them, see CompositionBuilder.hdrUnknownNames). */
+    val unknown: List<String>,
+    val wideInputs: HlgInputs? = null,
+    val filmInputs: HlgInputs? = null, val bothInputs: HlgInputs? = null,
+)
+
+/**
+ * Blocking (probes every file, as the export does). The clips' HDR facts for the export dialog – by the export's own
+ * functions, so the dialog and the export decide alike.
+ */
+fun exportHdrFacts(
+    context: android.content.Context, s: se.gendut.klipp.engine.Snapshot, grades: Map<Long, se.gendut.klipp.engine.ClipGrade>, key: Any,
+    uriOf: (Long) -> android.net.Uri?,
+): ExportHdrFacts {
+    val cb = se.gendut.klipp.engine.CompositionBuilder
+    val anyHdr = cb.anyHdr(context, s, probe = true, uriOf = uriOf)
+    val unknown = cb.hdrUnknownNames(context, s, uriOf)
+    val stills = anyHdr && cb.anyStills(s, uriOf)
+    val sdrVideo = if (!anyHdr) emptyList() else cb.sdrVideoNames(context, s, probe = true, uriOf = uriOf)
+    val hlgIn = if (!anyHdr) HlgInputs(gradesInUse(s, grades), false) else hlgInputs(context, s, grades, uriOf)
+    val hdrPq = anyHdr && se.gendut.klipp.engine.HdrKeep.keepsPq(context, s, uriOf)
+    // Resolve both choices off the UI thread, using the same cached source probes.
+    val wideInputs = if (hlgIn.affected.any { it.reason == HlgLimit.HSL || it.reason == HlgLimit.LUT })
+        hlgInputs(context, s, grades, uriOf, wideGrade = true).takeIf { it.toneMapped < hlgIn.toneMapped }
+    else null
+    // A LUT can be the first restriction even when a film follows it.
+    val filmInputs = if (hlgIn.toneMapped > 0 && hlgIn.sdr.any { g -> g.chain.any { !it.isNeutral && it.film != null } })
+        hlgInputs(context, s, grades, uriOf, wideFilm = true).takeIf { it.toneMapped < hlgIn.toneMapped }
+    else null
+    val bothInputs = if (wideInputs != null && filmInputs != null)
+        hlgInputs(context, s, grades, uriOf, wideGrade = true, wideFilm = true)
+    else null
+    // Log is chosen on the first print of an SDR-tagged video. The native
+    // HDR switches do not change this path, even in a mixed timeline.
+    val hasLog = s.visibleVideo().sequence?.video.orEmpty().any { track ->
+        track.clips.any clip@{ c ->
+            if (!c.enabled || c.text != null) return@clip false
+            val grade = grades[c.id] ?: return@clip false
+            val print = grade.chain.firstOrNull { !it.isNeutral && it.film?.effectsOnly == false }?.film
+                ?: return@clip false
+            if (print.input == se.gendut.klipp.engine.OpenDrt.Input.REC709.key || grade.hlgReady) return@clip false
+            val uri = uriOf(c.item) ?: return@clip false
+            !se.gendut.klipp.engine.Stills.isStillFile(uri) && se.gendut.klipp.engine.Perf.cachedHdr(uri) == false
+        }
+    }
+    val logStatus = when {
+        !hasLog -> null
+        !androidx.media3.effect.KlippPrecision.highPrecision -> R.string.hlg_log_depth
+        se.gendut.klipp.engine.FilmGl.knownColorOnlyFallback -> R.string.hlg_log_fallback
+        else -> R.string.hlg_log_active
+    }
+    fun HlgInputs.withLog() = if (logStatus == null) this else copy(logStatus = logStatus)
+    return ExportHdrFacts(key, anyHdr, stills, sdrVideo, hlgIn.withLog(), hdrPq, unknown,
+        wideInputs?.withLog(), filmInputs?.withLog(), bothInputs?.withLog())
+}
+
+/** A timeline occurrence, since two edits of one file can have different grades. */
+data class HlgAffected(val id: Long, val name: String, val start: Double, val reason: HlgLimit)
+
+data class HlgInputs(
+    val sdr: List<se.gendut.klipp.engine.ClipGrade>, val hdrIn: Boolean,
+    val affected: List<HlgAffected> = emptyList(),
+    val logStatus: Int? = null,
+) {
+    val toneMapped = affected.count { it.reason != HlgLimit.BEFORE_DRT }
+    val hdrBeforeDrt = toneMapped < affected.size
+    val eightBit = affected.any { it.reason == HlgLimit.DEPTH }
+
+    fun note(): String? {
+        // A Log print has its own status. Keep warnings for other
+        // grades, including when a native HDR shot is also present.
+        val otherGrades = if (logStatus == null) sdr else sdr.filterNot { g ->
+            val print = g.chain.firstOrNull { !it.isNeutral && it.film?.effectsOnly == false }?.film
+            !g.hlgReady && print != null && print.input != se.gendut.klipp.engine.OpenDrt.Input.REC709.key
+        }
+        val filmNote = hlgSdrNote(otherGrades, hdrIn || logStatus == R.string.hlg_log_active)
+            .takeUnless { logStatus != null && otherGrades.none { g -> g.chain.any { !it.isNeutral } } }
+        val notes = listOfNotNull(filmNote, hlgToneMappedNote(this),
+            if (hdrBeforeDrt) Str.t(R.string.app_hlg_hdr_before_drt) else null)
+            .joinToString(" ") { if (it.endsWith(".")) it else "$it." }.ifBlank { null }
+        return listOfNotNull(logStatus?.let { Str.t(it) }, notes).joinToString("\n").ifBlank { null }
+    }
+}
+
+/**
+ * Blocking (probes, cached). What the HLG export makes of the enabled video clips on seen tracks – by the same rule the
+ * render goes by (HlgRoute: an HDR clip ungraded goes in as its signal, graded on SDR values made from it and back where
+ * the chain keeps what is above SDR white, otherwise tone mapped to SDR before its grade). See hlgSdrNote, hlgToneMappedNote.
+ */
+fun hlgInputs(context: android.content.Context, s: se.gendut.klipp.engine.Snapshot, grades: Map<Long, se.gendut.klipp.engine.ClipGrade>, uriOf: (Long) -> android.net.Uri?, wideGrade: Boolean = false, wideFilm: Boolean = false): HlgInputs {
+    val clips = s.sequence?.seenVideo().orEmpty().flatMap { it.clips }.filter { it.enabled }
+    val hdr = HashMap<android.net.Uri, Boolean>()
+    // (the same answer the render and the receipt use: Perf.isHdr – see there)
+    fun isHdr(item: Long) = uriOf(item)?.let { u -> hdr.getOrPut(u) { runCatching { se.gendut.klipp.engine.Perf.isHdr(context, u) == true }.getOrDefault(false) } } == true
+    val float = androidx.media3.effect.KlippPrecision.highPrecision
+    var hdrIn = false
+    val affected = mutableListOf<HlgAffected>()
+    val sdr = clips.mapNotNull { c ->
+        val g = grades[c.id]
+        val route = se.gendut.klipp.engine.HlgRoute.of(g, float, wideGrade, wideFilm)
+        val hdrClip = c.text == null && isHdr(c.item)
+        if (hdrClip && !route.keepsHdr) {
+            val reason = when {
+                route == se.gendut.klipp.engine.HlgRoute.OWN -> HlgLimit.BEFORE_DRT
+                !float -> HlgLimit.DEPTH
+                else -> checkNotNull(se.gendut.klipp.engine.HlgRoute.firstLimit(checkNotNull(g), wideGrade, wideFilm))
+            }
+            affected += HlgAffected(c.id, c.name, c.start, reason)
+        }
+        val asHdr = hdrClip && route.keepsHdr
+        if (asHdr) hdrIn = true
+        if (asHdr) null else g
+    }
+    return HlgInputs(sdr, hdrIn, affected.sortedBy { it.start })
+}
+
+/**
+ * The HLG note's part for HDR clips tone mapped to SDR before their grade (null: none) – planned, said before the export
+ * as the receipt says it after: the file is still HLG.
+ */
+fun hlgToneMappedNote(n: HlgInputs): String? {
+    if (n.toneMapped <= 0) return null
+    val why = Str.t(if (n.eightBit) R.string.app_hlg_tm_8bit else R.string.app_hlg_tm_nodes)
+    return Str.p(R.plurals.app_hlg_tone_mapped, n.toneMapped, n.toneMapped, why)
+}
+
 fun gradesInUse(s: se.gendut.klipp.engine.Snapshot, grades: Map<Long, se.gendut.klipp.engine.ClipGrade>): List<se.gendut.klipp.engine.ClipGrade> =
-    s.sequence?.video.orEmpty().flatMap { it.clips }.filter { it.enabled }.mapNotNull { grades[it.id] }
+    s.sequence?.seenVideo().orEmpty().flatMap { it.clips }.filter { it.enabled }.mapNotNull { grades[it.id] }
 
 /**
  * HLG can be made: the phone has an HDR encoder and the timeline has no look (it would work on the HLG code values).
- * Clips whose grade ends in OpenDRT ([ClipGrade.hlgReady]) are rendered in HLG by it; everything else – ungraded clips,
- * a film or a LUT last, titles and captions – is converted from SDR (BT.2408, white at 75 %).
+ * OpenDRT can render HLG directly. HlgRoute handles HDR video, SdrHlg.Video expands SDR video,
+ * and titles and captions use BT.2408 reference white.
  */
 fun hlgReadyOf(grades: Collection<se.gendut.klipp.engine.ClipGrade>, look: se.gendut.klipp.engine.Look): Boolean =
     hlgWhyNot(grades, look) == null
@@ -1898,19 +2447,25 @@ fun hlgReadyOf(grades: Collection<se.gendut.klipp.engine.ClipGrade>, look: se.ge
 /** Why HLG can't be made (null = it can) – shown under the export's color choices. */
 @Suppress("UNUSED_PARAMETER")
 fun hlgWhyNot(grades: Collection<se.gendut.klipp.engine.ClipGrade>, look: se.gendut.klipp.engine.Look): String? {
-    if (!se.gendut.klipp.engine.EncoderCaps.hdrSupported) return Str.t(R.string.app_hlg_no_encoder)
+    if (!se.gendut.klipp.engine.EncoderCaps.hlgSupported) return Str.t(R.string.app_hlg_no_encoder)
     if (!look.isNeutral) return Str.t(R.string.app_hlg_look)
     return null
 }
 
 /**
  * What an HLG export makes of the grades (null = every graded clip is rendered in HLG by its OpenDRT): no clip ends in
- * OpenDRT (all of it is SDR in an HLG file), or how many graded clips are converted from SDR and why, for one of them.
+ * OpenDRT and no HDR clip goes in as HDR (all of it is SDR in an HLG file), or how many graded clips are converted from
+ * SDR and why, for one of them. [grades]: those of the clips that don't go in as HDR (see hlgInputs); [hdrIn]: some
+ * HDR clip goes in as HDR without OpenDRT – ungraded, or graded on SDR values made from its signal and back.
  */
-fun hlgSdrNote(grades: Collection<se.gendut.klipp.engine.ClipGrade>): String? {
+fun hlgSdrNote(grades: Collection<se.gendut.klipp.engine.ClipGrade>, hdrIn: Boolean = false): String? {
     val graded = grades.filter { g -> g.chain.any { !it.isNeutral } }
-    if (graded.none { it.hlgReady }) return Str.t(R.string.app_hlg_none_graded)
     val bad = graded.filter { !it.hlgReady }
+    if (bad.isNotEmpty() && bad.all { g ->
+            g.chain.any { !it.isNeutral && it.film?.effectsOnly == false &&
+                (!hdrIn || it.film.input == se.gendut.klipp.engine.OpenDrt.Input.REC709.key) }
+        }) return Str.t(R.string.app_hlg_film_print)
+    if (graded.none { it.hlgReady } && !hdrIn) return Str.t(R.string.app_hlg_none_graded)
     if (bad.isEmpty()) return null
     val g = bad.first()
     val last = g.chain.last { !it.isNeutral }
@@ -1988,6 +2543,7 @@ private fun FullViewer(
     grade: ColorGrade,
     title: TitleState,
     gs: GradeState? = null,
+    cover: SurfaceCover? = null,
     onExit: () -> Unit,
 ) {
     androidx.activity.compose.BackHandler { onExit() }
@@ -1997,11 +2553,23 @@ private fun FullViewer(
     LaunchedEffect(overlay) { delay(2200); overlay = 0 }
     val overlayA by animateFloatAsState(if (overlay > 0) 1f else 0f, spring(1f, 300f), label = "ov")
     val isSource = sourceMedia != null && source != null
+    androidx.compose.runtime.DisposableEffect(source, isSource) {
+        val player = if (isSource) source.player else null
+        val listener = object : androidx.media3.common.Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == androidx.media3.common.Player.STATE_ENDED) srcPlaying = false
+            }
+            // (paused by itself: headphones pulled out, a call, the app in the background)
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) { if (!playWhenReady) srcPlaying = false }
+        }
+        player?.addListener(listener)
+        onDispose { player?.removeListener(listener); player?.pause() }
+    }
     val playing = if (isSource) srcPlaying else state.playing
     val q = controller?.snapshot?.sequence
     val aspect = when {
-        isSource && sourceMedia.width > 0 -> sourceMedia.width.toFloat() / sourceMedia.height
-        q != null && q.width > 0 -> q.width.toFloat() / q.height
+        isSource -> sourceAspect(sourceMedia.width, sourceMedia.height)
+        q != null -> sourceAspect(q.width, q.height)
         else -> 16f / 9f
     }
     val view = androidx.compose.ui.platform.LocalView.current
@@ -2036,7 +2604,10 @@ private fun FullViewer(
                         haptics.confirm()
                         if (isSource) {
                             srcPlaying = !srcPlaying
-                            if (srcPlaying) source.player.play() else source.player.pause()
+                            if (srcPlaying) {
+                                if (source.player.playbackState == androidx.media3.common.Player.STATE_ENDED) source.player.seekTo(0)
+                                source.player.play()
+                            } else source.player.pause()
                         } else {
                             if (!state.playing && state.playhead >= state.projectEnd - 0.05f) state.playhead = 0f
                             state.playing = !state.playing
@@ -2054,13 +2625,14 @@ private fun FullViewer(
                 isSource -> FitPlayerSurface(source.player, Modifier.fillMaxSize())
                 controller != null && playback != null -> {
                     val lookPath = rememberLookPath(controller, playback, state, gs)
-                    ProgramStack(controller, playback, state, gs, usesBlendModes() || lookPath == se.gendut.klipp.engine.LookPath.SCREEN, lookPath)
-                    LaunchedEffect(Unit) { playback.onSurfaceAttached(state.playhead.toDouble()) }
+                    androidx.compose.runtime.SideEffect { cover?.fixedTexture = lookPath == se.gendut.klipp.engine.LookPath.SCREEN }
+                    ProgramStack(controller, playback, state, gs, (cover?.nextBlend ?: blendTexture(playback.planGrades, playback.planApart)) || lookPath == se.gendut.klipp.engine.LookPath.SCREEN, lookPath, cover = cover, previewLook = lookOf(grade), fullscreen = true)
+                    LaunchedEffect(Unit) { playback.onSurfaceAttached(state.monitorTime()) }
                 }
                 else -> Monitor(state, grade, title, Modifier.fillMaxSize())
             }
         }
-        if (overlayA > 0.01f) {
+        if (overlayA > 0.01f && cover?.taking != true) {
             Box(
                 Modifier.size(88.dp).graphicsLayer { alpha = overlayA; scaleX = 0.8f + 0.2f * overlayA; scaleY = 0.8f + 0.2f * overlayA }
                     .clip(RoundedCornerShape(44.dp)).background(Color(0x99000000)),
@@ -2094,7 +2666,11 @@ private fun controllerProjects(c: se.gendut.klipp.engine.ProjectController) = ob
     override fun rename(id: String, name: String) { c.renameProject(id, name) }
     override fun duplicate(id: String) { c.duplicateProject(id) }
     override fun delete(id: String) { c.deleteProject(id) }
+    override suspend fun cacheUse(id: String) = c.projectCacheUse(id)
+    override fun clearCaches(id: String) { c.clearProjectCaches(id) }
     override fun export(id: String, withMedia: Boolean, to: android.net.Uri) { c.exportProject(id, withMedia, to) }
+    override val packageFailure: PackageFailure? get() = c.packageFailure
+    override fun dismissPackageFailure() { c.packageFailure = null }
     override fun import(from: android.net.Uri) { c.importProject(from) }
     override val progress: Float? get() = c.packProgress
     override val progressWhat: String? get() = c.packWhat

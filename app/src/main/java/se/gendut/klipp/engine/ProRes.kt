@@ -36,6 +36,10 @@ import java.util.concurrent.Executors
  * it ([await]). Intermediates live in files/prores, keyed by the source's address and size and [VERSION] and kept with
  * a mark of the source file itself ([ProResPlan.mark]), reused across
  * projects, and are deleted when no project uses their source any more ([sweep]).
+ *
+ * APV goes the same way on a phone without an APV decoder (the Galaxy S22 Ultra), but only once the user allows it
+ * ([apvAsk] → [acceptApv]; FFmpeg's APV decoder in the same library) – until then the clip has nothing to play and the
+ * export refuses at its start.
  */
 object ProRes {
     /**
@@ -103,12 +107,108 @@ object ProRes {
     /** The index has been read ([init]). */
     @Volatile private var loaded = false
 
+    // ------------------------------------------------------------------ APV on a phone without an APV decoder
+
+    /**
+     * APV sources this phone can't decode ([ProResPlan.apvNeedsCopy]): address → true. Until the user allows a copy
+     * ([acceptApv]) they have no file to play (a gap, like a missing file – the player isn't given a file it can't decode,
+     * and the export refuses at its start instead of failing late, the S22 Ultra's H.264 export at 88 %).
+     */
+    private val apv = ConcurrentHashMap<String, Boolean>()
+    /** APV sources the user allowed a playable copy of (kept across runs, [APV_PREFS]). */
+    private val apvAccepted = ConcurrentHashMap.newKeySet<String>()
+    /** APV sources the user skipped in this run: not asked again until the export needs them. */
+    private val apvSkipped = ConcurrentHashMap.newKeySet<String>()
+    /** APV sources to ask about (address → name): the app shows one question for all of them ([acceptApv] / [skipApv]). */
+    val apvAsk = mutableStateMapOf<String, String>()
+    private const val APV_PREFS = "prores_apv"
+    @Volatile private var apvLoaded = false
+
+    /** Tests: whether the phone decodes APV (null = ask the phone). */
+    @Volatile internal var apvDecoderForTest: Boolean? = null
+
+    /**
+     * Whether the phone has an APV decoder (video/apv). `adb shell setprop debug.klipp.apv_soft 1` (read once per run)
+     * makes a phone that has one act as if it hadn't – to try the fallback on the OnePlus or the vivo.
+     */
+    private val apvDecoder: Boolean by lazy {
+        val forced = runCatching {
+            Class.forName("android.os.SystemProperties").getMethod("get", String::class.java, String::class.java)
+                .invoke(null, "debug.klipp.apv_soft", "") as String
+        }.getOrDefault("") == "1"
+        if (forced) false else runCatching {
+            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { i -> !i.isEncoder && i.supportedTypes.any { it.equals("video/apv", ignoreCase = true) } }
+        }.getOrDefault(true)
+    }
+
+    fun phoneDecodesApv(): Boolean = apvDecoderForTest ?: apvDecoder
+
+    /** An APV source converted (or to be) the ProRes way – for its messages and card label. */
+    fun isApvSource(uri: Uri): Boolean = apv[uri.toString()] == true
+
+    private fun loadApv(c: Context) {
+        if (apvLoaded) return
+        apvLoaded = true
+        runCatching { c.getSharedPreferences(APV_PREFS, Context.MODE_PRIVATE).getStringSet("accepted", null)?.let { apvAccepted += it } }
+    }
+
+    private fun saveApv(c: Context) = runCatching {
+        c.getSharedPreferences(APV_PREFS, Context.MODE_PRIVATE).edit().putStringSet("accepted", HashSet(apvAccepted)).apply()
+    }
+
+    /** The user allowed playable copies of [uris] (APV sources): they are made like ProRes intermediates; the originals stay as they are. */
+    fun acceptApv(context: Context, uris: Collection<String>) {
+        val c = context.applicationContext
+        loadApv(c)
+        for (k in uris) {
+            apvAccepted += k
+            apvSkipped -= k
+            apvAsk.remove(k)
+            failures.remove(k)
+            if (apv[k] == true) known[k] = true
+        }
+        saveApv(c)
+        se.gendut.klipp.CrashReport.note("apv: copies allowed for ${uris.size} file(s)")
+        revision++
+        // (the refresh queues them – [ensure])
+        onChange?.invoke()
+    }
+
+    /** The user skipped [uris]: they stay in the project without a file to play; the export asks again. */
+    fun skipApv(uris: Collection<String>) {
+        for (k in uris) { apvSkipped += k; apvAsk.remove(k) }
+        se.gendut.klipp.CrashReport.note("apv: copies skipped for ${uris.size} file(s)")
+    }
+
+    /**
+     * Of [uris], the APV sources that have neither a copy nor the user's leave to make one (the export can't read them) – or
+     * whose copy failed (a full phone, a lost permission): asked again, so it can be tried again once that is put right.
+     */
+    fun apvUndecided(uris: Collection<Uri>): List<Uri> = uris.filter { u -> u.toString().let { k ->
+        apv[k] == true && !ready.containsKey(k) && (k !in apvAccepted || failures.containsKey(k)) } }
+
+    /** Asks again about [uris] (the export needs them), named [names]. */
+    fun askApv(uris: Collection<Uri>, names: (Uri) -> String) {
+        for (u in uris) { val k = u.toString(); apvSkipped -= k; apvAsk[k] = names(u) }
+    }
+
+    /** Puts [k] on the question (from a probe thread: the state changes on the main thread). */
+    private fun queueAsk(k: String, name: String) {
+        if (k in apvSkipped || k in apvAccepted) return
+        main.post { if (k !in apvSkipped && k !in apvAccepted && apv[k] == true && !ready.containsKey(k)) apvAsk[k] = name }
+    }
+
+    /** [uri] was linked anew: the next [probe] looks into the file, whatever was found at that address before. */
+    fun lookAgain(uri: Uri) { seen -= uri.toString() }
+
     private fun dir(c: Context) = File(c.filesDir, "prores").apply { mkdirs() }
     private fun index(c: Context) = File(dir(c), "index.json")
 
     /** [uri]'s content changed ([SourceIds], F08): its intermediate is the old file's – gone; it is converted again. */
     fun sourceChanged(c: Context, uri: Uri) {
         val k = uri.toString()
+        // (what kind of file it is, is looked at again too: an ordinary video replaced by an APV one was let through to the export)
+        seen -= k; known.remove(k)
         val e = ready.remove(k) ?: return
         e.file.delete()
         save(c.applicationContext)
@@ -134,6 +234,9 @@ object ProRes {
                     known[k] = true
                 }
             }
+            // a finished file the index doesn't know (the phone was full when it was to be written): nothing would ever find it
+            val kept = ready.values.mapTo(HashSet()) { it.file.name }
+            dir(c).listFiles { f -> f.name.endsWith(".mov") && f.name !in kept }?.forEach { it.delete() }
         }
         // leftovers of conversions that were under way when the app ended
         dir(c).listFiles { f -> f.name.endsWith(".tmp.mov") }?.forEach { it.delete() }
@@ -145,8 +248,8 @@ object ProRes {
             ready.forEach { (k, e) -> items.put(k, JSONObject().put("f", e.file.name).put("key", e.key).put("note", e.note).put("audio", slotsJson(e.audio)).put("mark", e.mark)) }
             val tmp = File(dir(c), "index.json.tmp")
             tmp.writeText(JSONObject().put("version", VERSION).put("items", items).toString())
-            tmp.renameTo(index(c))
-        }
+            if (!tmp.renameTo(index(c))) error("not renamed")
+        }.onFailure { se.gendut.klipp.CrashReport.note("prores: the index couldn't be saved: ${it.message}") }
     }
 
     // ------------------------------------------------------------------ what plays
@@ -158,7 +261,8 @@ object ProRes {
     fun playable(uri: Uri): Uri? {
         val k = uri.toString()
         ready[k]?.let { return Uri.fromFile(it.file) }
-        return if (known[k] == true) null else uri
+        // (an APV source the phone can't decode: nothing to play until its copy is made)
+        return if (known[k] == true || apv[k] == true) null else uri
     }
 
     /**
@@ -188,6 +292,8 @@ object ProRes {
 
     fun statusOf(uri: Uri): Status? {
         val k = uri.toString()
+        // an APV source without the user's leave for a copy: shown as not playable
+        if (known[k] != true && apv[k] == true && !ready.containsKey(k)) return Status.Failed(Str.t(R.string.apv_not_copied))
         if (known[k] != true) return null
         failures[k]?.let { return Status.Failed(it) }
         progress[k]?.let { return if (it < 0) Status.Queued else Status.Working(it) }
@@ -207,24 +313,46 @@ object ProRes {
         sizes[k] = pfd.statSize
         // (the stream owns the descriptor and closes it once – a FileInputStream on pfd.fileDescriptor would close it twice)
         var mark = ""
+        var tail: ByteArray? = null
         val r = android.os.ParcelFileDescriptor.AutoCloseInputStream(pfd).use { ins ->
             runCatching { QtBoxes.of(ins.channel) }.getOrNull().also { r ->
-                // (a ProRes file's own mark too, from the same open file – three short reads)
-                if (r != null && r.video.any { ProResPlan.isProRes(it) }) mark = markOf(ins.channel)
+                // (a ProRes file's own mark too, from the same open file – three short reads; an APV file the phone can't decode the same)
+                if (r != null && (r.video.any { ProResPlan.isProRes(it) } || ProResPlan.apvNeedsCopy(r.video, phoneDecodesApv()))) mark = markOf(ins.channel)
+                // (and the file's last bytes: an Insta360 camera names its colour profile there)
+                tail = tailOf(ins.channel)
             }
         }
-        // Klipp Lab: else an Insta360 trailer at the file's end (I-Log)
-        CameraLog.remember(uri, r?.let { CameraLog.detect(it.texts, it.meta) } ?: tail(context, uri)?.let { CameraLog.insta(it) }
-            ?: r?.let { CameraLog.motionCam(RawKind.displayName(context, uri), it.meta) })
-        val pro = r != null && r.video.any { ProResPlan.isProRes(it) }
+        // the log the camera names: in the file's metadata, an Insta360's trailer, a MotionCam export's name, a GoPro's
+        // settings box; a Xiaomi log clip names none – it takes the curve picked in the settings ([CameraLog.of])
+        val log = r?.let { CameraLog.detect(it.texts, it.meta) } ?: tail?.let { runCatching { CameraLog.insta(it) }.getOrNull() }
+            ?: r?.let { CameraLog.motionCam(RawKind.displayName(context, uri), it.meta) }
+        val extra = if (log == null && r != null && r.video.isNotEmpty()) VideoHdr.extra(context, uri) else null
+        CameraLog.remember(uri, log ?: extra?.gopro)
+        if (log == null && extra?.gopro == null && extra?.xiaomiLog == true) CameraLog.rememberXiaomi(uri)
+        // APV on a phone without its decoder: converted like ProRes once the user allows it (an intermediate already made
+        // counts as allowed); until then asked about, and nothing plays
+        loadApv(context.applicationContext)
+        val apvCopy = r != null && ProResPlan.apvNeedsCopy(r.video, phoneDecodesApv())
+        if (apvCopy) {
+            apv[k] = true
+            if (ready.containsKey(k) && apvAccepted.add(k)) saveApv(context.applicationContext)
+        } else apv.remove(k)
+        val pro = r != null && (r.video.any { ProResPlan.isProRes(it) } || (apvCopy && k in apvAccepted))
+        if (apvCopy && !pro) {
+            se.gendut.klipp.CrashReport.note("apv: ${uri.lastPathSegment} – no APV decoder on this phone, a playable copy is asked for")
+            queueAsk(k, names[k] ?: RawKind.displayName(context, uri))
+        }
         known[k] = pro
         seen += k
         if (pro) marks[k] = mark else marks.remove(k)
         // a file replaced at the same address (another size, another file of the same size, or no longer ProRes): its old
         // intermediate goes, and a ProRes file is converted anew
+        // (the key as [run] makes it, with the source's generation – compared without it, every intermediate was thrown away
+        // and made again at each start; an older one's has none)
+        SourceIds.ensureLoaded(context.applicationContext)
         val size = sizes[k]
         ready[k]?.let { e ->
-            val other = (size != null && size > 0 && e.key != ProResPlan.key(k, size, VERSION)) || (e.mark.isNotEmpty() && mark.isNotEmpty() && e.mark != mark)
+            val other = (size != null && size > 0 && e.key != keyOf(uri, size) && e.key != ProResPlan.key(k, size, VERSION)) || (e.mark.isNotEmpty() && mark.isNotEmpty() && e.mark != mark)
             if (!pro || other) { ready.remove(k); e.file.delete(); save(context.applicationContext) }
             // an intermediate from before marks were kept: the file it is found with now is taken as its source
             else if (e.mark.isEmpty() && mark.isNotEmpty()) { ready[k] = Entry(e.file, e.key, e.note, e.audio, mark); save(context.applicationContext) }
@@ -236,20 +364,16 @@ object ProRes {
         return pro
     }
 
-    /** Klipp Lab: the last bytes of a file ([CameraLog.INSTA_TAIL]), null when it can't be read. */
-    private fun tail(context: Context, uri: Uri): ByteArray? = runCatching {
-        context.contentResolver.openFileDescriptor(uri, "r")?.let { pfd ->
-            android.os.ParcelFileDescriptor.AutoCloseInputStream(pfd).use { ins ->
-                val ch = ins.channel
-                val size = ch.size()
-                val n = minOf(size, CameraLog.INSTA_TAIL.toLong()).toInt()
-                val buf = java.nio.ByteBuffer.allocate(n)
-                ch.position(size - n)
-                while (buf.hasRemaining() && ch.read(buf) >= 0) Unit
-                buf.array().copyOf(buf.position())
-            }
-        }
+    /** The last bytes of an open file ([CameraLog.INSTA_TAIL]); null when it can't be read by position. */
+    private fun tailOf(ch: java.nio.channels.FileChannel): ByteArray? = runCatching {
+        val size = ch.size()
+        val n = minOf(size, CameraLog.INSTA_TAIL.toLong()).toInt()
+        val buf = java.nio.ByteBuffer.allocate(n)
+        ch.position(size - n)
+        while (buf.hasRemaining() && ch.read(buf) >= 0) Unit
+        buf.array().copyOf(buf.position())
     }.getOrNull()
+
     /** [ProResPlan.mark] of an open file; empty when it can't be read by position. */
     private fun markOf(ch: java.nio.channels.FileChannel): String = runCatching {
         ProResPlan.mark(ch.size()) { pos, len ->
@@ -324,7 +448,7 @@ object ProRes {
             for (u in todo) {
                 val k = u.toString()
                 if (ready.containsKey(k)) continue
-                failures[k]?.let { error(Str.t(R.string.prores_export_failed, names[k] ?: u.lastPathSegment.orEmpty(), it)) }
+                failures[k]?.let { error(Str.t(if (apv[k] == true) R.string.apv_export_failed else R.string.prores_export_failed, names[k] ?: u.lastPathSegment.orEmpty(), it)) }
                 waiting = true
                 if (!progress.containsKey(k)) {
                     withContext(Dispatchers.Main) { progress[k] = -1 }
@@ -376,22 +500,28 @@ object ProRes {
 
     // ------------------------------------------------------------------ the conversion (worker thread)
 
+    /** An intermediate's key: the source's address, size and generation. */
+    internal fun keyOf(uri: Uri, size: Long, gen: Int = SourceIds.gen(uri)) = ProResPlan.key("$uri|g$gen", size, VERSION)
+
     private fun run(c: Context, uri: Uri) {
         val k = uri.toString()
         if (k in cancelled || ready.containsKey(k)) { main.post { progress.remove(k) }; return }
         val name = names[k] ?: uri.lastPathSegment.orEmpty()
         // (with the source's generation, F08: a conversion of an older file is never kept for the new one)
         val gen = SourceIds.gen(uri)
-        val key = ProResPlan.key(k + "|g$gen", sizes[k] ?: -1L, VERSION)
+        val key = keyOf(uri, sizes[k] ?: -1L, gen)
         val out = File(dir(c), "$key.mov")
         val tmp = File(dir(c), "$key.tmp.mov")
-        main.post { if (progress.containsKey(k)) progress[k] = 0; onMessage?.invoke(Str.t(R.string.prores_converting, name)) }
+        val isApv = apv[k] == true
+        main.post { if (progress.containsKey(k)) progress[k] = 0; onMessage?.invoke(Str.t(if (isApv) R.string.apv_converting else R.string.prores_converting, name)) }
         se.gendut.klipp.CrashReport.note("prores: converting ${uri.lastPathSegment}")
         val t0 = android.os.SystemClock.elapsedRealtime()
         try {
             // (the mark of the file as the conversion finds it, not as the probe did some time ago)
             val mark = markOf(c, uri).ifEmpty { marks[k].orEmpty() }
             val (note, slots) = Transcode(c, uri, tmp, { p -> main.post { if (progress.containsKey(k)) progress[k] = p } }, { k in cancelled }).run()
+            // (removed from the project while the last of it was written)
+            if (k in cancelled) throw Cancelled()
             if (!tmp.renameTo(out)) error("the intermediate file couldn't be saved")
             if (SourceIds.gen(uri) != gen) { out.delete(); error("the file changed while it was converted") }
             ready[k] = Entry(out, key, note, slots, mark)
@@ -418,13 +548,21 @@ object ProRes {
                 progress.remove(k)
                 failures[k] = m
                 revision++
-                onMessage?.invoke(Str.t(R.string.prores_failed, name, m))
+                onMessage?.invoke(Str.t(if (isApv) R.string.apv_failed else R.string.prores_failed, name, m))
                 onChange?.invoke()
             }
         }
     }
 
     private class Cancelled : Exception("called off")
+
+    /** The encoder took the format and then gave nothing. */
+    internal class EncoderStopped(message: String) : IllegalStateException(message)
+
+    /** Whether [e] is the encoder's own failure – another encoder may do it – and not the file's, the disk's or a stop. */
+    internal fun encoderFailed(e: Throwable): Boolean = e is EncoderStopped || e is MediaCodec.CodecException ||
+        // (a codec that went into its error state answers every call so)
+        (e is IllegalStateException && e.stackTrace.firstOrNull()?.className == "android.media.MediaCodec")
 
     /** The HEVC encoder chosen for a source: its name, the size, and 10-bit (P010) or 8-bit input. */
     private data class EncoderPick(val name: String, val size: ProResPlan.Size, val tenBit: Boolean, val maxBitrate: Int?, val vbr: Boolean)
@@ -454,9 +592,35 @@ object ProRes {
         return out
     }
 
+    private fun profileOf(tenBit: Boolean) = if (tenBit) MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 else MediaCodecInfo.CodecProfileLevel.HEVCProfileMain
+
     /** One conversion: FFmpeg decodes, the encoder encodes, FFmpeg muxes. Returns a note for the trace (encoder, size). */
     private class Transcode(val c: Context, val uri: Uri, val out: File, val onProgress: (Int) -> Unit, val cancelled: () -> Boolean) {
+        /**
+         * The encoders in turn ([pickEncoders]), the next when one fails – at its first pictures or in the middle, not only
+         * when it refuses the format: the OnePlus 7 Pro's 10-bit encoder took the format of a 1080p file and then stopped
+         * with an error, and the file could not be used though the phone's 8-bit encoder makes it.
+         */
         fun run(): Pair<String, List<ProResPlan.Slot?>> {
+            var from = 0
+            while (true) {
+                var used = -1
+                try { return attempt(from) { used = it } }
+                catch (e: Exception) {
+                    if (e is Cancelled || used < 0 || cancelled() || !encoderFailed(e) || used + 1 >= picks) throw e
+                    se.gendut.klipp.CrashReport.note("prores: the encoder failed (${causesOf(e)}) – the next one")
+                    runCatching { out.delete() }
+                    onProgress(0)
+                    from = used + 1
+                }
+            }
+        }
+
+        /** How many encoders there were to pick from in the last [attempt]. */
+        private var picks = 0
+
+        /** One go with the first encoder from number [from] on that configures; [using] is told which. */
+        private fun attempt(from: Int, using: (Int) -> Unit): Pair<String, List<ProResPlan.Slot?>> {
             ProResNative.loadError?.let { throw IllegalStateException(Str.t(R.string.prores_no_decoder), it) }
             val pfd = c.contentResolver.openFileDescriptor(uri, "r") ?: error("the file can't be opened")
             var h = 0L
@@ -466,7 +630,10 @@ object ProRes {
                 h = ProResNative.open(pfd.fd)
                 val info = JSONObject(ProResNative.info(h))
                 val v = info.optJSONObject("video") ?: error("the file has no picture")
-                if (v.optString("codec") != "prores" && v.optString("codec") != "cfhd") error("the picture is ${v.optString("codec")}, not ProRes or CineForm")
+                val vcodec = v.optString("codec")
+                if (vcodec != "prores" && vcodec != "cfhd" && vcodec != "apv") error("the picture is $vcodec, not ProRes, CineForm or APV")
+                // (a library built before tools/ffmpeg/build.sh enabled APV reads the file but has no decoder for it)
+                if (vcodec == "apv" && !v.optBoolean("decodable", false)) error(Str.t(R.string.apv_no_decoder))
                 val w = v.getInt("width")
                 val ht = v.getInt("height")
                 val fps = ProResPlan.fps(v.optInt("fpsNum"), v.optInt("fpsDen"))
@@ -478,11 +645,12 @@ object ProRes {
                 val plan = ProResPlan.audioPlan(tracks)
                 // the encoder: the first that configures (a 10-bit one first)
                 val picks = pickEncoders(w, ht)
+                this.picks = picks.size
                 if (picks.isEmpty()) error(Str.t(R.string.prores_no_encoder, w, ht))
                 var pick: EncoderPick? = null
                 var lastErr: Throwable? = null
-                for (p in picks) {
-                    val mc = runCatching { MediaCodec.createByCodecName(p.name) }.getOrNull() ?: continue
+                for ((n, p) in picks.withIndex()) {
+                    if (n < from) continue
                     val f = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, p.size.width, p.size.height).apply {
                         setInteger(MediaFormat.KEY_COLOR_FORMAT, if (p.tenBit) COLOR_FORMAT_P010 else MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
                         setInteger(MediaFormat.KEY_BIT_RATE, ProResPlan.bitrate(p.size.width, p.size.height, fps, p.maxBitrate))
@@ -490,7 +658,7 @@ object ProRes {
                         setFloat(MediaFormat.KEY_FRAME_RATE, (if (fps > 0) fps else 30.0).toFloat())
                         // a keyframe every second: seeking in the intermediate decodes at most a second
                         setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-                        setInteger(MediaFormat.KEY_PROFILE, if (p.tenBit) MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 else MediaCodecInfo.CodecProfileLevel.HEVCProfileMain)
+                        setInteger(MediaFormat.KEY_PROFILE, profileOf(p.tenBit))
                         setInteger(MediaFormat.KEY_COLOR_STANDARD, colors.standard)
                         setInteger(MediaFormat.KEY_COLOR_TRANSFER, colors.transfer)
                         setInteger(MediaFormat.KEY_COLOR_RANGE, colors.range)
@@ -498,9 +666,10 @@ object ProRes {
                         setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
                         setInteger(MediaFormat.KEY_PRIORITY, 1)
                     }
+                    val mc = runCatching { MediaCodec.createByCodecName(p.name) }.getOrNull() ?: continue
                     try {
-                        mc.configure(f, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                        codec = mc; pick = p
+                        mc.configure(EncoderLevel.add(f, mc), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                        codec = mc; pick = p; using(n)
                         break
                     } catch (e: Throwable) {
                         lastErr = e
@@ -578,7 +747,7 @@ object ProRes {
                 while (true) {
                     val o = enc.dequeueOutputBuffer(info, if (inputDone) 10_000 else 0)
                     if (o == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                        if (android.os.SystemClock.elapsedRealtime() - lastOut > 30_000) error("the encoder stopped giving pictures")
+                        if (android.os.SystemClock.elapsedRealtime() - lastOut > 30_000) throw EncoderStopped("the encoder stopped giving pictures")
                         break
                     }
                     if (o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
@@ -604,7 +773,7 @@ object ProRes {
                                 muxing = true
                             }
                         } else {
-                            if (!muxing) error("the encoder gave no parameter sets")
+                            if (!muxing) throw EncoderStopped("the encoder gave no parameter sets")
                             ProResNative.writeVideo(h, buf, info.offset, info.size, info.presentationTimeUs, info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0)
                         }
                     }
@@ -621,5 +790,18 @@ object ProRes {
         if (file != null) ready[uri.toString()] = Entry(file, "test", "", audio)
     }
 
-    internal fun clearForTest() { ready.clear(); known.clear(); seen.clear(); sizes.clear(); marks.clear(); progress.clear(); failures.clear(); loaded = false }
+    /** Tests: [uri] as an APV source this phone can't decode, [accepted] or not. */
+    internal fun putApvForTest(uri: Uri, accepted: Boolean) {
+        val k = uri.toString()
+        apv[k] = true
+        known[k] = accepted
+        seen += k
+        apvLoaded = true
+        if (accepted) apvAccepted += k else apvAccepted -= k
+    }
+
+    internal fun clearForTest() {
+        ready.clear(); known.clear(); seen.clear(); sizes.clear(); marks.clear(); progress.clear(); failures.clear(); loaded = false
+        apv.clear(); apvAccepted.clear(); apvSkipped.clear(); apvAsk.clear(); apvDecoderForTest = null; apvLoaded = false
+    }
 }

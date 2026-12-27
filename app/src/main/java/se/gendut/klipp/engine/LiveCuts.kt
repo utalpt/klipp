@@ -36,6 +36,9 @@ import androidx.media3.effect.PassthroughShaderProgram
  * them, and the edit point layer ([se.gendut.klipp.Handoff]) covers those cuts and only those.
  */
 object LiveCuts {
+    /** The player inserts a gap only above this interval. The monitor must agree. */
+    internal const val VIDEO_GAP_EPSILON_S = 0.001
+
     /**
      * On for the player being made: the default (diagnostics: the file diag/prewarm in the app's external files turns it
      * off – Media3's prewarming, for comparison). Compose state: the edit point layer follows it.
@@ -67,6 +70,9 @@ object LiveCuts {
  */
 data class PrerollDrop(val startUs: Long) : GlEffect, androidx.media3.transformer.KlippPreroll {
     override fun klippPrerollStartUs(): Long = startUs
+
+    /** Test builds' prototype (TimeMap, off by default): this item in its run – the renderer's reports name the item by this object. Not part of equals. */
+    @Volatile var timeMap: TimeMap.Item? = null
 
     override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram = Program(startUs)
 

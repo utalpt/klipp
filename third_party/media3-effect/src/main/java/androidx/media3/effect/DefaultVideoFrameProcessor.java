@@ -894,6 +894,11 @@ public final class DefaultVideoFrameProcessor implements VideoFrameProcessor {
       // Flush pending tasks to prevent any operation to be executed on the frames being processed
       // before the flush operation.
       videoFrameProcessingTaskExecutor.flush();
+      // Klipp: a configuration already running on the GL thread may have changed the input (a video
+      // to a still) after the manager was read above. The latch below then waited for ever for the
+      // one no longer in the pipeline.
+      textureManager = inputSwitcher.activeTextureManager();
+      textureManager.dropIncomingRegisteredFrames();
       textureManager.releaseAllRegisteredFrames();
       CountDownLatch latch = new CountDownLatch(1);
       textureManager.setOnFlushCompleteListener(latch::countDown);
@@ -1045,6 +1050,7 @@ public final class DefaultVideoFrameProcessor implements VideoFrameProcessor {
             repeatLastRegisteredFrame,
             experimentalAdjustSurfaceTextureTransformationMatrix,
             experimentalRepeatInputBitmapWithoutResampling);
+    inputSwitcher.setKlippFinalTransfer(outputColorInfo.colorTransfer);
 
     FinalShaderProgramWrapper finalShaderProgramWrapper =
         new FinalShaderProgramWrapper(
@@ -1100,6 +1106,7 @@ public final class DefaultVideoFrameProcessor implements VideoFrameProcessor {
       ColorInfo outputColorInfo,
       FinalShaderProgramWrapper finalShaderProgramWrapper)
       throws VideoFrameProcessingException {
+    finalShaderProgramWrapper.frameOwner = null;
     ImmutableList.Builder<GlShaderProgram> shaderProgramListBuilder = new ImmutableList.Builder<>();
     ImmutableList.Builder<GlMatrixTransformation> matrixTransformationListBuilder =
         new ImmutableList.Builder<>();
@@ -1109,6 +1116,9 @@ public final class DefaultVideoFrameProcessor implements VideoFrameProcessor {
       checkArgument(
           effect instanceof GlEffect, "DefaultVideoFrameProcessor only supports GlEffects");
       GlEffect glEffect = (GlEffect) effect;
+      if (glEffect instanceof KlippPrecision.FrameOwner) {
+        finalShaderProgramWrapper.frameOwner = (KlippPrecision.FrameOwner) glEffect;
+      }
       // The following logic may change the order of the RgbMatrix and GlMatrixTransformation
       // effects. This does not influence the output since RgbMatrix only changes the individual
       // pixels and does not take any location in account, which the GlMatrixTransformation
@@ -1218,8 +1228,25 @@ public final class DefaultVideoFrameProcessor implements VideoFrameProcessor {
         intermediateGlShaderPrograms.clear();
         long klippT1 = System.nanoTime();
 
-        ImmutableList.Builder<Effect> effectsListBuilder =
-            new ImmutableList.Builder<Effect>().addAll(inputStreamInfo.effects);
+        ImmutableList.Builder<Effect> effectsListBuilder = new ImmutableList.Builder<Effect>();
+        // Klipp: the HLG marker – its HLG-signal effect (if any) for HDR input (sampled to HLG), its SDR conversion for SDR input; the
+        // effects that need to know get their HLG-signal version (KlippHlgPass.Aware)
+        boolean klippHlgIn =
+            KlippHlgPass.applies(
+                KlippHlgPass.marked(inputStreamInfo.effects),
+                inputStreamInfo.format.colorInfo,
+                outputColorInfo);
+        for (Effect klippE : inputStreamInfo.effects) {
+          if (klippE instanceof KlippHlgPass) {
+            Effect klippIn =
+                klippHlgIn ? ((KlippHlgPass) klippE).hlgSignal : ((KlippHlgPass) klippE).sdrToHlg;
+            if (klippIn != null) effectsListBuilder.add(klippIn);
+          } else if (klippHlgIn && klippE instanceof KlippHlgPass.Aware) {
+            effectsListBuilder.add(((KlippHlgPass.Aware) klippE).forHlgSignal());
+          } else {
+            effectsListBuilder.add(klippE);
+          }
+        }
         if (debugViewProvider != DebugViewProvider.NONE) {
           effectsListBuilder.add(new DebugViewEffect(debugViewProvider, outputColorInfo));
         }
@@ -1266,6 +1293,7 @@ public final class DefaultVideoFrameProcessor implements VideoFrameProcessor {
         frameCache.onNewInputStream();
       }
 
+      inputSwitcher.setKlippHlgPass(KlippHlgPass.marked(inputStreamInfo.effects));
       inputSwitcher.switchToInput(
           inputStreamInfo.inputType,
           new FrameInfo(inputStreamInfo.format, inputStreamInfo.offsetToAddUs));

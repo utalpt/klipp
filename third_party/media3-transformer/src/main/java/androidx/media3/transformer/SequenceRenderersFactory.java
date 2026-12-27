@@ -289,20 +289,31 @@ import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
   private static final class KlippStream {
     final long offsetToCompositionTimeUs;
     final ImmutableList<Effect> effects;
+    /** Test builds' trace (KlippTimeTrace): the stream's number in its renderer, its period and its item's identity. */
+    long traceSerial;
+    int tracePeriod = C.INDEX_UNSET;
+    int traceItem;
     /** The composition time before which the stream's frames are pre-roll ({@link KlippPreroll}), or C.TIME_UNSET. */
     final long prerollStartUs;
+    /** The item's own KlippPreroll object (the app's key for the item, see KlippFrameTimes), or null. */
+    @Nullable final Object itemKey;
+    /** The stream's period's position in the composition's window (KlippFrameTimes, the trace). */
+    long positionInWindowUs = C.TIME_UNSET;
 
     KlippStream(long offsetToCompositionTimeUs, ImmutableList<Effect> effects) {
       this.offsetToCompositionTimeUs = offsetToCompositionTimeUs;
       this.effects = effects;
       long start = C.TIME_UNSET;
+      @Nullable Object key = null;
       for (int i = 0; i < effects.size(); i++) {
         if (effects.get(i) instanceof KlippPreroll) {
           start = ((KlippPreroll) effects.get(i)).klippPrerollStartUs();
+          key = effects.get(i);
           break;
         }
       }
       this.prerollStartUs = start;
+      this.itemKey = key;
     }
   }
 
@@ -325,10 +336,18 @@ import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
       this.playbackAudioGraphWrapper = playbackAudioGraphWrapper;
     }
 
-    // MediaCodecAudioRenderer methods
+    // Klipp: no audio preroll while video seeks. No buffer is consumed or
+    // discarded. On exit the renderer resumes at the most recent seek.
+    @Override
+    public boolean isReady() {
+      return playbackAudioGraphWrapper.klippScrubbing || super.isReady();
+    }
 
     @Override
     public void render(long positionUs, long elapsedRealtimeUs) throws ExoPlaybackException {
+      if (playbackAudioGraphWrapper.klippScrubbing) {
+        return;
+      }
       super.render(positionUs, elapsedRealtimeUs);
       try {
         while (playbackAudioGraphWrapper.processData()) {}
@@ -357,6 +376,25 @@ import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
      * shorter than the codec's queue) gave a stream the next one's effects and times.
      */
     private final java.util.TreeMap<Long, KlippStream> klippStreams = new java.util.TreeMap<>();
+    /** Klipp (test builds' trace, KlippTimeTrace): this renderer, its streams counted, its position resets counted. */
+    private final int klippTraceId = System.identityHashCode(this);
+    private boolean klippAwaitFirstOutput;
+
+    @Override
+    protected void renderOutputBufferV21(
+        MediaCodecAdapter codec, int index, long presentationTimeUs, long releaseTimeNs) {
+      super.renderOutputBufferV21(codec, index, presentationTimeUs, releaseTimeNs);
+      if (klippAwaitFirstOutput) {
+        klippAwaitFirstOutput = false;
+        androidx.media3.effect.KlippPrecision.CompositeTrace trace =
+            androidx.media3.effect.KlippPrecision.compositeTrace;
+        if (trace != null) {
+          trace.log("decoder first renderer=" + klippTraceId + " pts=" + presentationTimeUs);
+        }
+      }
+    }
+    private long klippTraceSerial;
+    private long klippTraceResets;
 
     public SequenceVideoRenderer(
         Context context,
@@ -374,6 +412,18 @@ import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
               .setMaxDroppedFramesToNotify(MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY)
               .setAssumedMinimumCodecOperatingRate(DEFAULT_FRAME_RATE)
               .setVideoSink(bufferingVideoSink));
+      // Klipp: the one renderer reads the next format while the old decoder still has frames.
+      if (!videoPrewarmingEnabled) {
+        klippEnableWarmCodec(
+            () -> KlippWarmPlayback.enabled,
+            line -> {
+              androidx.media3.effect.KlippPrecision.CompositeTrace trace =
+                  androidx.media3.effect.KlippPrecision.compositeTrace;
+              if (trace != null) {
+                trace.log(line + " renderer=" + klippTraceId);
+              }
+            });
+      }
       this.bufferingVideoSink = bufferingVideoSink;
       this.targetFrameRateHelper = new TargetFrameRateHelper();
       this.pendingEffects = ImmutableList.of();
@@ -405,6 +455,11 @@ import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
     @Override
     protected void onDisabled() {
       super.onDisabled();
+      // Klipp (test builds' prototype, KlippFrameTimes): none of the renderer's frames come any more
+      @Nullable KlippFrameTimes.Sink frameTimes = KlippFrameTimes.sink;
+      if (frameTimes != null) {
+        frameTimes.onReset(klippTraceId);
+      }
       klippStreams.clear();
       klippQueued.clear();
       klippPreroll.clear();
@@ -413,6 +468,7 @@ import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
 
     @Override
     protected void onRelease() {
+      klippCancelWarmCodec();
       super.onRelease();
       // Klipp: the frame processing sink belongs to the composition player (one video graph for every sequence player, kept
       // for the next composition and released by CompositionPlayerInternal): never release it from here. With prewarming
@@ -428,10 +484,37 @@ import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
     protected void onPositionReset(
         long positionUs, boolean joining, boolean sampleStreamIsResetToKeyFrame)
         throws ExoPlaybackException {
+      androidx.media3.effect.KlippPrecision.CompositeTrace trace =
+          androidx.media3.effect.KlippPrecision.compositeTrace;
+      if (trace != null) {
+        trace.log("decoder reset begin renderer=" + klippTraceId + " position=" + positionUs);
+      }
       super.onPositionReset(positionUs, joining, sampleStreamIsResetToKeyFrame);
+      klippAwaitFirstOutput = trace != null;
+      if (trace != null) {
+        trace.log("decoder reset end renderer=" + klippTraceId);
+      }
       targetFrameRateHelper.onPositionReset();
       klippQueued.clear();
       klippPreroll.clear();
+      // Klipp (test builds): a seek or flush, counted, so frames before and after it can be told apart
+      klippTraceResets++;
+      // Klipp (test builds' prototype, KlippFrameTimes): the frames reported before the reset are gone
+      @Nullable KlippFrameTimes.Sink frameTimes = KlippFrameTimes.sink;
+      if (frameTimes != null) {
+        frameTimes.onReset(klippTraceId);
+      }
+      if (KlippTimeTrace.on()) {
+        KlippTimeTrace.log(
+            "reset play renderer="
+                + klippTraceId
+                + " resets="
+                + klippTraceResets
+                + " position="
+                + positionUs
+                + " joining="
+                + joining);
+      }
     }
 
     @Override
@@ -449,7 +532,41 @@ import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
       offsetToCompositionTimeUs =
           getOffsetToCompositionTimeUs(getTimeline(), mediaPeriodId, offsetUs);
       pendingEffects = editedMediaItem.effects.videoEffects;
-      klippStreams.put(offsetUs, new KlippStream(offsetToCompositionTimeUs, pendingEffects));
+      KlippStream klippStream = new KlippStream(offsetToCompositionTimeUs, pendingEffects);
+      klippStream.traceSerial = ++klippTraceSerial;
+      klippStream.tracePeriod = getTimeline().getIndexOfPeriod(mediaPeriodId.periodUid);
+      klippStream.traceItem = System.identityHashCode(editedMediaItem);
+      klippStream.positionInWindowUs =
+          getTimeline().getPeriodByUid(mediaPeriodId.periodUid, new Timeline.Period()).positionInWindowUs;
+      klippStreams.put(offsetUs, klippStream);
+      // Klipp (test builds): the stream's times as formed here (see KlippTimeTrace)
+      if (KlippTimeTrace.on()) {
+        Timeline.Period period =
+            getTimeline().getPeriodByUid(mediaPeriodId.periodUid, new Timeline.Period());
+        KlippTimeTrace.log(
+            "stream play renderer="
+                + klippTraceId
+                + " serial="
+                + klippStream.traceSerial
+                + " resets="
+                + klippTraceResets
+                + " item="
+                + klippStream.traceItem
+                + " period="
+                + klippStream.tracePeriod
+                + " rendererOffset="
+                + offsetUs
+                + " startPosition="
+                + startPositionUs
+                + " positionInWindow="
+                + period.positionInWindowUs
+                + " offsetToComposition="
+                + offsetToCompositionTimeUs
+                + " clipStart="
+                + editedMediaItem.mediaItem.clippingConfiguration.startPositionUs
+                + " clipEnd="
+                + editedMediaItem.mediaItem.clippingConfiguration.endPositionUs);
+      }
       targetFrameRateHelper.onStreamChanged(editedMediaItem);
       super.onStreamChanged(formats, startPositionUs, offsetUs, mediaPeriodId);
     }
@@ -562,6 +679,50 @@ import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
           && bufferPresentationTimeUs + stream.offsetToCompositionTimeUs < stream.prerollStartUs) {
         skipOutputBuffer(checkNotNull(codec), bufferIndex, presentationTimeUs);
         return true;
+      }
+      // Klipp (test builds): the frame's times – the renderer's buffer time, the stream's own (less the renderer
+      // offset) and the composition's (as getBufferTimestampAdjustmentUs gives it)
+      if (KlippTimeTrace.on() && !isDecodeOnlyBuffer) {
+        KlippTimeTrace.log(
+            "buf play renderer="
+                + klippTraceId
+                + " serial="
+                + (stream != null ? stream.traceSerial : -1)
+                + " resets="
+                + klippTraceResets
+                + " period="
+                + (stream != null ? stream.tracePeriod : C.INDEX_UNSET)
+                + " item="
+                + (stream != null ? stream.traceItem : 0)
+                + " key="
+                + (stream != null && stream.itemKey != null ? System.identityHashCode(stream.itemKey) : 0)
+                + " positionInWindow="
+                + (stream != null ? stream.positionInWindowUs : C.TIME_UNSET)
+                + " rendererOffset="
+                + outputStreamOffsetUs
+                + " bufferPts="
+                + bufferPresentationTimeUs
+                + " local="
+                + presentationTimeUs
+                + " composition="
+                + (bufferPresentationTimeUs
+                    + (stream != null ? stream.offsetToCompositionTimeUs : offsetToCompositionTimeUs)));
+      }
+      // Klipp (test builds' prototype, KlippFrameTimes): the frame's item, period and composition time – reported before
+      // it is handed on, so the app has it before the frame reaches its frame rule (no stream known: no item, no key)
+      @Nullable KlippFrameTimes.Sink frameTimes = KlippFrameTimes.sink;
+      if (frameTimes != null && !isDecodeOnlyBuffer) {
+        frameTimes.onFrame(
+            stream != null ? stream.itemKey : null,
+            klippTraceId,
+            klippTraceResets,
+            SequenceRenderersFactory.this.videoSink == null
+                ? -1
+                : SequenceRenderersFactory.this.videoSink.klippGraphGeneration(),
+            stream != null ? stream.tracePeriod : C.INDEX_UNSET,
+            stream != null ? stream.positionInWindowUs : C.TIME_UNSET,
+            bufferPresentationTimeUs
+                + (stream != null ? stream.offsetToCompositionTimeUs : offsetToCompositionTimeUs));
       }
       if (super.processOutputBuffer(
           positionUs,
@@ -834,6 +995,16 @@ import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
       if (!joining) {
         videoSink.flush(/* resetPosition= */ true);
         timestampIterator = createTimestampIterator(positionUs);
+        // Klipp (test builds): a seek in a picture: its frames start again from here (see KlippTimeTrace)
+        if (KlippTimeTrace.on()) {
+          KlippTimeTrace.log(
+              "imgreset play renderer="
+                  + System.identityHashCode(this)
+                  + " position="
+                  + positionUs
+                  + " firstComposition="
+                  + (positionUs + offsetToCompositionTimeUs));
+        }
       }
       super.onPositionReset(positionUs, joining, sampleStreamIsResetToKeyFrame);
     }
@@ -869,6 +1040,30 @@ import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
       videoEffects = editedMediaItem.effects.videoEffects;
       inputStreamPending = true;
       streamOffsetUs = offsetUs;
+      // Klipp (test builds): the picture stream's times and the composition times its frames get (see KlippTimeTrace)
+      if (KlippTimeTrace.on()) {
+        Timeline.Period period =
+            getTimeline().getPeriodByUid(mediaPeriodId.periodUid, new Timeline.Period());
+        KlippTimeTrace.log(
+            "imgstream play renderer="
+                + System.identityHashCode(this)
+                + " item="
+                + System.identityHashCode(editedMediaItem)
+                + " period="
+                + getTimeline().getIndexOfPeriod(mediaPeriodId.periodUid)
+                + " rendererOffset="
+                + offsetUs
+                + " startPosition="
+                + startPositionUs
+                + " positionInWindow="
+                + period.positionInWindowUs
+                + " offsetToComposition="
+                + offsetToCompositionTimeUs
+                + " firstComposition="
+                + (startPositionUs + offsetToCompositionTimeUs)
+                + " lastComposition="
+                + (offsetUs + editedMediaItem.getPresentationDurationUs() + offsetToCompositionTimeUs));
+      }
       super.onStreamChanged(formats, startPositionUs, offsetUs, mediaPeriodId);
     }
 

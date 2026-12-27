@@ -20,8 +20,8 @@ object CameraLog {
     /** The detected input for a file (the original or its intermediate), null = nothing known. */
     fun of(uri: Uri?): OpenDrt.Input? = uri?.let { byUri[it.toString()] ?: if (it.toString() in xiaomi) xiaomiInput else null }
 
-    // Klipp Lab: a Xiaomi log clip (com.xiaomi.record_log = 1) says nothing about its curve - stock is Mi-Log, George
-    // Kiarie's camera mod records S-Log3 - so it takes the one picked in Settings → Pipeline (S-Log3 by default)
+    // a Xiaomi log clip (com.xiaomi.record_log = 1) says nothing about its curve – stock is Mi-Log, George
+    // Kiarie's camera mod records S-Log3 – so it takes the one picked in Settings → Video pipeline (S-Log3 by default)
     private val xiaomi = ConcurrentHashMap.newKeySet<String>()
     @Volatile var xiaomiInput: OpenDrt.Input = OpenDrt.Input.SLOG3
     fun rememberXiaomi(uri: Uri) { xiaomi += uri.toString() }
@@ -43,7 +43,7 @@ object CameraLog {
 
     /** The log input the camera metadata names – [meta]: named values (QuickTime keys), [texts]: XML documents – or null. */
     fun detect(texts: List<String>, meta: Map<String, String> = emptyMap()): OpenDrt.Input? {
-        // Klipp Lab: Apple's own log tag (iPhone, MotionCam's Apple Log export): com.apple.proapps.customgamma =
+        // Apple's own log tag (iPhone, MotionCam's Apple Log export): com.apple.proapps.customgamma =
         // "com.apple.apple-wide-gamut.apple-log" for Apple Log 2 (seen in MotionCam's Apple Log 2 export), Apple Log otherwise
         meta.entries.firstOrNull { it.key.lowercase().endsWith("customgamma") }?.value?.lowercase()?.let { v ->
             if ("apple" in v && "log" in v) return if ("wide-gamut" in v) OpenDrt.Input.APPLE2 else OpenDrt.Input.APPLE
@@ -88,7 +88,7 @@ object CameraLog {
     }
 
     /**
-     * Klipp Lab: a MotionCam export in log names its curve and gamut only at the end of the file's [name]
+     * A MotionCam export in log names its curve and gamut only at the end of the file's [name]
      * ("261201_191151_VIDEO_24mm_PANASONIC VLOG_PANASONIC-WG.mov"); the colour tags say BT.2020 whatever the gamut and the
      * transfer is left unspecified. Only a file MotionCam made ([meta] make = MotionCam), and only the pairs of a curve and
      * its own gamut seen in MotionCam's exports that are inputs here.
@@ -100,7 +100,7 @@ object CameraLog {
     }
 
     /**
-     * Klipp Lab: the curve and gamut a MotionCam export names after its lens ("…_VIDEO_24mm_BT.709_DAVINCI-WG.mov") when
+     * The curve and gamut a MotionCam export names after its lens ("…_VIDEO_24mm_BT.709_DAVINCI-WG.mov") when
      * they are not one of the pairs Klipp reads ([motionCam]) - e.g. a curve exported with another curve's gamut. Null for
      * a known pair, or a file that isn't a MotionCam export or names none.
      */
@@ -121,7 +121,7 @@ object CameraLog {
         "ACES CCT_ACES-AP1" to OpenDrt.Input.ACESCCT,
     )
 
-    /** Klipp Lab: how much of a file's end [insta] needs (Insta360's trailer is a couple of kilobytes). */
+    /** How much of a file's end [insta] needs (Insta360's trailer is a couple of kilobytes). */
     const val INSTA_TAIL = 64 * 1024
 
     private val INSTA_END = "8db42d694ccc418790edff439fe026bf".toByteArray()
@@ -129,20 +129,14 @@ object CameraLog {
     // (the colour profile: protobuf field 22, length 5, "I_Log" – "standard" for the normal profile)
     private val INSTA_ILOG = byteArrayOf(0xb2.toByte(), 0x01, 0x05) + "I_Log".toByteArray()
 
-    /**
-     * Klipp Lab: the log curve an Insta360 camera (X6 seen) names in the trailer it writes at a file's end ([tail]: the
-     * last bytes, see [INSTA_TAIL]) – the trailer's end mark, the camera's model and right after it the colour profile,
-     * "I_Log" for Insta360 I-Log. The colour tags say BT.709 either way. A clip exported by Insta360's app (a reframed
-     * 360) has no trailer – nothing is suggested for it.
-     */
-    /** Klipp Lab: [tail] ends with an Insta360 trailer - the camera's own file, which names its colour profile. */
+    /** [tail] ends with an Insta360 trailer – the camera's own file, which names its colour profile. */
     fun instaTrailer(tail: ByteArray): Boolean =
         tail.size >= INSTA_END.size && tail.copyOfRange(tail.size - INSTA_END.size, tail.size).contentEquals(INSTA_END)
 
     /**
-     * Klipp Lab: a GoPro camera's colour profile - the "PTCL" setting in the GPMF box it keeps in the file's description
+     * A GoPro camera's colour profile - the "PTCL" setting in the GPMF box it keeps in the file's description
      * (moov / udta), a string: "GPLOG2" for GP-Log2 (seen on a MISSION 1 Pro), "FLAT", "NATURAL"... GP-Log2 is the only
-     * GoPro log Klipp Lab has the curve for (GP-Log, base 400, is another curve). A clip re-saved by another app (Gyroflow,
+     * GoPro log Klipp has the curve for (GP-Log, base 400, is another curve). A clip re-saved by another app (Gyroflow,
      * GoPro Player) has no GPMF box - nothing is suggested for it.
      */
     fun goproColor(b: ByteArray): String? {
@@ -164,6 +158,12 @@ object CameraLog {
     fun gopro(b: ByteArray): OpenDrt.Input? = if (goproColor(b) == "GPLOG2") OpenDrt.Input.GPLOG2 else null
     private val PTCL = "PTCL".toByteArray(Charsets.US_ASCII)
 
+    /**
+     * The log curve an Insta360 camera (X6 seen) names in the trailer it writes at a file's end ([tail]: the last bytes,
+     * see [INSTA_TAIL]) – the trailer's end mark, the camera's model and right after it the colour profile, "I_Log" for
+     * Insta360 I-Log. The colour tags say BT.709 either way. A clip exported by Insta360's app (a reframed 360) has no
+     * trailer – nothing is suggested for it.
+     */
     fun insta(tail: ByteArray): OpenDrt.Input? {
         val n = tail.size
         if (n < INSTA_END.size || !tail.copyOfRange(n - INSTA_END.size, n).contentEquals(INSTA_END)) return null

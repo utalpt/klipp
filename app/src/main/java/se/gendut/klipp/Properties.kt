@@ -31,6 +31,8 @@ import se.gendut.klipp.engine.ClipGrade
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -43,6 +45,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -109,6 +112,11 @@ fun PropSlider(
     curve: Float = 1f,
     /** A drag called off before it was let go (the slider left the screen mid-drag): its live value must not stay. */
     onCancel: () -> Unit = {},
+    /**
+     * Where a drag stops, below [max] (a crop's edge at the one across from it): the slider shows what is kept – a value
+     * past it, kept as the stop, stayed drawn where it was let go.
+     */
+    stop: Float = max,
     onCommit: (Float) -> Unit,
 ) {
     val haptics = rememberHaptics()
@@ -123,13 +131,36 @@ fun PropSlider(
     val current by rememberUpdatedState(value)
     val live by rememberUpdatedState(onLive)
     val cancelLive by rememberUpdatedState(onCancel)
+    val stopNow by rememberUpdatedState(stop)
     val grow by animateFloatAsState(if (dragging) 1f else 0f, spring(0.4f, 600f), label = "grow")
-    Column(if (enabled) Modifier else Modifier.graphicsLayer { alpha = 0.45f }.semantics { disabled() }) {
+    // in the clip sheet (see LocalClipSheet): each value a block – its slider the thickest bar, its keyframe lane and zoom
+    // bar under it, a faint card behind an animated one and a line under the whole block (not between its parts)
+    val dense = LocalClipSheet.current
+    val trackH = if (dense) 40.dp else 44.dp
+    // sliders sharing one lane (X then Y, a crop's sides): one block – the ones without the lane go on into the next
+    val goesOn = dense && anim != null && !lane
+    val goesFrom = dense && anim != null && anim.key in anim.view.sharedLanes
+    if (goesOn) anim.view.sharedLanes += anim.key
+    Column(
+        (if (enabled) Modifier else Modifier.graphicsLayer { alpha = 0.45f }.semantics { disabled() })
+            .then(if (dense) Modifier.drawBehind {
+                if (anim != null && anim.animated) {
+                    val ix = 8.dp.toPx()
+                    val t = if (goesFrom) 0f else 4.dp.toPx()
+                    val b = if (goesOn) size.height else size.height - 4.dp.toPx()
+                    val top = CornerRadius(if (goesFrom) 0f else 14.dp.toPx())
+                    val bottom = CornerRadius(if (goesOn) 0f else 14.dp.toPx())
+                    drawPath(Path().apply { addRoundRect(RoundRect(Rect(ix, t, size.width - ix, b), topLeft = top, topRight = top, bottomLeft = bottom, bottomRight = bottom)) },
+                        K.SurfaceHigh.copy(alpha = 0.55f))
+                }
+            }.padding(top = if (goesFrom) 0.dp else 8.dp, bottom = if (goesOn) 0.dp else 6.dp) else Modifier),
+    ) {
+    // (the track under the name – not under the stopwatch)
     Column(Modifier.fillMaxWidth().padding(horizontal = LocalSliderInset.current)) {
         // the name on the left and the value on the right, above the track (the track gets the whole width)
         val nav = anim != null && lane && anim.animated
         // a long press on the name: what the slider does
-        Row(Modifier.fillMaxWidth().helpOnLongPress(label, HelpTexts.of(tag)).height(if (nav) 34.dp else if (anim != null) 28.dp else 20.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().helpOnLongPress(label, HelpTexts.of(tag)).height(if (nav) 34.dp else if (anim != null) 28.dp else if (dense) 22.dp else 20.dp), verticalAlignment = Alignment.CenterVertically) {
             if (anim != null) Stopwatch(anim)
             Text(
                 label, color = K.OnSurfaceVar, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis,
@@ -140,7 +171,7 @@ fun PropSlider(
             Text(format(v.value), color = K.OnSurface, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false, style = TextStyle(fontFeatureSettings = "tnum"))
         }
         Box(
-            Modifier.fillMaxWidth().height(44.dp).testTag("prop:$tag")
+            Modifier.fillMaxWidth().padding(start = if (dense && anim != null) 34.dp else 0.dp).height(trackH).testTag("prop:$tag")
                 .then(if (enabled) Modifier else Modifier.semantics { disabled() })
                 .pointerInput(min, max, default, enabled, curve) {
                     if (!enabled) return@pointerInput
@@ -154,7 +185,7 @@ fun PropSlider(
                         var cancelled = false
                         var systemCancel = false
                         fun valueAt(x: Float): Float {
-                            val nv = min + Math.pow((x / size.width).coerceIn(0f, 1f).toDouble(), curve.toDouble()).toFloat() * (max - min)
+                            val nv = (min + Math.pow((x / size.width).coerceIn(0f, 1f).toDouble(), curve.toDouble()).toFloat() * (max - min)).coerceAtMost(maxOf(stopNow, min))
                             val s = kotlin.math.sign(nv - default)
                             if (s != side) { if (side != 0f || s == 0f) haptics.tick(); side = s }
                             return nv
@@ -210,14 +241,14 @@ fun PropSlider(
                 },
             contentAlignment = Alignment.CenterStart,
         ) {
-            Canvas(Modifier.fillMaxWidth().height(44.dp)) {
+            Canvas(Modifier.fillMaxWidth().height(trackH)) {
                 val h = 16.dp.toPx()
                 val top = (size.height - h) / 2
                 fun xOf(f: Float) = Math.pow(((f - min) / (max - min)).coerceIn(0f, 1f).toDouble(), 1.0 / curve).toFloat() * size.width
                 val x = xOf(v.value)
                 val x0 = xOf(default.coerceIn(min, max))
                 val hw = (4f + 2f * grow).dp.toPx()
-                val hh = (36f + 6f * grow).dp.toPx()
+                val hh = (if (dense) 32f + 4f * grow else 36f + 6f * grow).dp.toPx()
                 // the track in two parts with a gap around the handle: round outer ends, tighter corners towards the handle
                 val gap = 6.dp.toPx() + hw / 2
                 val outer = CornerRadius(8.dp.toPx())
@@ -237,12 +268,27 @@ fun PropSlider(
             }
         }
     }
+    // (in the clip sheet's Values too: the lane, its zoom bar, and a graph button that goes to Graph)
     if (anim != null && lane) KeyframeLane(anim)
     }
 }
 
 
 private fun fmtNum(v: Float, unit: String) = (if (v < -0.05f) "−" else "") + "%.0f".format(abs(v)) + unit
+
+/** The value property [key] has at timeline time [t] with keyframes [ks] (a drag in the graph): the rest unchanged. */
+internal fun ClipProps.keyedAt(key: String, ks: List<UiKf>, t: Float, reversed: Boolean): ClipProps {
+    val sorted = ks.sortedBy { it.t }
+    fun v(c: Int) = sorted.graphValueAt(t, c, reversed)?.toFloat()
+    return when (key) {
+        "position" -> copy(x = v(0) ?: x, y = v(1) ?: y)
+        "scale" -> copy(scale = v(0) ?: scale)
+        "rotation" -> copy(rotation = v(0) ?: rotation)
+        "opacity" -> copy(opacity = v(0) ?: opacity)
+        "level" -> copy(levelDb = v(0) ?: levelDb)
+        else -> this
+    }
+}
 
 /** Live values while a slider or gesture is dragged (shown directly in the image, the engine gets them on release). */
 fun EditorState.setLive(p: ClipProps) { live = p; liveToken++ }
@@ -281,12 +327,23 @@ fun PropertiesPanel(state: EditorState, onClose: () -> Unit) {
     val haptics = rememberHaptics()
     val scope = rememberCoroutineScope()
     // (pulled down it closes, as Done – the whole sheet moves: see where it is shown)
-    Column(Modifier.fillMaxSize().background(K.Bg).testTag("properties")) {
-        // a tool group of the clip opened from its toolbar: the group's name above the clip's
-        val groupTitle = if (state.inspectGroup == GROUP_PICTURE && p?.isTitle == false && !p.isAudio) stringResource(R.string.design_picture) else null
-        SheetHeader(
+    // (the sheet ends above the system's navigation bar; its ground goes on under it)
+    // (darker than the cards on it: the parts stand out, as in the panels before the sheet)
+    Column(Modifier.fillMaxSize().background(K.Bg).navigationBarsPadding().testTag("properties")) {
+        // In portrait the monitor divider already occupies this edge. The header still pulls down.
+        if (!LocalMonitorDivider.current) SheetGrip()
+        // what the sheet is about – the clip's picture or sound – with the clip's name and length beside it (a title: its name)
+        val groupTitle = when {
+            p == null || p.isTitle -> null
+            p.isAudio -> stringResource(R.string.app_mode_audio)
+            state.inspectGroup == GROUP_PICTURE -> stringResource(R.string.design_picture)
+            else -> null
+        }
+        ClipSheetHead(
             groupTitle ?: p?.name ?: stringResource(R.string.properties_title),
-            if (p != null && groupTitle != null) stringResource(R.string.design_selection, p.name, p.clipEnd - p.clipStart) else null,
+            if (p != null && groupTitle != null) p.name else null,
+            state, undo = LocalBarSpace.current > 0.dp,
+            length = if (p != null) stringResource(R.string.design_length, p.clipEnd - p.clipStart) else null,
         ) { haptics.tick(); onClose() }
         if (p == null) {
             Text(stringResource(R.string.properties_select_clip), color = K.OnSurfaceVar, fontSize = 14.sp, modifier = Modifier.padding(16.dp))
@@ -298,6 +355,8 @@ fun PropertiesPanel(state: EditorState, onClose: () -> Unit) {
         fun done() = state.endLiveSoon()
         // keyframes: stopwatch, lane and ◀ ◆ ▶ per property; one zoom for all the clip's lanes, its bar under the lowest
         val kfView = remember(p.id) { KfView() }
+        // a dragged keyframe catches on the other properties' keyframes
+        kfView.snapTimes = { k -> p.kf.filterKeys { it != k }.values.flatten().map { it.t } }
         val lowest = (if (p.isAudio) listOf("level") else listOf("position", "scale", "rotation")).lastOrNull { p.kf[it].orEmpty().isNotEmpty() }
         // simple mode: no keyframes (no stopwatches or lanes); a keyed value can't be set there and says why
         val simple = state.simple
@@ -313,8 +372,16 @@ fun PropertiesPanel(state: EditorState, onClose: () -> Unit) {
             onEase = { k, ease -> backend.setEase(p.id, key, k.mt, ease) },
             onInfluence = { k, i, o, interp -> backend.setInfluence(p.id, key, k.mt, i, o, interp) },
             onValue = { k, v -> backend.setKeyframeValue(p.id, key, k.mt, v) },
+            onLive = { ks -> if (ks == null) done() else live { it.keyedAt(key, ks, state.playhead, p.reverse) } },
+            onLiveDrop = { state.dropLive(p.id) },
             onDelete = { k -> backend.deleteKeyframe(p.id, key, k.mt) },
+            onEdits = { es -> backend.editKeyframes(p.id, key, es) },
+            onDeleteMany = { ks -> backend.deleteKeyframes(p.id, key, ks.map { it.mt }) },
+            onEaseMany = { ks, ease -> backend.setEases(p.id, key, ks.map { it.mt }, ease) },
+            unit = when (key) { "level" -> " dB"; "scale", "opacity" -> " %"; "rotation" -> "°"; else -> "" },
             reversed = p.reverse,
+            // (as the engine keeps them – see ProjectController.setKeyframeValue)
+            limits = when (key) { "opacity" -> 0.0..100.0; "scale" -> 0.0..Double.MAX_VALUE; "level" -> -60.0..15.0; else -> null },
             format = when (key) {
                 "level" -> { v -> "%+.1f dB".format(v).replace('-', '−') }
                 "scale", "opacity" -> { v -> fmtNum(v, " %") }
@@ -325,6 +392,17 @@ fun PropertiesPanel(state: EditorState, onClose: () -> Unit) {
         // one bar for everything about the clip; a dot marks the tools that are in use
         val gsNow = LocalGradeState.current
         val layerFx = gsNow?.shown(p.id)?.layer
+        // (a crop's and a mask's keyframes are caught on too – not by their own rows: they move together)
+        run {
+            val saved = gsNow?.of(p.id)?.layer
+            val info = if (p.isTitle || p.isAudio) null else gsNow?.clipInfo?.let { ci -> remember(p.id, ci, state.clips.firstOrNull { it.id == p.id }) { ci(p.id) } }
+            fun times(m: se.gendut.klipp.engine.LayerMask?) = if (m == null || info == null) emptyList() else m.keys.map { info.timelineAt(it.t) }
+            val cropT = times(saved?.crop); val maskT = times(saved?.mask)
+            kfView.snapTimes = { k ->
+                p.kf.filterKeys { it != k }.values.flatten().map { it.t } +
+                    (if (k.startsWith("crop.")) emptyList() else cropT) + (if (k.startsWith("mask.")) emptyList() else maskT)
+            }
+        }
         val moved = (p.x ?: (p.seqW / 2f)) != p.seqW / 2f || (p.y ?: (p.seqH / 2f)) != p.seqH / 2f || p.scale != 100f || p.rotation != 0f
         val fades = p.fadeIn != null || p.fadeOut != null
         val motionTab = ToolTab(stringResource(R.string.properties_motion), Ic.Center, "propTab:motion", moved)
@@ -375,16 +453,20 @@ fun PropertiesPanel(state: EditorState, onClose: () -> Unit) {
         val current = tab.coerceIn(0, tabs.lastIndex)
         @Composable fun opacitySlider() = PropSlider(stringResource(R.string.properties_opacity), p.opacity, 0f, 100f, 100f, { fmtNum(it, " %") }, "opacity", anim = anim("opacity"),
             onLive = { v -> live { it.copy(opacity = v) } }) { backend.setProps(p.id, opacity = it); done() }
-        @Composable fun motion() = PanelCard(Modifier.padding(top = 10.dp), title = stringResource(R.string.properties_motion), trailing = { SpringChip(stringResource(R.string.properties_reset), false, { haptics.confirm(); backend.resetMotion(p.id) }) }) {
+        @Composable fun motion() = Column(Modifier.padding(top = 2.dp)) {
             val w = p.seqW.toFloat()
             val h = p.seqH.toFloat()
             // simple mode: position and scale (rotation, and a title's opacity, only when they are set – nothing is
             // hidden); keyed ones can't be set there (the reason under them, the keyframes are a badge on the clip)
             val moving = simple && keyed("position", "scale", "rotation")
-            PropSlider(stringResource(R.string.properties_position_x), p.x ?: w / 2, -w / 2, w * 1.5f, w / 2, { "%.0f".format(it) }, "x", anim = anim("position"), lane = false,
-                onLive = { v -> live { it.copy(x = v) } }, enabled = !moving) { backend.setProps(p.id, x = it); done() }
-            PropSlider(stringResource(R.string.properties_position_y), p.y ?: h / 2, -h / 2, h * 1.5f, h / 2, { "%.0f".format(it) }, "y", anim = anim("position"),
-                onLive = { v -> live { it.copy(y = v) } }, enabled = !moving) { backend.setProps(p.id, y = it); done() }
+            // X and Y side by side; keyed, one above the other (their ◀ ◆ ▶ beside Y need the width)
+            SliderPair(stack = !simple && keyed("position"), {
+                PropSlider(stringResource(R.string.properties_position_x), p.x ?: w / 2, -w / 2, w * 1.5f, w / 2, { "%.0f".format(it) }, "x", anim = anim("position"), lane = false,
+                    onLive = { v -> live { it.copy(x = v) } }, enabled = !moving) { backend.setProps(p.id, x = it); done() }
+            }, {
+                PropSlider(stringResource(R.string.properties_position_y), p.y ?: h / 2, -h / 2, h * 1.5f, h / 2, { "%.0f".format(it) }, "y", anim = anim("position"),
+                    onLive = { v -> live { it.copy(y = v) } }, enabled = !moving) { backend.setProps(p.id, y = it); done() }
+            })
             PropSlider(stringResource(R.string.properties_scale), p.scale, 0f, 400f, 100f, { fmtNum(it, " %") }, "scale", anim = anim("scale"),
                 onLive = { v -> live { it.copy(scale = v) } }, enabled = !moving) { backend.setProps(p.id, scale = it); done() }
             if (!simple || p.rotation != 0f || keyed("rotation")) PropSlider(stringResource(R.string.properties_rotation), p.rotation, -180f, 180f, 0f, { fmtNum(it, "°") }, "rotation", anim = anim("rotation"),
@@ -393,7 +475,29 @@ fun PropertiesPanel(state: EditorState, onClose: () -> Unit) {
             if (p.isTitle && (!simple || p.opacity != 100f)) PropSlider(stringResource(R.string.properties_clip_opacity), p.opacity, 0f, 100f, 100f, { fmtNum(it, " %") }, "opacity", anim = anim("opacity"),
                 onLive = { v -> live { it.copy(opacity = v) } }, enabled = !(simple && keyed("opacity"))) { backend.setProps(p.id, opacity = it); done() }
             if (moving) DisabledReason(stringResource(R.string.simple_reason_motion_keys), "reason:motion")
-            else Text(stringResource(R.string.properties_motion_hint), color = K.OnSurfaceVar, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp))
+            // back to the middle at full size, and ready-made movement: Scale keyframes over the whole clip (they can
+            // still be changed; not for a title)
+            if (LocalClipSheet.current) Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                // the clip sheet: the ready-made movements on the left, Reset on its own at the right (48 dp to touch)
+                if (!p.isTitle) for ((zoomIn, label) in listOf(true to R.string.properties_preset_zoom_in, false to R.string.properties_preset_zoom_out)) {
+                    SpringChip(stringResource(label), false, { haptics.confirm(); backend.applyZoomPreset(p.id, zoomIn) }, Modifier.padding(end = 8.dp).testTag("preset:${if (zoomIn) "zoomIn" else "zoomOut"}"))
+                }
+                Spacer(Modifier.weight(1f))
+                Box(
+                    Modifier.height(48.dp).clickable(role = androidx.compose.ui.semantics.Role.Button) { haptics.confirm(); backend.resetMotion(p.id) }
+                        .padding(horizontal = 12.dp).testTag("motion:reset"),
+                    contentAlignment = Alignment.Center,
+                ) { Text(stringResource(R.string.properties_reset), color = K.OnSurface, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1) }
+            }
+            else androidx.compose.foundation.layout.FlowRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SpringChip(stringResource(R.string.properties_reset), false, { haptics.confirm(); backend.resetMotion(p.id) }, Modifier.testTag("motion:reset"))
+                if (!p.isTitle) for ((zoomIn, label) in listOf(true to R.string.properties_preset_zoom_in, false to R.string.properties_preset_zoom_out))
+                    SpringChip(stringResource(label), false, { haptics.confirm(); backend.applyZoomPreset(p.id, zoomIn) }, Modifier.testTag("preset:${if (zoomIn) "zoomIn" else "zoomOut"}"))
+            }
+            if (!moving) Text(stringResource(R.string.properties_motion_hint), color = K.OnSurfaceVar, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp))
+            if (!p.isTitle) Text(stringResource(R.string.properties_presets_hint), color = K.OnSurfaceVar, fontSize = 12.sp,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp))
             // auto reframe: fill the frame and keep the face in the middle (a clip of another shape than the sequence)
             val controller = state.props as? se.gendut.klipp.engine.ProjectController
             val ctx = androidx.compose.ui.platform.LocalContext.current
@@ -416,7 +520,7 @@ fun PropertiesPanel(state: EditorState, onClose: () -> Unit) {
             Text("Zoom: over the whole clip · Punch-in and Shake: at the playhead", color = K.OnSurfaceVar, fontSize = 12.sp,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp))
         }
-        @Composable fun fade() = PanelCard(Modifier.padding(top = 10.dp), title = stringResource(R.string.properties_fade)) {
+        @Composable fun fade() = Column(Modifier.padding(top = 4.dp)) {
             FadeRow(stringResource(R.string.properties_fade_in), "In", p.fadeIn) { haptics.confirm(); backend.setTransition(p.id, true, it) }
             FadeRow(stringResource(R.string.properties_fade_out), "Ut", p.fadeOut) { haptics.confirm(); backend.setTransition(p.id, false, it) }
         }
@@ -424,20 +528,96 @@ fun PropertiesPanel(state: EditorState, onClose: () -> Unit) {
         // round in it (see the app's loop range)
         val scrubClip = if (p.isTitle || p.isAudio) null
             else remember(p.id, gsNow?.clipInfo, state.clips.firstOrNull { it.id == p.id }) { gsNow?.clipInfo?.invoke(p.id) }
-        if (scrubClip != null) ClipScrubber(state, scrubClip, null, Modifier.padding(bottom = 6.dp).testTag("props:scrub"))
-        Row(Modifier.weight(1f).fillMaxWidth()) {
-        ToolRail(tabs, current, { tab = it })
-        Column(Modifier.weight(1f).fillMaxHeight().verticalScroll(rememberScrollState())) {
+        val tag = tabs[current].tag
+        // Graph: the keyframes of the tool's curves (simple mode has no keyframes; a crop's or a mask's keyframes have no
+        // curve and stay under their sliders)
+        val fmtPos = { v: Float -> "%.0f".format(v) }
+        // a crop's or a mask's keyframes as curves (the saved ones: a drag's live picture doesn't move the graph's keys)
+        val boxInfo = scrubClip
+        @Composable fun boxEntries(crop: Boolean): List<GraphEntry> {
+            val gs = gsNow ?: return emptyList()
+            val info = boxInfo ?: return emptyList()
+            val fx0 = gs.of(p.id).layer
+            val box = (if (crop) fx0?.crop else fx0?.mask) ?: return emptyList()
+            fun base() = gs.of(p.id).layer ?: se.gendut.klipp.engine.LayerFx()
+            fun with(f: se.gendut.klipp.engine.LayerFx, m: se.gendut.klipp.engine.LayerMask) =
+                if (crop) f.copy(crop = cropOrNull(m)) else f.copy(mask = m)
+            val put: (se.gendut.klipp.engine.LayerMask) -> Unit = { m -> gs.set(p.id, gs.of(p.id).copy(layer = with(base(), m).takeUnless { it.isNone })) }
+            val showLive: (se.gendut.klipp.engine.LayerMask) -> Unit = { m -> gs.setLive(p.id, gs.of(p.id).copy(layer = with(base(), m))) }
+            val pairs = if (crop) listOf(
+                BoxPair.CROP_LR to listOf(stringResource(R.string.clipsheet_part_left), stringResource(R.string.clipsheet_part_right)),
+                BoxPair.CROP_TB to listOf(stringResource(R.string.clipsheet_part_top), stringResource(R.string.clipsheet_part_bottom)),
+            ) else listOf(
+                BoxPair.MASK_XY to listOf("X", "Y"),
+                BoxPair.MASK_WH to listOf(stringResource(R.string.clipsheet_part_width), stringResource(R.string.clipsheet_part_height)),
+            )
+            val name = stringResource(if (crop) R.string.properties_crop else R.string.properties_mask)
+            return pairs.map { (pair, parts) ->
+                val a = boxGraphAnim(pair, info, box, state, kfView, put, showLive, liveEnd = { scope.launch { gs.endLive() } }, liveDrop = { gs.dropLive() })
+                GraphEntry(name, a, parts) {
+                    val at = box.at(info.srcAt(state.playhead))
+                    pair.read(at.cx, at.cy, at.w, at.h).joinToString(", ") { "%.0f %%".format(it) }
+                }
+            }
+        }
+        @Composable fun entriesFor(tag: String): List<GraphEntry> = if (simple) emptyList() else when (tag) {
+            "propTab:motion", "titleTab:place" -> listOfNotNull(
+                anim("position")?.let { a -> GraphEntry(stringResource(R.string.design_position), a, listOf("X", "Y")) { "${fmtPos(p.x ?: p.seqW / 2f)}, ${fmtPos(p.y ?: p.seqH / 2f)}" } },
+                anim("scale")?.let { a -> GraphEntry(stringResource(R.string.properties_scale), a) { fmtNum(p.scale, " %") } },
+                anim("rotation")?.let { a -> GraphEntry(stringResource(R.string.properties_rotation), a) { fmtNum(p.rotation, "°") } },
+                if (p.isTitle) anim("opacity")?.let { a -> GraphEntry(stringResource(R.string.properties_opacity), a) { fmtNum(p.opacity, " %") } } else null,
+            )
+            "propTab:blend" -> listOfNotNull(anim("opacity")?.let { a -> GraphEntry(stringResource(R.string.properties_opacity), a) { fmtNum(p.opacity, " %") } })
+            // a crop's and a mask's keyframes (while there is one): their values in pairs, as their sliders pair them
+            "propTab:crop" -> boxEntries(true)
+            "propTab:mask" -> boxEntries(false)
+            "propTab:volume" -> listOfNotNull(anim("level")?.let { a -> GraphEntry(stringResource(R.string.properties_volume), a) { "%+.1f dB".format(p.levelDb).replace('-', '−') } })
+            else -> emptyList()
+        }
+        val graphEntries = entriesFor(tag)
+        // the graph can show the curves of every tool of the sheet (all animated ones), each under its tool's name
+        val graphGroups = if (graphEntries.isEmpty()) emptyList() else tabs.distinctBy { it.tag }.mapNotNull { t ->
+            // (a tool with one curve is named by it: Blend's is Opacity)
+            entriesFor(t.tag).takeIf { it.isNotEmpty() }?.let { GraphGroup(t.tag, it.singleOrNull()?.full ?: t.label, t.icon, it) }
+        }
+        // (kept while the tools are switched: a tool without curves shows its values, the next one with curves its graph)
+        var graph by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+        val showGraph = graph && graphEntries.isNotEmpty()
+        androidx.compose.runtime.DisposableEffect(state, showGraph && kfView.big) {
+            state.graphExpanded = showGraph && kfView.big
+            onDispose { state.graphExpanded = false }
+        }
+        val sheetCurves = graphEntries.isNotEmpty() || tabs.any { entriesFor(it.tag).isNotEmpty() }
+        kfView.openGraph = { graph = true }
+        // (the curve over the whole sheet: no tools or modes over it – back, or a double tap, brings them back)
+        if (!(showGraph && kfView.big)) {
+            // after the tabs: Values | Graph (a tool with curves), and the time where nothing else carries it – the
+            // filmstrip (a picture's Values) and the ruler (Graph) have it on their playhead
+            ClipToolRow(tabs, current, { tab = it }) {
+                if (!showGraph && scrubClip == null) ClipTime(state, p.clipStart, p.clipEnd - p.clipStart)
+                // (on every tool of a sheet that has curves: a tool without them dims Graph – the tabs keep their place)
+                if (sheetCurves) ClipModeToggle(showGraph, { graph = it }, hasGraph = graphEntries.isNotEmpty())
+            }
+        }
+        // (in the graph the lanes are the clip's time: they scrub, no strip)
+        if (scrubClip != null && !showGraph) Box(Modifier.padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 6.dp).testTag("props:scrub")) {
+            ClipScrubStrip(state, scrubClip, null, Modifier.fillMaxWidth().height(38.dp), gsNow)
+            PlayheadTime(state, p.clipStart, p.clipEnd - p.clipStart, Modifier.matchParentSize())
+        }
+        CompositionLocalProvider(LocalClipSheet provides true) {
+        if (showGraph) ClipGraph(graphGroups, tag, Modifier.weight(1f).fillMaxWidth())
+        else Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
         when {
             p.isAudio -> when (current) {
-                0 -> PanelCard(Modifier.padding(top = 10.dp), title = stringResource(R.string.properties_volume)) {
+                0 -> {
                     val curve = simple && keyed("level")
                     PropSlider(stringResource(R.string.properties_volume), p.levelDb, -40f, 15f, 0f, { "%+.1f dB".format(it).replace('-', '−') }, "volume", anim = anim("level"),
                         onLive = { v -> live { it.copy(levelDb = v) } }, enabled = !curve, onCancel = { state.dropLive(p.id) }) { backend.setLevel(p.id, it, state.onLevelSaving?.invoke(p.id, it - p.levelDb)); done() }
                     if (curve) DisabledReason(stringResource(R.string.simple_reason_volume_curve), "reason:volume")
-                }.also { p.layout?.let { ChannelLayoutCard(it, backend) } }
+                    p.layout?.let { ChannelLayoutCard(it, backend) }
+                }
                 // (simple mode: clean speech and remove noise as two switches – the same effects in the same rack)
-                1 -> PanelCard(Modifier.padding(top = 10.dp)) { if (simple) SimpleSoundFx(p, backend) else AudioFxSection(state, p, backend) }
+                1 -> PanelCard(Modifier.padding(top = 4.dp)) { if (simple) SimpleSoundFx(p, backend) else AudioFxSection(state, p, backend) }
                 else -> fade()
             }
             p.isTitle -> {
@@ -447,15 +627,15 @@ fun PropertiesPanel(state: EditorState, onClose: () -> Unit) {
                 // (simple mode: the entrance presets only – a title's fades are its transitions in the timeline)
                 if (current == 3 && !simple) fade()
             }
-            else -> when (val t = tabs[current].tag) {
+            else -> when (tag) {
                 "propTab:motion" -> { motion(); if (!p.isTitle) presets() }
                 "propTab:crop" -> gsNow?.let { CropSection(it, p, state, backend) }
                 "propTab:fade" -> fade()
                 // stabilization and motion blur used to be on the color page; one card here holds both
-                "propTab:stab", "propTab:mblur" -> gsNow?.let { g -> g.clipInfo?.invoke(p.id)?.let { StabilizeCard(g, it, blurOnly = t == "propTab:mblur") } }
-                else -> PanelCard(Modifier.padding(top = 10.dp)) {
-                    if (t == "propTab:blend") opacitySlider()
-                    gsNow?.let { LayerSection(it, p.id, state, when (t) { "propTab:blend" -> 1; "propTab:key" -> 2; else -> 3 }) }
+                "propTab:stab", "propTab:mblur" -> gsNow?.let { g -> g.clipInfo?.invoke(p.id)?.let { StabilizeCard(g, it, blurOnly = tag == "propTab:mblur") } }
+                else -> PanelCard(Modifier.padding(top = 4.dp)) {
+                    if (tag == "propTab:blend") opacitySlider()
+                    gsNow?.let { LayerSection(it, p.id, state, when (tag) { "propTab:blend" -> 1; "propTab:key" -> 2; else -> 3 }) }
                 }
             }
         }
@@ -520,11 +700,22 @@ internal fun SheetHeader(title: String, subtitle: String? = null, onDone: () -> 
  */
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
-internal fun ToolRail(tabs: List<ToolTab>, selected: Int, onSelect: (Int) -> Unit, modifier: Modifier = Modifier, dense: Boolean = false) {
+internal fun ToolRail(
+    tabs: List<ToolTab>, selected: Int, onSelect: (Int) -> Unit, modifier: Modifier = Modifier, dense: Boolean = false,
+    /**
+     * Down to the page's bottom (undo and redo lie beside the rail, not under it): the tools spread over the height, the
+     * last one level with the bar's middle.
+     */
+    toBottom: Boolean = false,
+) {
     val haptics = rememberHaptics()
     val bar = LocalBarSpace.current
-    BoxWithConstraints(modifier.width(76.dp).fillMaxHeight().padding(top = if (dense) 0.dp else 6.dp, bottom = if (bar > 0.dp) bar + 4.dp else 0.dp)) {
-        val full = if (dense) 50.dp else 56.dp
+    val full = if (dense) 50.dp else 56.dp
+    // (the bar's middle is 36 dp under its top: 72 dp high, over the page's last 84)
+    val under = when { bar <= 0.dp -> 0.dp; toBottom -> (bar - 36.dp - full / 2).coerceAtLeast(0.dp); else -> bar + 4.dp }
+    BoxWithConstraints(modifier.width(76.dp).fillMaxHeight().padding(top = if (dense) 0.dp else 6.dp, bottom = under)) {
+        // spread: from the first tool at the top to the last at the bar (not on a very tall page: they would lie far apart)
+        val spread = toBottom && bar > 0.dp && full * tabs.size <= maxHeight && maxHeight <= 68.dp * tabs.size
         val least = 44.dp
         val each = when {
             full * tabs.size <= maxHeight -> full
@@ -533,7 +724,11 @@ internal fun ToolRail(tabs: List<ToolTab>, selected: Int, onSelect: (Int) -> Uni
             else -> (maxHeight / ((maxHeight / least - 0.5f).toInt().coerceAtLeast(1) + 0.5f)).coerceAtLeast(least)
         }
         val scroll = rememberScrollState()
-        Column(Modifier.fillMaxSize().fadingEdges(scroll).verticalScroll(scroll), horizontalAlignment = Alignment.CenterHorizontally) {
+        Column(
+            Modifier.fillMaxSize().fadingEdges(scroll).verticalScroll(scroll), horizontalAlignment = Alignment.CenterHorizontally,
+            // (the room left over shared between the tools: the column is then exactly the rail's height)
+            verticalArrangement = if (spread && tabs.size > 1) Arrangement.spacedBy(((maxHeight - full * tabs.size) / (tabs.size - 1)).coerceAtLeast(0.dp)) else Arrangement.Top,
+        ) {
             for ((i, t) in tabs.withIndex()) {
                 val on = i == selected
                 val bg by animateColorAsState(if (on) K.Primary else K.Primary.copy(alpha = 0f), label = "rb")
@@ -575,29 +770,57 @@ private fun LayerSection(gs: GradeState, clip: Long, state: EditorState, part: I
     val scope = rememberCoroutineScope()
     val shown = gs.shown(clip) ?: ClipGrade()
     val fx = shown.layer ?: se.gendut.klipp.engine.LayerFx()
-    fun set(f: se.gendut.klipp.engine.LayerFx) = gs.set(clip, gs.of(clip).copy(layer = f.takeUnless { it.isNone }))
+    // (while the mask is being tracked, what is shown holds the track so far: a feather set then kept half a track when the
+    // tracking was called off – the saved place and keyframes go in instead, the track's own come when it is done)
+    fun tracking(f: se.gendut.klipp.engine.LayerFx): se.gendut.klipp.engine.LayerFx {
+        val m = f.mask?.takeIf { MaskTrackService.target == clip } ?: return f
+        val was = gs.of(clip).layer?.mask ?: return f
+        return f.copy(mask = m.copy(cx = was.cx, cy = was.cy, w = was.w, h = was.h, keys = was.keys))
+    }
+    fun set(f: se.gendut.klipp.engine.LayerFx) = gs.set(clip, gs.of(clip).copy(layer = tracking(f).takeUnless { it.isNone }))
     fun live(f: se.gendut.klipp.engine.LayerFx) = gs.setLive(clip, gs.of(clip).copy(layer = f))
     fun done() { scope.launch { gs.endLive() } }
 
     if (part == 2) {
     SectionLabel(stringResource(R.string.properties_green_screen))
     val key = fx.key
+    val green = se.gendut.klipp.engine.ChromaKey.GREEN; val blue = se.gendut.klipp.engine.ChromaKey.BLUE
+    // any color: the picker is open while it is chosen, and stays open when the color passes a ready-made one
+    var ownOpen by remember(clip) { mutableStateOf(false) }
+    val own = key != null && (ownOpen || !(key.isColor(green) || key.isColor(blue)))
+    fun chosen(on: Boolean, tag: String) = Modifier.semantics { selected = on }.testTag(tag)
+    fun ready(c: Int) { haptics.confirm(); ownOpen = false; set(fx.copy(key = (key ?: se.gendut.klipp.engine.ChromaKey()).copy(color = c))) }
     androidx.compose.foundation.layout.FlowRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        SpringChip(stringResource(R.string.properties_off), key == null, { haptics.tick(); set(fx.copy(key = null)) }, Modifier.testTag("key:off"))
-        SpringChip(stringResource(R.string.properties_key_green), key?.color == se.gendut.klipp.engine.ChromaKey.GREEN, {
-            haptics.confirm(); set(fx.copy(key = (key ?: se.gendut.klipp.engine.ChromaKey()).copy(color = se.gendut.klipp.engine.ChromaKey.GREEN)))
-        }, Modifier.testTag("key:green"))
-        SpringChip(stringResource(R.string.properties_key_blue), key?.color == se.gendut.klipp.engine.ChromaKey.BLUE, {
-            haptics.confirm(); set(fx.copy(key = (key ?: se.gendut.klipp.engine.ChromaKey()).copy(color = se.gendut.klipp.engine.ChromaKey.BLUE)))
-        }, Modifier.testTag("key:blue"))
+        SpringChip(stringResource(R.string.properties_off), key == null, { haptics.tick(); ownOpen = false; set(fx.copy(key = null)) }, chosen(key == null, "key:off"))
+        val onGreen = !own && key?.isColor(green) == true
+        SpringChip(stringResource(R.string.properties_key_green), onGreen, { ready(green) }, chosen(onGreen, "key:green"))
+        val onBlue = !own && key?.isColor(blue) == true
+        SpringChip(stringResource(R.string.properties_key_blue), onBlue, { ready(blue) }, chosen(onBlue, "key:blue"))
+        // (from Off the key comes on with the default color; from a ready-made one only the picker opens – no undo step)
+        SpringChip(stringResource(R.string.yellow_chroma_own_color), own, {
+            haptics.confirm(); ownOpen = true
+            if (key == null) set(fx.copy(key = se.gendut.klipp.engine.ChromaKey()))
+        }, chosen(own, "key:own"))
+        // (from the clip's own picture; the picker opens on the color, to adjust it)
+        ChromaEyedropper(gs, clip, state) { c -> ownOpen = true; set(fx.copy(key = (key ?: se.gendut.klipp.engine.ChromaKey()).copy(color = c or (0xFF shl 24)))) }
     }
     if (key != null) {
         fun pct(v: Float) = "%.0f %%".format(v * 100)
+        if (own) ColorPicker(key.color and 0xFFFFFF, "keyColor", onLive = { c ->
+            ownOpen = true
+            // (a drag called off gives back the color it began with: the saved grade shows again, no live value is left)
+            val saved = gs.of(clip).layer?.key
+            if (saved == null || saved.isColor(c)) gs.dropLive() else live(fx.copy(key = key.copy(color = c or (0xFF shl 24))))
+        }) { c -> ownOpen = true; set(fx.copy(key = key.copy(color = c or (0xFF shl 24)))); done() }
+        if (key.neutral) Text(
+            stringResource(R.string.yellow_chroma_neutral_hint),
+            color = K.OnSurfaceVar, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp).testTag("key:neutral"),
+        )
         PropSlider(stringResource(R.string.properties_key_tolerance), key.tolerance, 0f, 1f, 0.35f, ::pct, "keyTol",
             onLive = { v -> live(fx.copy(key = key.copy(tolerance = v))) }) { set(fx.copy(key = key.copy(tolerance = it))); done() }
         PropSlider(stringResource(R.string.properties_key_softness), key.softness, 0f, 0.6f, 0.15f, ::pct, "keySoft",
             onLive = { v -> live(fx.copy(key = key.copy(softness = v))) }) { set(fx.copy(key = key.copy(softness = it))); done() }
-        PropSlider(stringResource(R.string.properties_key_spill), key.spill, 0f, 1f, 0.6f, ::pct, "keySpill",
+        PropSlider(stringResource(R.string.properties_key_spill), key.spill, 0f, 1f, 0.6f, ::pct, "keySpill", enabled = !key.neutral,
             onLive = { v -> live(fx.copy(key = key.copy(spill = v))) }) { set(fx.copy(key = key.copy(spill = it))); done() }
         Text(
             stringResource(R.string.properties_key_hint),
@@ -607,6 +830,10 @@ private fun LayerSection(gs: GradeState, clip: Long, state: EditorState, part: I
 
     }
     if (part == 1) {
+    androidx.compose.runtime.DisposableEffect(state, clip) {
+        state.blendOpen = clip
+        onDispose { if (state.blendOpen == clip) state.blendOpen = null }
+    }
     SectionLabel(stringResource(R.string.properties_blend))
     androidx.compose.foundation.layout.FlowRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         for (m in se.gendut.klipp.engine.BlendMode.entries) {
@@ -674,15 +901,166 @@ private fun boxAnim(
     )
 }
 
+/**
+ * The two values a crop's or a mask's row in the clip sheet's graph shows, as their sliders pair them – in percent of
+ * the picture: the crop's left and right or top and bottom edges, the mask's centre or size.
+ */
+internal enum class BoxPair(val key: String, val limits: ClosedFloatingPointRange<Double>) {
+    CROP_LR("crop.lr", 0.0..100.0), CROP_TB("crop.tb", 0.0..100.0), MASK_XY("mask.xy", 0.0..100.0), MASK_WH("mask.wh", 2.0..150.0);
+
+    fun read(cx: Float, cy: Float, w: Float, h: Float): List<Double> = when (this) {
+        CROP_LR -> listOf(cx - w / 2f, 1f - cx - w / 2f)
+        CROP_TB -> listOf(cy - h / 2f, 1f - cy - h / 2f)
+        MASK_XY -> listOf(cx, cy)
+        MASK_WH -> listOf(w, h)
+    }.map { Math.round(it * 1e5) / 1e3 }
+
+    /** Keyframe [k] with this pair set to [v] (percent; the other values kept, the crop's edges as its sliders keep them). */
+    fun write(k: se.gendut.klipp.engine.MaskKey, v: List<Double>): se.gendut.klipp.engine.MaskKey {
+        val a = (v.getOrNull(0) ?: return k).toFloat() / 100f
+        val b = (v.getOrNull(1) ?: return k).toFloat() / 100f
+        val m = se.gendut.klipp.engine.LayerMask(cx = k.cx, cy = k.cy, w = k.w, h = k.h)
+        val n = when (this) {
+            CROP_LR -> edgesStop(a, b, k.cx - k.w / 2f, 1f - k.cx - k.w / 2f).let { (l, r) -> m.withEdges(l, k.cy - k.h / 2f, r, 1f - k.cy - k.h / 2f) }
+            CROP_TB -> edgesStop(a, b, k.cy - k.h / 2f, 1f - k.cy - k.h / 2f).let { (t, bb) -> m.withEdges(k.cx - k.w / 2f, t, 1f - k.cx - k.w / 2f, bb) }
+            MASK_XY -> m.copy(cx = a.coerceIn(0f, 1f), cy = b.coerceIn(0f, 1f))
+            MASK_WH -> m.copy(w = a.coerceIn(0.02f, 1.5f), h = b.coerceIn(0.02f, 1.5f))
+        }
+        // (set by hand: no longer the track's – it is animation now, as a slider's change makes it)
+        return k.copy(cx = n.cx, cy = n.cy, w = n.w, h = n.h, tracked = false)
+    }
+}
+
+/**
+ * A crop's or a mask's keyframes as a row of the clip sheet's graph ([pair]: which two values): the keyframes in
+ * source time shown in timeline time, their values, ease (linear, smooth, hold – no handles), add or remove at the
+ * playhead, moved in time; [put] saves the box, [live] shows a dragged value before it is let go.
+ */
+private fun boxGraphAnim(
+    pair: BoxPair, info: ColorClip, box: se.gendut.klipp.engine.LayerMask, state: EditorState, view: KfView,
+    put: (se.gendut.klipp.engine.LayerMask) -> Unit, live: (se.gendut.klipp.engine.LayerMask) -> Unit,
+    liveEnd: () -> Unit, liveDrop: () -> Unit,
+): AnimUi {
+    // half a frame in source time: this close counts as the same keyframe
+    val tol = (FRAME / 2.0) * abs(info.speed).coerceAtLeast(1e-3)
+    val lo = info.srcIn
+    val hi = info.srcIn + (info.end - info.start) * abs(info.speed)
+    fun mt(k: se.gendut.klipp.engine.MaskKey) = Math.round(k.t * 1e6)
+    fun keyOf(k: UiKf) = box.keys.firstOrNull { mt(it) == k.mt }
+    fun srcOf(t: Float): Double = info.srcAt(t)
+    // (at the clip's last frame a keyframe at its end – after it was shortened – counts as there, as under the sliders)
+    fun keySrc(): Double {
+        val s = srcOf(state.playhead)
+        if (state.playhead < lastFrame(info.start, info.end) - FRAME / 2) return s
+        val endSrc = info.srcAt(info.end)
+        return box.keys.firstOrNull { k -> abs(k.t - s) > tol && (k.t - s) * (endSrc - s) > 0 && abs(k.t - s) <= abs(endSrc - s) + tol }?.t ?: s
+    }
+    fun interpOf(i: Int) = when (i) { se.gendut.klipp.engine.MaskKey.HOLD -> "Hold"; se.gendut.klipp.engine.MaskKey.SMOOTH -> "Bezier"; else -> "Linear" }
+    return AnimUi(
+        pair.key,
+        box.keys.filter { it.t >= lo - tol && it.t <= hi + tol }.map { k ->
+            UiKf(info.timelineAt(k.t), mt(k), interpOf(k.interp), pair.read(k.cx, k.cy, k.w, k.h))
+        },
+        info.start, info.end, { state.playhead },
+        onToggle = { put(box.toggleAnimation(srcOf(state.playhead))) },
+        onKey = { put(box.toggleKey(keySrc(), tol)) },
+        onJump = { t -> state.playing = false; state.playhead = t.coerceIn(info.start, lastFrame(info.start, info.end)) },
+        onMove = { k, t -> keyOf(k)?.let { put(box.moveKey(it, srcOf(t), tol)) } },
+        onInterp = { k ->
+            keyOf(k)?.let { mk ->
+                put(box.setInterp(mk, when (mk.interp) {
+                    se.gendut.klipp.engine.MaskKey.LINEAR -> se.gendut.klipp.engine.MaskKey.SMOOTH
+                    se.gendut.klipp.engine.MaskKey.SMOOTH -> se.gendut.klipp.engine.MaskKey.HOLD
+                    else -> se.gendut.klipp.engine.MaskKey.LINEAR
+                }))
+            }
+        },
+        view = view, zoomBar = false,
+        onEase = { k, e ->
+            keyOf(k)?.let { mk ->
+                put(box.setInterp(mk, when (e) {
+                    se.gendut.klipp.engine.KfEase.EASY -> se.gendut.klipp.engine.MaskKey.SMOOTH
+                    se.gendut.klipp.engine.KfEase.HOLD -> se.gendut.klipp.engine.MaskKey.HOLD
+                    else -> se.gendut.klipp.engine.MaskKey.LINEAR
+                }))
+            }
+        },
+        onValue = { k, v -> keyOf(k)?.let { mk -> put(box.copy(keys = box.keys.map { if (it == mk) pair.write(it, v) else it })) } },
+        onLive = { ks ->
+            if (ks == null) liveEnd()
+            // (only the dragged keyframe changes: the others keep theirs, a track's keyframes still the track's)
+            else live(box.copy(keys = box.keys.map { m ->
+                ks.firstOrNull { it.mt == mt(m) }?.takeIf { it.v != pair.read(m.cx, m.cy, m.w, m.h) }?.let { pair.write(m, it.v) } ?: m
+            }))
+        },
+        onLiveDrop = liveDrop,
+        format = { "%.0f %%".format(it) },
+        onDelete = { k -> keyOf(k)?.let { mk -> put(box.copy(keys = box.keys - mk)) } },
+        onEdits = { es -> put(box.edited(es, tol, ::srcOf, pair)) },
+        onDeleteMany = { ks ->
+            val rest = box.keys.filter { m -> ks.none { it.mt == mt(m) } }
+            // (all of them gone: the box as it is at the playhead, not animated – as the last keyframe's diamond leaves it)
+            put(if (rest.isEmpty()) box.at(srcOf(state.playhead)) else box.copy(keys = rest))
+        },
+        onEaseMany = { ks, e ->
+            val to = when (e) {
+                se.gendut.klipp.engine.KfEase.EASY -> se.gendut.klipp.engine.MaskKey.SMOOTH
+                se.gendut.klipp.engine.KfEase.HOLD -> se.gendut.klipp.engine.MaskKey.HOLD
+                else -> se.gendut.klipp.engine.MaskKey.LINEAR
+            }
+            put(box.copy(keys = box.keys.map { m -> if (ks.any { it.mt == mt(m) }) m.copy(interp = to) else m }))
+        },
+        unit = " %",
+        // (as the box keeps them: a crop's edge stops at the one across from it)
+        keep = { k, v -> keyOf(k)?.let { m -> pair.write(m, v).let { w -> pair.read(w.cx, w.cy, w.w, w.h) } } ?: v },
+        reversed = info.reverse,
+        limits = pair.limits,
+        eases = listOf(se.gendut.klipp.engine.KfEase.LINEAR, se.gendut.klipp.engine.KfEase.EASY, se.gendut.klipp.engine.KfEase.HOLD),
+        boxEase = true,
+    )
+}
+
+/**
+ * This box with several keyframes changed at once ([BoxPair]'s values written, then the moves): the moved ones taken
+ * out before any lands, so none lands on one still to move; one that stays where a moved one lands is replaced (as
+ * [se.gendut.klipp.engine.LayerMask.moveKey] replaces it). [srcOf]: timeline time → source time.
+ */
+internal fun se.gendut.klipp.engine.LayerMask.edited(es: List<KfEdit>, tol: Double, srcOf: (Float) -> Double, pair: BoxPair): se.gendut.klipp.engine.LayerMask {
+    fun mt(k: se.gendut.klipp.engine.MaskKey) = Math.round(k.t * 1e6)
+    val written = keys.map { m -> es.firstOrNull { it.mt == mt(m) }?.v?.let { pair.write(m, it) } ?: m }
+    val moves = written.mapNotNull { m -> es.firstOrNull { it.mt == mt(m) }?.t?.let { t -> m to srcOf(t) } }
+    if (moves.isEmpty()) return copy(keys = written)
+    val landed = moves.map { (m, to) -> m.copy(t = to) }
+    val gone = moves.map { it.first }.toSet()
+    val rest = written.filter { m -> m !in gone && landed.none { abs(it.t - m.t) <= tol } }
+    return copy(keys = (rest + landed).sortedBy { it.t })
+}
+
 private val FULL_FRAME = se.gendut.klipp.engine.LayerMask(w = 1f, h = 1f, feather = 0f)
+
+/**
+ * Two crop edges across from each other ([a], [b]; [oa], [ob] what they were) as they may be: together at most the
+ * whole picture, the one that changed stopping at the other (the other isn't pushed); both changed: [b] gives way.
+ */
+internal fun edgesStop(a: Float, b: Float, oa: Float, ob: Float): Pair<Float, Float> {
+    val ca = a.coerceIn(0f, 1f); val cb = b.coerceIn(0f, 1f)
+    if (ca + cb <= 1f) return ca to cb
+    // (unchanged: as the graph reads it back – rounded to a thousandth of a percent)
+    val aMoved = abs(ca - oa) > 2e-5f; val bMoved = abs(cb - ob) > 2e-5f
+    return if (aMoved && !bMoved) (1f - cb) to cb else ca to (1f - ca)
+}
 
 /** Keeps the crop only while it does something: the whole frame, unfeathered and without keyframes, is no crop. */
 private fun cropOrNull(c: se.gendut.klipp.engine.LayerMask) = c.takeUnless { !it.animated && it.feather <= 0f && it.w >= 0.999f && it.h >= 0.999f }
 
-/** The crop as edges, each a fraction of the picture in from its side. */
-private fun se.gendut.klipp.engine.LayerMask.withEdges(l: Float, t: Float, r: Float, b: Float): se.gendut.klipp.engine.LayerMask {
-    val ll = l.coerceIn(0f, 0.98f); val tt = t.coerceIn(0f, 0.98f)
-    val rr = r.coerceIn(0f, 0.98f - ll); val bb = b.coerceIn(0f, 0.98f - tt)
+/**
+ * The crop as edges, each a fraction of the picture in from its side; two across from each other meet at most (the
+ * whole picture cropped away). Past that the right or bottom one gives way – a caller that knows which edge moves stops
+ * that one first ([edgesStop]).
+ */
+internal fun se.gendut.klipp.engine.LayerMask.withEdges(l: Float, t: Float, r: Float, b: Float): se.gendut.klipp.engine.LayerMask {
+    val ll = l.coerceIn(0f, 1f); val tt = t.coerceIn(0f, 1f)
+    val rr = r.coerceIn(0f, 1f - ll); val bb = b.coerceIn(0f, 1f - tt)
     return copy(cx = (ll + 1f - rr) / 2f, cy = (tt + 1f - bb) / 2f, w = 1f - rr - ll, h = 1f - bb - tt)
 }
 
@@ -703,9 +1081,12 @@ private fun CropSection(gs: GradeState, p: ClipProps, state: EditorState, backen
     val tol = (FRAME / 2.0) * abs(info?.speed ?: 1.0).coerceAtLeast(1e-3)
     val cur by remember(crop, info) { androidx.compose.runtime.derivedStateOf { if (crop.animated) crop.at(srcOf(state.playhead)) else crop } }
     fun keySrc(): Double? = srcOf(state.playhead)
+    fun edges() = cur.let { c -> floatArrayOf(c.cx - c.w / 2f, c.cy - c.h / 2f, 1f - c.cx - c.w / 2f, 1f - c.cy - c.h / 2f) }
     fun edit(l: Float? = null, t: Float? = null, r: Float? = null, b: Float? = null): se.gendut.klipp.engine.LayerMask {
-        val c = cur
-        return crop.withValues(c.withEdges(l ?: (c.cx - c.w / 2f), t ?: (c.cy - c.h / 2f), r ?: (1f - c.cx - c.w / 2f), b ?: (1f - c.cy - c.h / 2f)), keySrc(), tol)
+        val (l0, t0, r0, b0) = edges()
+        // (the edge that moves stops at the one across from it – that one isn't pushed)
+        return crop.withValues(cur.withEdges(l?.coerceAtMost(1f - r0) ?: l0, t?.coerceAtMost(1f - b0) ?: t0,
+            r?.coerceAtMost(1f - l0) ?: r0, b?.coerceAtMost(1f - t0) ?: b0), keySrc(), tol)
     }
     val view = remember(clip) { KfView() }
     val anim = info?.let { boxAnim(it, crop, tol, state, view, ::srcOf, ::keySrc) { m -> set(m) } }
@@ -727,14 +1108,21 @@ private fun CropSection(gs: GradeState, p: ClipProps, state: EditorState, backen
         }
     }
     PanelCard(Modifier.padding(top = 10.dp), title = stringResource(R.string.properties_crop_edges)) {
-        PropSlider(stringResource(R.string.properties_crop_left), cur.cx - cur.w / 2f, 0f, 0.98f, 0f, ::pct, "cropL", anim = anim, lane = false,
-            onLive = { live(edit(l = it)) }) { set(edit(l = it)); done() }
-        PropSlider(stringResource(R.string.properties_crop_right), 1f - cur.cx - cur.w / 2f, 0f, 0.98f, 0f, ::pct, "cropR", anim = anim, lane = false,
-            onLive = { live(edit(r = it)) }) { set(edit(r = it)); done() }
-        PropSlider(stringResource(R.string.properties_crop_top), cur.cy - cur.h / 2f, 0f, 0.98f, 0f, ::pct, "cropT", anim = anim, lane = false,
-            onLive = { live(edit(t = it)) }) { set(edit(t = it)); done() }
-        PropSlider(stringResource(R.string.properties_crop_bottom), 1f - cur.cy - cur.h / 2f, 0f, 0.98f, 0f, ::pct, "cropB", anim = anim,
-            onLive = { live(edit(b = it)) }) { set(edit(b = it)); done() }
+        // (in pairs; keyed, one above the other – the ◀ ◆ ▶ and the lane under Bottom need the width)
+        SliderPair(stack = crop.animated, {
+            PropSlider(stringResource(R.string.properties_crop_left), cur.cx - cur.w / 2f, 0f, 1f, 0f, ::pct, "cropL", anim = anim, lane = false,
+                stop = 1f - edges()[2], onLive = { live(edit(l = it)) }) { set(edit(l = it)); done() }
+        }, {
+            PropSlider(stringResource(R.string.properties_crop_right), 1f - cur.cx - cur.w / 2f, 0f, 1f, 0f, ::pct, "cropR", anim = anim, lane = false,
+                stop = 1f - edges()[0], onLive = { live(edit(r = it)) }) { set(edit(r = it)); done() }
+        })
+        SliderPair(stack = crop.animated, {
+            PropSlider(stringResource(R.string.properties_crop_top), cur.cy - cur.h / 2f, 0f, 1f, 0f, ::pct, "cropT", anim = anim, lane = false,
+                stop = 1f - edges()[3], onLive = { live(edit(t = it)) }) { set(edit(t = it)); done() }
+        }, {
+            PropSlider(stringResource(R.string.properties_crop_bottom), 1f - cur.cy - cur.h / 2f, 0f, 1f, 0f, ::pct, "cropB", anim = anim,
+                stop = 1f - edges()[1], onLive = { live(edit(b = it)) }) { set(edit(b = it)); done() }
+        })
         PropSlider(stringResource(R.string.properties_mask_feather), crop.feather, 0f, 0.5f, 0f, ::pct, "cropFeather", lane = false,
             onLive = { live(crop.copy(feather = it)) }) { set(crop.copy(feather = it)); done() }
     }
@@ -825,8 +1213,9 @@ fun CropOverlay(state: EditorState, gs: GradeState, modifier: Modifier = Modifie
                 var nl = l; var nt = t; var nr = 1f - r; var nb = 1f - b
                 if (hit != null) {
                     val (ex, ey) = hit.third
-                    if (ex < 0) nl = q[0]; if (ex > 0) nr = 1f - q[0]
-                    if (ey < 0) nt = q[1]; if (ey > 0) nb = 1f - q[1]
+                    // (a handle's edge stops at the one across from it – that one isn't pushed)
+                    if (ex < 0) nl = q[0].coerceAtMost(1f - nr); if (ex > 0) nr = (1f - q[0]).coerceAtMost(1f - nl)
+                    if (ey < 0) nt = q[1].coerceAtMost(1f - nb); if (ey > 0) nb = (1f - q[1]).coerceAtMost(1f - nt)
                 } else {
                     val dx = (q[0] - p0[0]).coerceIn(-l, 1f - r); val dy = (q[1] - p0[1]).coerceIn(-t, 1f - b)
                     nl = l + dx; nr = 1f - r - dx; nt = t + dy; nb = 1f - b - dy
@@ -1025,14 +1414,21 @@ private fun MaskControls(
     val maskView = remember(clip) { KfView() }
     val anim = info?.let { boxAnim(it, mask, tol, state, maskView, ::srcOf, ::keySrc) { m -> set(fx.copy(mask = m)) } }
     fun pct(v: Float) = "%.0f %%".format(v * 100)
-    PropSlider(stringResource(R.string.properties_mask_center_x), cur.cx, 0f, 1f, 0.5f, ::pct, "maskX", anim = anim, lane = false,
-        onLive = { v -> live(edit { it.copy(cx = v) }) }) { v -> set(edit { it.copy(cx = v) }); done() }
-    PropSlider(stringResource(R.string.properties_mask_center_y), cur.cy, 0f, 1f, 0.5f, ::pct, "maskY", anim = anim, lane = false,
-        onLive = { v -> live(edit { it.copy(cy = v) }) }) { v -> set(edit { it.copy(cy = v) }); done() }
-    PropSlider(stringResource(R.string.properties_mask_width), cur.w, 0.02f, 1.5f, 0.6f, ::pct, "maskW", anim = anim, lane = false,
-        onLive = { v -> live(edit { it.copy(w = v) }) }) { v -> set(edit { it.copy(w = v) }); done() }
-    PropSlider(stringResource(R.string.properties_mask_height), cur.h, 0.02f, 1.5f, 0.6f, ::pct, "maskH", anim = anim,
-        onLive = { v -> live(edit { it.copy(h = v) }) }) { v -> set(edit { it.copy(h = v) }); done() }
+    // (in pairs; keyed, one above the other – the ◀ ◆ ▶ and the lane under Height need the width)
+    SliderPair(stack = mask.animated, {
+        PropSlider(stringResource(R.string.properties_mask_center_x), cur.cx, 0f, 1f, 0.5f, ::pct, "maskX", anim = anim, lane = false,
+            onLive = { v -> live(edit { it.copy(cx = v) }) }) { v -> set(edit { it.copy(cx = v) }); done() }
+    }, {
+        PropSlider(stringResource(R.string.properties_mask_center_y), cur.cy, 0f, 1f, 0.5f, ::pct, "maskY", anim = anim, lane = false,
+            onLive = { v -> live(edit { it.copy(cy = v) }) }) { v -> set(edit { it.copy(cy = v) }); done() }
+    })
+    SliderPair(stack = mask.animated, {
+        PropSlider(stringResource(R.string.properties_mask_width), cur.w, 0.02f, 1.5f, 0.6f, ::pct, "maskW", anim = anim, lane = false,
+            onLive = { v -> live(edit { it.copy(w = v) }) }) { v -> set(edit { it.copy(w = v) }); done() }
+    }, {
+        PropSlider(stringResource(R.string.properties_mask_height), cur.h, 0.02f, 1.5f, 0.6f, ::pct, "maskH", anim = anim,
+            onLive = { v -> live(edit { it.copy(h = v) }) }) { v -> set(edit { it.copy(h = v) }); done() }
+    })
     PropSlider(stringResource(R.string.properties_mask_feather), mask.feather, 0f, 0.5f, 0.03f, ::pct, "maskFeather",
         onLive = { v -> live(fx.copy(mask = mask.copy(feather = v))) }) { set(fx.copy(mask = mask.copy(feather = it))); done() }
     // tracking: the mask follows an object through the clip (from the frame at the playhead, in both directions) → keyframes

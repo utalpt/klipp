@@ -1,5 +1,6 @@
 package se.gendut.klipp
 
+import androidx.compose.foundation.layout.BoxWithConstraints
 import android.graphics.BitmapFactory
 import androidx.annotation.StringRes
 import androidx.compose.animation.animateColorAsState
@@ -98,8 +99,15 @@ interface ProjectsBackend {
     fun rename(id: String, name: String)
     fun duplicate(id: String)
     fun delete(id: String)
+    /** What clearing the caches only project [id] uses would free; null when it can't be told. */
+    suspend fun cacheUse(id: String): ProjectCacheUse? = null
+    /** Clears them (proxies, pre-renders, node caches); the project, its media and other projects' caches stay. */
+    fun clearCaches(id: String) {}
     /** Write project [id] as a package (.klipp) to [to]; [withMedia] = with the media files. */
     fun export(id: String, withMedia: Boolean, to: android.net.Uri) {}
+    /** The last package with media that couldn't be saved, until it is dismissed (see [PackageFailedDialog]). */
+    val packageFailure: PackageFailure? get() = null
+    fun dismissPackageFailure() {}
     /** Read a package as a new project. */
     fun import(from: android.net.Uri) {}
     /** Progress (0..1) of an export/import in progress; null = none. */
@@ -123,6 +131,14 @@ interface ProjectsBackend {
     /** Saves kept file [key] to [to] (removed from the app once it is saved whole). */
     fun saveKept(key: String, to: android.net.Uri) {}
     fun dropKept(key: String) {}
+}
+
+/** Project [id], called [name], couldn't be saved as a package with its media: [message] says why. */
+data class PackageFailure(val id: String, val name: String, val message: String)
+
+/** The caches only one project uses (bytes), and how many of its media files other projects use too ([shared]: kept). */
+data class ProjectCacheUse(val proxies: Long, val renders: Long, val nodes: Long, val shared: Int) {
+    val total get() = proxies + renders + nodes
 }
 
 /** A project's last backup: when (null = never), whether the project changed since, whether all media were in it. */
@@ -254,6 +270,7 @@ fun ProjectsScreen(backend: ProjectsBackend, onSettings: (() -> Unit)? = null, o
     var renaming by remember { mutableStateOf<ProjectCard?>(null) }
     var deleting by remember { mutableStateOf<ProjectCard?>(null) }
     var versionsOf by remember { mutableStateOf<ProjectCard?>(null) }
+    var clearingCache by remember { mutableStateOf<ProjectCard?>(null) }
     // several projects selected, to delete them at once (the open one can't be: it is left out)
     var selecting by remember { mutableStateOf(false) }
     var picked by remember { mutableStateOf(emptySet<String>()) }
@@ -278,7 +295,7 @@ fun ProjectsScreen(backend: ProjectsBackend, onSettings: (() -> Unit)? = null, o
         uri?.let { backend.import(it) }
     }
     // files a failed export couldn't put back (the user's earlier package): saved elsewhere or removed from here
-    val kept by produceState(emptyList<Pair<String, String>>(), backend, backend.revision) {
+    val kept by produceState(emptyList<Pair<String, String>>(), backend, backend.revision, se.gendut.klipp.engine.ExportPublish.keptRevision.intValue) {
         value = kotlinx.coroutines.withContext(backend.io) { backend.keptFiles() }
     }
     var pendingKept by rememberSaveable { mutableStateOf<String?>(null) }
@@ -294,6 +311,9 @@ fun ProjectsScreen(backend: ProjectsBackend, onSettings: (() -> Unit)? = null, o
     // "All projects" at the top (it holds on to the first item it showed) – it starts at the top instead
     val grid = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
     LaunchedEffect(hero?.id) { if (hero != null && query == null && grid.firstVisibleItemIndex <= 1) grid.scrollToItem(0) }
+    // the same when choosing several ends (cancelled, or the chosen ones deleted): the open project's card comes back above
+    // the first tile, out of view – the open project looked gone from the list (the OnePlus, 2026-12-13)
+    LaunchedEffect(selecting) { if (!selecting && query == null) grid.scrollToItem(0) }
     val shown = query?.trim().let { q ->
         when {
             selecting -> projects.filter { !it.current }
@@ -339,7 +359,7 @@ fun ProjectsScreen(backend: ProjectsBackend, onSettings: (() -> Unit)? = null, o
                     androidx.compose.material3.LinearProgressIndicator(progress = { f }, Modifier.fillMaxWidth().padding(top = 6.dp), color = K.Primary, trackColor = K.SurfaceHigh)
                 }
             }
-            for (k in kept) KeptRow(k.second, onSave = { pendingKept = k.first; saveKeptDoc.launch(k.second) }, onRemove = { droppingKept = k })
+            for (k in kept) KeptRow(k.second, video = k.first.startsWith("video"), onSave = { pendingKept = k.first; saveKeptDoc.launch(k.second) }, onRemove = { droppingKept = k })
             LazyVerticalGrid(
                 GridCells.Adaptive(160.dp), Modifier.weight(1f).testTag("projectGrid"), state = grid,
                 // (room for New project under the last row)
@@ -414,6 +434,7 @@ fun ProjectsScreen(backend: ProjectsBackend, onSettings: (() -> Unit)? = null, o
                     ExportChoice(stringResource(R.string.projectsscreen_export_file_only), stringResource(R.string.projectsscreen_export_only_hint), "exportProjectOnly") { export(false) }
                     MenuRow(stringResource(R.string.projectsscreen_versions)) { menuFor = null; versionsOf = p }
                     if (folder != null) MenuRow(stringResource(R.string.projectsscreen_backup_change)) { menuFor = null; pendingBackup = null; pickFolder.launch(null) }
+                    MenuRow(stringResource(R.string.project_cache_menu), tag = "projectCache") { menuFor = null; clearingCache = p }
                     if (!p.current) MenuRow(stringResource(R.string.projectsscreen_delete), danger = true) { menuFor = null; deleting = p }
                     // Klipp Lab: start selecting with this project, to delete several
                     if (!p.current) MenuRow(stringResource(R.string.projects17u_select_several)) { menuFor = null; selecting = true; picked = setOf(p.id) }
@@ -427,6 +448,7 @@ fun ProjectsScreen(backend: ProjectsBackend, onSettings: (() -> Unit)? = null, o
             containerColor = K.SurfaceHigh,
         )
     }
+    clearingCache?.let { p -> ProjectCacheDialog(p, backend, onDismiss = { clearingCache = null }) { clearingCache = null; haptics.confirm(); backend.clearCaches(p.id) } }
     versionsOf?.let { p ->
         val list by produceState<List<Pair<Long, Int>>?>(null, p.id) { value = withContext(backend.io) { backend.versions(p.id) } }
         AlertDialog(
@@ -513,6 +535,39 @@ fun ProjectsScreen(backend: ProjectsBackend, onSettings: (() -> Unit)? = null, o
     }
 }
 
+/** Asks before the caches only project [p] uses are cleared: what goes and how much, what stays, and what it costs. */
+@Composable
+private fun ProjectCacheDialog(p: ProjectCard, backend: ProjectsBackend, onDismiss: () -> Unit, onClear: () -> Unit) {
+    // (worked out: false until it is; then null = whose the files are can't be told)
+    var known by remember(p.id) { mutableStateOf(false) }
+    var use by remember(p.id) { mutableStateOf<ProjectCacheUse?>(null) }
+    LaunchedEffect(p.id, backend.revision) { use = backend.cacheUse(p.id); known = true }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.project_cache_title, p.name)) },
+        text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            val u = use
+            Text(
+                when {
+                    !known -> stringResource(R.string.project_cache_counting)
+                    u == null -> stringResource(R.string.project_cache_unknown)
+                    else -> stringResource(R.string.project_cache_size, u.total / 1e6, u.proxies / 1e6, u.renders / 1e6, u.nodes / 1e6)
+                },
+                color = K.OnSurface, fontSize = 14.sp, lineHeight = 20.sp, modifier = Modifier.testTag("projectCache:size"),
+            )
+            Text(stringResource(R.string.project_cache_text), color = K.OnSurface, fontSize = 14.sp, lineHeight = 20.sp)
+            if (u != null && u.shared > 0) Text(pluralStringResource(R.plurals.project_cache_shared, u.shared, u.shared), color = K.OnSurfaceVar,
+                fontSize = 13.sp, lineHeight = 18.sp, modifier = Modifier.testTag("projectCache:shared"))
+            Text(stringResource(R.string.project_cache_kept), color = K.OnSurfaceVar, fontSize = 13.sp, lineHeight = 18.sp)
+            // a message (an action refused, an error) shows in the dialog, not behind it
+            MessageHost(inline = true)
+        } },
+        confirmButton = { FlatTextButton(onClick = onClear, enabled = use != null, modifier = Modifier.testTag("projectCache:clear")) { Text(stringResource(R.string.project_cache_clear)) } },
+        dismissButton = { FlatTextButton(onClick = onDismiss, modifier = Modifier.testTag("projectCache:cancel")) { Text(stringResource(R.string.projectsscreen_cancel)) } },
+        containerColor = K.SurfaceHigh,
+    )
+}
+
 /** The package's file name: the project's name (without characters file systems refuse) + .klipp. */
 object ProjectPackageName {
     fun of(name: String): String = name.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().ifBlank { "Klipp" } + "." + se.gendut.klipp.engine.ProjectPackage.EXT
@@ -535,10 +590,10 @@ private fun ExportChoice(title: String, hint: String, tag: String, onClick: () -
 }
 
 @Composable
-private fun MenuRow(label: String, danger: Boolean = false, onClick: () -> Unit) {
+private fun MenuRow(label: String, danger: Boolean = false, tag: String? = null, onClick: () -> Unit) {
     Text(
         label, color = if (danger) K.Error else K.OnSurface, fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
-        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+        modifier = (if (tag != null) Modifier.testTag(tag) else Modifier).fillMaxWidth().clip(RoundedCornerShape(12.dp))
             .combinedClickable(onClick = onClick).padding(horizontal = 8.dp, vertical = 14.dp),
     )
 }
@@ -633,7 +688,7 @@ private fun HeroCard(p: ProjectCard, backup: BackupInfo?, onOpen: () -> Unit, on
                 // the backups, in a word (shown once known; "changed" and "never" stand out a little)
                 backup?.let { b ->
                     Text(backupLabel(b), color = if (b.time != null && !b.changed && b.complete) K.OnSurfaceVar else K.OnSurface, fontSize = 12.sp, lineHeight = 16.sp,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.testTag("heroBackup"))
+                        maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.testTag("heroBackup"))
                 }
             }
             // the page's play: the one filled accent
@@ -669,10 +724,10 @@ private fun factsLabel(p: ProjectCard): String {
 /** "All projects · 5" over the grid, with Import at its end. */
 /** A file a failed export couldn't put back, kept in the app: save it elsewhere, or remove it. */
 @Composable
-private fun KeptRow(name: String, onSave: () -> Unit, onRemove: () -> Unit) {
+private fun KeptRow(name: String, video: Boolean, onSave: () -> Unit, onRemove: () -> Unit) {
     Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp).testTag("keptFile")) {
         Text(stringResource(R.string.projectsscreen_kept_title, name), color = K.OnSurface, fontSize = 14.sp)
-        Text(stringResource(R.string.projectsscreen_kept_hint), color = K.OnSurfaceVar, fontSize = 13.sp)
+        Text(stringResource(if (video) R.string.export_video_keep_hint else R.string.projectsscreen_kept_hint), color = K.OnSurfaceVar, fontSize = 13.sp)
         Row(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             PillButton(stringResource(R.string.projectsscreen_save), onSave, Modifier.testTag("keptSave"))
             PillButton(stringResource(R.string.projectsscreen_kept_remove), onRemove, Modifier.testTag("keptRemove"), filled = false)
@@ -683,23 +738,61 @@ private fun KeptRow(name: String, onSave: () -> Unit, onRemove: () -> Unit) {
 @Composable
 private fun AllProjectsRow(count: Int, onImport: () -> Unit) {
     val all = stringResource(R.string.projectsscreen_all_projects)
-    Row(Modifier.fillMaxWidth().height(52.dp).padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(
-            buildAnnotatedString {
-                append(all)
-                withStyle(SpanStyle(color = K.OnSurfaceVar, fontWeight = FontWeight.Medium)) { append(" · $count") }
-            },
-            color = K.OnSurface, fontSize = 22.sp, lineHeight = 28.sp, fontFamily = Type.Heavy, maxLines = 1, modifier = Modifier.weight(1f),
-        )
+    val heading = buildAnnotatedString {
+        append(all)
+        withStyle(SpanStyle(color = K.OnSurfaceVar, fontWeight = FontWeight.Medium)) { append(" · $count") }
+    }
+    val headStyle = TextStyle(fontSize = 22.sp, lineHeight = 28.sp, fontFamily = Type.Heavy)
+    val importStyle = TextStyle(fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+    val import = stringResource(R.string.projectsscreen_import)
+    val measurer = androidx.compose.ui.text.rememberTextMeasurer()
+    BoxWithConstraints { val wide = constraints.maxWidth; Row(Modifier.fillMaxWidth().height(52.dp).padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        // (the heading comes first: on a narrow phone the button says only "Import" – the heading was pushed down to "All")
+        val room = wide - with(androidx.compose.ui.platform.LocalDensity.current) { (12 + 12 + 18 + 6 + 12 + 8).dp.roundToPx() }
+        val whole = measurer.measure(heading, headStyle, maxLines = 1).size.width +
+            measurer.measure(import, androidx.compose.material3.LocalTextStyle.current.merge(importStyle), maxLines = 1).size.width <= room
+        Text(heading, color = K.OnSurface, style = headStyle, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).testTag("allProjects"))
         Row(
             Modifier.height(44.dp).clip(RoundedCornerShape(14.dp)).clickable(role = Role.Button, onClick = onImport)
                 .padding(horizontal = 12.dp).testTag("importProject"),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Icon(Ic.Download, null, tint = K.OnSurface, modifier = Modifier.size(18.dp))
-            Text(stringResource(R.string.projectsscreen_import), color = K.OnSurface, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+            Text(if (whole) import else stringResource(R.string.projectsscreen_import_short), color = K.OnSurface, style = androidx.compose.material3.LocalTextStyle.current.merge(importStyle), maxLines = 1,
+                modifier = if (whole) Modifier else Modifier.semantics { contentDescription = import })
         }
+    } }
+}
+
+/**
+ * A package with media that couldn't be saved: why, that the project itself is still in Klipp, and the way on – the
+ * project file alone, with what it lacks. Shown over the app, not only on the projects page (an export goes on after it is
+ * closed).
+ */
+@Composable
+fun PackageFailedDialog(backend: ProjectsBackend) {
+    // (the project waiting for the file picker, kept if the activity is recreated meanwhile)
+    var pending by rememberSaveable { mutableStateOf<String?>(null) }
+    val createDoc = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        val id = pending; pending = null
+        if (uri != null && id != null) backend.export(id, false, uri)
     }
+    val f = backend.packageFailure ?: return
+    AlertDialog(
+        onDismissRequest = { backend.dismissPackageFailure() },
+        title = { Text(stringResource(R.string.projectsscreen_package_failed_title)) },
+        text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(f.message, color = K.OnSurface, fontSize = 14.sp, lineHeight = 20.sp, modifier = Modifier.testTag("packageFailed:why"))
+            Text(stringResource(R.string.projectsscreen_package_failed_safe, f.name), color = K.OnSurface, fontSize = 14.sp, lineHeight = 20.sp)
+            Text(stringResource(R.string.projectsscreen_package_failed_without), color = K.OnSurfaceVar, fontSize = 13.sp, lineHeight = 18.sp)
+        } },
+        confirmButton = { FlatTextButton(onClick = {
+            backend.dismissPackageFailure(); pending = f.id
+            createDoc.launch(ProjectPackageName.of(f.name, System.currentTimeMillis()))
+        }, modifier = Modifier.testTag("packageFailed:without")) { Text(stringResource(R.string.projectsscreen_package_failed_save)) } },
+        dismissButton = { FlatTextButton(onClick = { backend.dismissPackageFailure() }) { Text(stringResource(R.string.projectsscreen_close)) } },
+        containerColor = K.SurfaceHigh,
+    )
 }
 
 @Composable
@@ -768,6 +861,7 @@ fun NewProjectDialog(onDismiss: () -> Unit, onCreate: (NewProjectSpec) -> Unit) 
     val shownFps = if (autoFps) fps else fps ?: 25.0
     val size: Pair<Int, Int>? = if (custom) dim(cw)?.let { w -> dim(ch)?.let { h -> w to h } } else preset?.let { it.w to it.h }
     AlertDialog(
+        modifier = Modifier.aboveKeyboard(), properties = TypingDialog,
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.projectsscreen_new_project)) },
         text = { androidx.compose.foundation.layout.Column {
@@ -941,6 +1035,7 @@ fun ProjectSettingsDialog(
     var f by remember { mutableStateOf<Double?>(settingsFps(fps)) }
     var sr by remember { mutableStateOf(sampleRate) }
     AlertDialog(
+        modifier = Modifier.aboveKeyboard(), properties = TypingDialog,
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.projectsscreen_project_settings)) },
         text = { androidx.compose.foundation.layout.Column {

@@ -11,6 +11,9 @@ class FrameGrid(fps: Double) {
     /** Where slot [slot] is on the timeline (µs). */
     fun timeOf(slot: Long): Long = Math.round(slot * stepUs)
 
+    /** First microsecond past the previous slot's inclusive half-frame. */
+    internal fun dragStartUs(slot: Long) = (timeOf(slot - 1) + tolUs + 1).coerceAtLeast(0L)
+
     /** The first slot at or after [tUs] (timeline µs). */
     fun slotAtOrAfter(tUs: Long): Long = Math.ceil(tUs * fpsV / 1e6 - 1e-6).toLong()
 
@@ -154,6 +157,10 @@ class SourceSampler(fps: Double) {
     }
 
     /** The frame at [tauUs] (timeline): its presentation time (a slot, µs), or null when it is shown on no slot. */
+    /** [TauTrace]: the slot the last frame was given (before a slot already shown drops it). */
+    var lastCForTrace = Long.MIN_VALUE
+        private set
+
     fun next(tauUs: Long): Long? {
         var c = grid.slotOf(tauUs)
         if (k0 != Long.MIN_VALUE) {
@@ -162,6 +169,7 @@ class SourceSampler(fps: Double) {
             if (pin && first && c > k0 && tauUs < segStart + firstTime) c = k0
             if (pin && c < k0) c = k0
         }
+        lastCForTrace = c
         first = false
         // a later frame of a slot already shown (slots only rise with τ: the frame before had this one)
         if (lastSlot != Long.MIN_VALUE && c <= lastSlot) return null
@@ -240,6 +248,13 @@ class FillPlanner(
     private val itemEndUs: Long = endUs,
     /** False: the segment only begins at [segStartUs] in this render (see SourceSampler.startSegment). */
     private val pinFirst: Boolean = true,
+    /**
+     * Test builds' prototype (TimeMap, off by default: null): the item in its run – the frame is CHOSEN at its canonical
+     * time (the item's start in Klipp + its time in the item as Media3 gives it); everything else keeps the frame's own.
+     * A frame without the item's offset, or of a run made invalid, fails the export or render ([TimeMap.InvalidAttempt]):
+     * no frame of an invalid run is decided.
+     */
+    private val timeMap: TimeMap.Item? = null,
 ) : androidx.media3.effect.KlippFrameFill.Planner {
     private val grid = FrameGrid(fps)
     private val sampler = SourceSampler(fps).also { if (segStartUs != Long.MIN_VALUE) it.startSegment(segStartUs, nominalUs, itemEndUs, pinFirst) }
@@ -256,10 +271,36 @@ class FillPlanner(
 
     private fun filled(t: Long) = windows.any { t in it }
 
+    /** Where Media3 starts this item (composition µs) – told by the export where it adds it (see TimeMap); unknown: MIN_VALUE. */
+    @Volatile private var mediaStartUs = Long.MIN_VALUE
+
+    override fun onItemOffset(offsetToAddUs: Long) {
+        // (the prototype: one item, one offset – told again with another, the run is invalid)
+        val before = mediaStartUs
+        if (timeMap != null && before != Long.MIN_VALUE && before != offsetToAddUs) timeMap.run.invalidate("export item ${timeMap.n}: two offsets, $before and $offsetToAddUs")
+        mediaStartUs = offsetToAddUs
+    }
+
+    /** The timeline time the frame is chosen at: its own, or with the prototype its canonical one (see [timeMap]). */
+    private fun choiceTime(ptsUs: Long, tl: Long): Long {
+        val m = timeMap ?: return tl
+        val r = m.run
+        r.checkValid()
+        val s = mediaStartUs
+        if (s == Long.MIN_VALUE) { r.invalidate("export item ${m.n}: no offset for the frame at $ptsUs"); r.checkValid() }
+        r.exportFrame()
+        r.checkValid()
+        return m.startUs + (ptsUs - s) + originUs
+    }
+
     override fun next(ptsUs: Long): LongArray {
         val tl = ptsUs + originUs
         if (!started) { sampler.startSegment(tl, nominalUs, itemEndUs, pinFirst); started = true }
-        val at = sampler.next(tl) ?: return LongArray(0).also { CutTrace.log("fill", "seg=$segStartUs in=$ptsUs drop") }
+        val sel = choiceTime(ptsUs, tl)
+        val at = sampler.next(sel) ?: return LongArray(0).also {
+            CutTrace.log("fill", "seg=$segStartUs in=$ptsUs drop")
+            if (TauTrace.on) TauTrace.log("fill segStart=$segStartUs origin=$originUs in=$ptsUs tl=$tl sel=$sel slot=${sampler.lastCForTrace} out=drop")
+        }
         val slot = Math.round(at / grid.stepUs)
         val out = ArrayList<Long>()
         if (last != Long.MIN_VALUE) for (k in last + 1 until slot) grid.timeOf(k).let { if (filled(it)) out += it - originUs }
@@ -271,6 +312,7 @@ class FillPlanner(
         keptPts = ptsUs
         last = slot
         CutTrace.log("fill", "seg=$segStartUs in=$ptsUs out=$out")
+        if (TauTrace.on) TauTrace.log("fill segStart=$segStartUs origin=$originUs in=$ptsUs tl=$tl sel=$sel slot=${sampler.lastCForTrace} out=${out.joinToString(",")}")
         return out.toLongArray()
     }
 
@@ -358,12 +400,19 @@ class StartPinPlanner(
      * An item ends. A part held all through by a frame from before it (a slow source, a long gap in a variable-frame-
      * rate file) has no frame of its own: when the item of the frame kept unseen reaches past the part's start, that
      * frame is shown from the part's first slot – before, such a part came out without any frame.
+     *
+     * An edge and a slot are compared with [FrameGrid.LEAD_US] between them, as the frame rate does (a slot that close
+     * before an item's end is the next item's): they are rounded to whole µs differently (the edge from its distance to
+     * [originUs], the slot on the timeline) and the same place could differ by 1 µs. A part starting at a cut then showed
+     * the outgoing clip's last frame on its first slot, and the incoming clip's first frame came at the same time: the
+     * encoder dropped it as going backward in time, and the render failed every time with one frame missing (F1043).
      */
     override fun end(): LongArray {
         if (shown || keptAt == Long.MIN_VALUE) return LongArray(0)
-        val itemEnd = edgesUs.firstOrNull { it > keptAt } ?: Long.MAX_VALUE
+        // (an edge at the kept frame itself is where its own item begins, not where it ends)
+        val itemEnd = edgesUs.firstOrNull { it > keptAt + FrameGrid.LEAD_US } ?: Long.MAX_VALUE
         val first = Math.round(Math.ceil((visibleUs - 0.5) / stepUs) * stepUs) - originUs
-        if (itemEnd <= first) return LongArray(0)
+        if (first >= itemEnd - FrameGrid.LEAD_US) return LongArray(0)
         shown = true
         return longArrayOf(first)
     }

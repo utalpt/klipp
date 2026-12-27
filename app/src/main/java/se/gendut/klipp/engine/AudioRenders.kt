@@ -1,5 +1,6 @@
 package se.gendut.klipp.engine
 
+import kotlin.math.abs
 import android.content.Context
 import android.net.Uri
 import android.os.Handler
@@ -48,11 +49,12 @@ object AudioRenders {
      */
     private data class Job(val uri: Uri, val a: Double, val b: Double, val chain: String, val picks: List<Int> = emptyList(), val layout: ChannelLayout? = null,
                            /** The source's generation when asked for ([SourceIds], F08): the file it renders is of that one. */
-                           val gen: Int = SourceIds.gen(uri)) {
+                           val gen: Int = SourceIds.gen(uri), val exact: Boolean = false) {
         /** The source as the renditions name it: the file and its generation, the channels when picked, the layout they are folded by. */
         val src: String get() = sourceOf(uri, picks, layout, gen)
         val key: String by lazy {
-            val k = "$src@${"%.1f".format(java.util.Locale.ROOT, a)}-${"%.1f".format(java.util.Locale.ROOT, b)}#$chain"
+            // (tenths, except where the file starts exactly at the clip's in point: [remembers])
+            val k = "$src@${(if (abs(a * 10 - Math.round(a * 10)) < 1e-6) "%.1f" else "%.4f").format(java.util.Locale.ROOT, a)}-${"%.1f".format(java.util.Locale.ROOT, b)}#$chain"
             MessageDigest.getInstance("SHA-1").digest(k.toByteArray()).joinToString("") { "%02x".format(it) }
         }
     }
@@ -86,6 +88,8 @@ object AudioRenders {
     private fun mayTry(key: String) = failedAt[key]?.let { android.os.SystemClock.elapsedRealtime() - it >= RETRY_MS } ?: true
     /** Item → file (set by [ensure]; [rewrite] only has the clips). */
     private val itemUris = ConcurrentHashMap<Long, String>()
+    /** Counts the projects opened ([forgetProject]). */
+    @Volatile private var projects = 0
     /** Clip → source, for the clips that play some channels or another stream of their file (see [Job.picks]). */
     private val clipSources = ConcurrentHashMap<Long, String>()
 
@@ -148,10 +152,46 @@ object AudioRenders {
     fun hasRendered(c: ClipSnap, track: TrackSnap? = null): Boolean =
         c.afx.any { it.on && it.id in RENDERED } || track?.afx?.any { it.on && it.id in RENDERED } == true
 
+    /** An effect that plays what came before again: a file with it holds nothing from before the clip's own start. */
+    private fun remembers(e: AfxSnap) = e.on && (e.id == "delay" || e.id == "studio_reverb")
+
+    /**
+     * [split]'s part in the file of a clip at [speed]. The file is in the source's time and is sped up when it plays: an
+     * echo's time is given in that time, so it is heard as set, as before the file was made (at 2× it came after half
+     * the time. The engine's longest is 2 s.)
+     */
+    internal fun timed(pre: List<AfxSnap>, speed: Double): List<AfxSnap> {
+        val sp = abs(speed)
+        if (abs(sp - 1.0) < 1e-6 || sp <= 0.0) return pre
+        return pre.map { e -> if (e.id != "delay") e else e.copy(params = e.params + ("delay" to ((e.params["delay"] ?: 1.0) * sp).coerceAtMost(2.0))) }
+    }
+
     private fun rangeOf(c: ClipSnap): Pair<Double, Double> = c.sourceIn to c.sourceIn + c.duration * kotlin.math.abs(c.speed)
 
-    private fun covering(uri: String, chain: String, s0: Double, s1: Double): Rendition? =
-        ready.firstOrNull { it.uri == uri && it.chain == chain && it.a <= s0 + 1e-3 && it.b >= s1 - 1e-3 && it.file.exists() }
+    /**
+     * The stretch of the source clip [c] is heard from: its own, and what its crossfades on [track] play before its start
+     * and after its end – as far as the file goes ([len] s; null = not known: its own stretch only). A file made for the
+     * clip's own stretch has a second to spare on each side; trimmed into that second, the clip still got the file and its
+     * crossfade ended where the file did, though the original has more.
+     */
+    internal fun heardOf(c: ClipSnap, track: TrackSnap?, len: Double?): Pair<Double, Double> {
+        val (s0, s1) = rangeOf(c)
+        val (pre, post) = handles(c, track)
+        if (len == null || pre <= 0.0 && post <= 0.0) return s0 to s1
+        val sp = kotlin.math.abs(c.speed)
+        return minOf(s0, (s0 - pre * sp).coerceAtLeast(0.0)) to maxOf(s1, minOf(s1 + post * sp, len))
+    }
+
+    /** How far (s of the timeline) [c]'s crossfades reach before its start and after its end. */
+    private fun handles(c: ClipSnap, track: TrackSnap?): Pair<Double, Double> {
+        val x = track?.transitions.orEmpty().filter { it.from != null && it.to != null }
+        return (x.filter { it.to == c.id }.maxOfOrNull { c.start - it.start } ?: 0.0).coerceAtLeast(0.0) to
+            (x.filter { it.from == c.id }.maxOfOrNull { it.end - (c.start + c.duration) } ?: 0.0).coerceAtLeast(0.0)
+    }
+
+    /** [exact]: the file must start where the clip does ([remembers]): one from earlier echoes what was cut away before it. */
+    private fun covering(uri: String, chain: String, s0: Double, s1: Double, exact: Boolean = false): Rendition? =
+        ready.firstOrNull { it.uri == uri && it.chain == chain && it.a <= s0 + 1e-3 && (!exact || it.a >= s0 - 1e-3) && it.b >= s1 - 1e-3 && it.file.exists() }
 
     /**
      * An audio clip (on [track]) as it plays: from its rendered file (when ready) with the rest of its effects – and of
@@ -163,8 +203,8 @@ object AudioRenders {
         // (a source of an older generation – the file changed since – is no source: F08)
         val picked = clipSources[c.id]?.takeIf { src -> src.substringBefore("|g").let { u -> src.startsWith("$u|g${SourceIds.gen(Uri.parse(u))}") } }
         val uri = picked ?: itemUris[c.item]?.let { sourceOf(Uri.parse(it), emptyList()) } ?: return c
-        val (s0, s1) = rangeOf(c)
-        val r = covering(uri, AfxSnap.chainJson(sp.pre), s0, s1) ?: return c
+        val (s0, s1) = heardOf(c, track, MediaProbe.length(Uri.parse(uri.substringBefore("|g")), null))
+        val r = timed(sp.pre, c.speed).let { covering(uri, AfxSnap.chainJson(it), s0, s1, it.any(::remembers)) } ?: return c
         // a file of picked channels is the clip's own sound: nothing more to pick from it
         return if (picked != null) c.copy(item = r.id, sourceIn = (c.sourceIn - r.a).coerceAtLeast(0.0), afx = sp.rest, audioStream = 0, sourceChannels = emptyList(), layoutItem = null, trackAfx = sp.trackRest)
         else c.copy(item = r.id, sourceIn = (c.sourceIn - r.a).coerceAtLeast(0.0), afx = sp.rest, layoutItem = c.layoutItem ?: c.item, trackAfx = sp.trackRest)
@@ -188,8 +228,12 @@ object AudioRenders {
         return if (all.any { it == FAILED }) FAILED else all.min()
     }
 
-    /** The files the timeline's clips need and don't have (the clip's id with each). */
-    private fun jobsOf(context: Context, s: Snapshot, uriOf: (Long) -> Uri?): List<Pair<Long, Job?>> {
+    /**
+     * The files the timeline's clips need and don't have (the clip's id with each). [moved]: told when a clip that has its
+     * file was known by another source, or none, until now – what was planned before this played another file for it (the
+     * item and clip numbers are each project's own: another project's sound), or its effects live.
+     */
+    private fun jobsOf(context: Context, s: Snapshot, uriOf: (Long) -> Uri?, project: Int, moved: () -> Unit = {}): List<Pair<Long, Job?>> {
         val q = s.sequence ?: return emptyList()
         val out = ArrayList<Pair<Long, Job?>>()
         for (t in q.audio) for (c0 in t.clips) {
@@ -197,20 +241,27 @@ object AudioRenders {
             // a reversed clip renders its reversed file (once that exists)
             val c = if (c0.reverse) Reversals.rewrite(c0, true) else c0
             if (c.reverse || c.hold != null || c.text != null) continue
-            val pre = split(c.afx, t.afx)?.pre ?: continue
+            val pre = timed(split(c.afx, t.afx)?.pre ?: continue, c.speed)
             val file = uriOf(c.item) ?: continue
             // the clip's own stream and channels (a camera's microphone track): rendered from just those
             val pick = AudioChannels.resolve(file, uriOf(c.layoutItem ?: c.item) ?: file, c.audioStream, c.sourceChannels) ?: continue
             val uri = pick.uri
-            if (pick.picks.isEmpty() && uri == file && pick.layout == null) { itemUris[c.item] = uri.toString(); clipSources.remove(c0.id) }
-            else clipSources[c0.id] = sourceOf(uri, pick.picks, pick.layout)
+            val before = clipSources[c0.id] ?: itemUris[c.item]?.let { sourceOf(Uri.parse(it), emptyList()) }
+            synchronized(itemUris) {
+                // (another project was opened meanwhile: its numbers stand for other files, see [forgetProject])
+                if (project != projects) return@synchronized
+                if (pick.picks.isEmpty() && uri == file && pick.layout == null) { itemUris[c.item] = uri.toString(); clipSources.remove(c0.id) }
+                else clipSources[c0.id] = sourceOf(uri, pick.picks, pick.layout)
+            }
             val chain = AfxSnap.chainJson(pre)
-            val (s0, s1) = rangeOf(c)
-            if (covering(sourceOf(uri, pick.picks, pick.layout), chain, s0, s1) != null) { out += c0.id to null; continue }
+            val src = sourceOf(uri, pick.picks, pick.layout)
             val len = MediaProbe.probe(context, uri)?.duration?.takeIf { it > 0 }
-            val a = (Math.floor((s0 - MARGIN) * 10) / 10).coerceAtLeast(0.0)
+            val (s0, s1) = heardOf(c, t, len)
+            val exact = pre.any(::remembers)
+            if (covering(src, chain, s0, s1, exact) != null) { if (before != src) moved(); out += c0.id to null; continue }
+            val a = if (exact) s0 else (Math.floor((s0 - MARGIN) * 10) / 10).coerceAtLeast(0.0)
             val b = (Math.ceil((s1 + MARGIN) * 10) / 10).let { if (len != null) it.coerceAtMost(len) else it }
-            out += c0.id to Job(uri, a, maxOf(b, s1), chain, pick.picks, pick.layout)
+            out += c0.id to Job(uri, a, maxOf(b, s1), chain, pick.picks, pick.layout, exact = exact)
         }
         return out
     }
@@ -223,9 +274,13 @@ object AudioRenders {
             wanted = emptySet()
             return
         }
+        val project = projects
         worker.execute {
+            // (another project was opened while it waited: its numbers stand for other files)
+            if (project != projects) return@execute
             dir(app)
-            val jobs = runCatching { jobsOf(app, s, uriOf) }.getOrDefault(emptyList())
+            var moved = false
+            val jobs = runCatching { jobsOf(app, s, uriOf, project) { moved = true } }.getOrDefault(emptyList())
             wanted = jobs.mapNotNull { it.second?.key }.toSet()
             val keys = jobs.associate { (clip, j) -> clip to (j?.key ?: READY) }
             val fresh = jobs.mapNotNull { it.second }.distinctBy { it.key }.filter { mayTry(it.key) && queued.putIfAbsent(it.key, Unit) == null }
@@ -234,6 +289,7 @@ object AudioRenders {
                 clipJobs.putAll(keys)
                 for (j in fresh) if (progress[j.key] == null) progress[j.key] = 0f
                 for (k in keys.values) failed[k]?.let { progress[k] = FAILED }
+                if (moved) revision++
             }
             for (j in fresh) worker.execute { run(app, j) }
         }
@@ -247,24 +303,28 @@ object AudioRenders {
      * lets go at once: the job already running goes on in the background (its file is kept), the ones this call would
      * have run after it are left.
      */
-    suspend fun await(context: Context, s: Snapshot, uriOf: (Long) -> Uri?) = withContext(Dispatchers.IO) {
+    suspend fun await(context: Context, s: Snapshot, uriOf: (Long) -> Uri?): Boolean = withContext(Dispatchers.IO) {
         val app = context.applicationContext
-        if (s.sequence?.audio?.any { t -> t.clips.any { it.enabled && hasRendered(it, t) } } != true) return@withContext
-        val done = CompletableDeferred<Unit>()
+        if (s.sequence?.audio?.any { t -> t.clips.any { it.enabled && hasRendered(it, t) } } != true) return@withContext true
+        val project = projects
+        val done = CompletableDeferred<Boolean>()
         val stop = AtomicBoolean()
         worker.execute {
+            var complete = true
             try {
                 if (!stop.get()) {
                     dir(app)
-                    for (j in jobsOf(app, s, uriOf).mapNotNull { it.second }.distinctBy { it.key }) {
+                    for (j in jobsOf(app, s, uriOf, project).mapNotNull { it.second }.distinctBy { it.key }) {
                         if (stop.get()) break
                         // a failed one is tried once more (the export would otherwise play the effect live)
                         queued[j.key] = Unit
                         run(app, j, force = true)
+                        if (failed.containsKey(j.key)) complete = false
                     }
                 }
             } catch (_: Throwable) {
-            } finally { done.complete(Unit) }
+                complete = false
+            } finally { done.complete(complete) }
         }
         // waited for without holding a thread, so the export's cancel ends the wait (a blocking wait outlived it)
         try { done.await() } catch (e: CancellationException) { stop.set(true); throw e }
@@ -279,7 +339,12 @@ object AudioRenders {
         var poll: java.util.concurrent.ScheduledFuture<*>? = null
         try {
             if (!force && j.key !in wanted) { main.post { progress.remove(j.key) }; return }
-            if (covering(j.src, j.chain, j.a, j.b) != null) return
+            if (covering(j.src, j.chain, j.a, j.b, exact = j.exact) != null) {
+                failed.remove(j.key)
+                failedAt.remove(j.key)
+                main.post { progress[j.key] = 1f }
+                return
+            }
             attempts.incrementAndGet()
             failed.remove(j.key)
             se.gendut.klipp.CrashReport.note("afx render: ${j.uri.lastPathSegment} ${"%.1f".format(j.a)}–${"%.1f".format(j.b)} s")
@@ -358,11 +423,16 @@ object AudioRenders {
         ready += r
     }
 
+    /** Another project is opened: what its item and clip numbers stood for in the last one is not its files. */
+    fun forgetProject() = synchronized(itemUris) { projects++; itemUris.clear(); clipSources.clear() }
+
     /** Beyond [KEEP] files the oldest that no clip on the timeline plays are deleted. */
     private fun trim(d: File) = synchronized(ready) {
         if (ready.size <= KEEP) return@synchronized
         val used = HashSet<Long>()
-        for (uri in itemUris.values + clipSources.values) ready.filter { it.uri == uri }.forEach { used += it.id }
+        // (an item's address as the files name it, with its generation: compared bare it matched none, and a file being
+        // played could be the one deleted)
+        for (uri in itemUris.values.map { sourceOf(Uri.parse(it), emptyList()) } + clipSources.values) ready.filter { it.uri == uri }.forEach { used += it.id }
         for (r in ready.toList()) {
             if (ready.size <= KEEP) break
             if (r.id in used) continue
@@ -404,6 +474,8 @@ object AudioRenders {
         add(Rendition(sourceOf(Uri.parse(uri), emptyList()), a, b, chain, file, id))
         return id
     }
+
+    internal fun trimForTest(d: File) = trim(d)
 
     /** Renders started (for tests). */
     internal val attempts = java.util.concurrent.atomic.AtomicInteger()

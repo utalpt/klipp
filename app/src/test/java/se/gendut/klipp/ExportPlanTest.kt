@@ -3,6 +3,9 @@ package se.gendut.klipp
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -43,7 +46,10 @@ class ExportPlanTest {
         val unknown: Set<String> = emptySet(),
         val maxFps: Double = 240.0,
         override val dolbyVision: Support = Support.NO,
+        /** PQ kept (null: as [hdr]) – a phone may encode HLG but not PQ. */
+        val pq: Support? = null,
     ) : EncoderInfo {
+        override fun keeps(pq: Boolean): Support = if (pq) this.pq ?: hdr else hdr
         override val codecs: List<String> get() = maxShort.keys.toList()
         override fun size(mime: String, w: Int, h: Int): Support = when {
             mime in unknown -> Support.UNKNOWN
@@ -56,6 +62,24 @@ class ExportPlanTest {
 
     private fun plan(s: ExportSettings, caps: EncoderInfo, anyHdr: Boolean = false, anyTen: Boolean? = false, graded: Boolean = false) =
         ExportPlan.resolve(s, 3840, 2160, 30.0, anyHdr, anyTen, graded, caps)
+
+    /**
+     * Keeping HDR is checked for the transfer the file keeps (review of 519): a phone with HLG but no PQ encoder keeps an
+     * HLG export and says a PQ one becomes SDR – before, "either" passed and Media3 tone mapped the PQ one unasked.
+     */
+    @Test fun keepingHdrIsCheckedForTheTransferKept() {
+        val caps = Fake(mapOf(H264 to 2160, HEVC to 2160), ten = setOf(HEVC), hdr = Support.YES, pq = Support.NO)
+        val s = ExportSettings(hdr = true, codec = HEVC)
+        val hlg = ExportPlan.resolve(s, 3840, 2160, 30.0, true, true, false, caps, hdrPq = false)
+        assertTrue(hlg.hdr)
+        val pq = ExportPlan.resolve(s, 3840, 2160, 30.0, true, true, false, caps, hdrPq = true)
+        assertFalse(pq.hdr)
+        assertTrue(pq.warnings.any { it.kind == Kind.HDR_TO_SDR })
+        // the HLG export from OpenDRT goes by the HLG encoder
+        val noHlg = Fake(mapOf(H264 to 2160, HEVC to 2160), ten = setOf(HEVC), hdr = Support.NO, pq = Support.YES)
+        assertFalse(ExportPlan.resolve(ExportSettings(hlg = true), 3840, 2160, 30.0, false, false, false, noHlg, hlgReady = true).hlg)
+        assertTrue(ExportPlan.resolve(ExportSettings(hlg = true), 3840, 2160, 30.0, false, false, false, caps, hlgReady = true).hlg)
+    }
 
     @Test fun anOrdinaryExportHasNothingToSay() {
         val p = plan(ExportSettings(height = 1080), Fake(mapOf(H264 to 2160, HEVC to 2160)))
@@ -135,6 +159,33 @@ class ExportPlanTest {
         assertTrue(ExportPlan.resolve(s, 3840, 2160, 30.0, true, false, false, caps, stills = false).hdr)
     }
 
+    /**
+     * SDR video in a timeline with HDR: Media3 can't take it into an HDR export (it stopped with "Video frame processing
+     * error") – the export is SDR and says which clips (three named, then "…").
+     */
+    @Test fun hdrWithSdrVideoIsMadeSdrAndNamesTheClips() {
+        val s = ExportSettings(hdr = true, height = 1080)
+        val caps = Fake(mapOf(H264 to 2160, HEVC to 2160), hdr = Support.YES)
+        val p = ExportPlan.resolve(s, 3840, 2160, 30.0, true, false, false, caps, sdrVideo = listOf("a.mp4", "b.mp4"))
+        assertFalse(p.hdr)
+        assertEquals(Kind.HDR_SDR_VIDEO, p.warnings.single().kind)
+        assertEquals("a.mp4, b.mp4", p.warnings.single().names)
+        assertEquals("a, b, c, …", ExportPlan.clipList(listOf("a", "b", "c", "d")))
+        assertTrue(ExportPlan.resolve(s, 3840, 2160, 30.0, true, false, false, caps, sdrVideo = emptyList()).hdr)
+        // the options: HDR · keep can't be chosen, the clips are named, and the plan says the same
+        var st by androidx.compose.runtime.mutableStateOf(s)
+        val why = t(R.string.app_hdr_blocked_sdr_video, "a.mp4")
+        rule.setContent { KlippTheme { ExportOptions(st, 1920, 1080, 30.0, hdrPossible = true, hdrBlocked = why, caps = caps, hdrSdrVideo = listOf("a.mp4")) { st = it } } }
+        rule.waitForIdle()
+        rule.onNodeWithTag("exp:issue:HDR_SDR_VIDEO").assertExists()
+        rule.onNodeWithTag("exp:issue:HDR_GRADED").assertDoesNotExist()
+        rule.onNodeWithTag("expTab:2").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithTag("exp:hdr").assertIsNotEnabled()
+        rule.onNodeWithTag("exp:sdr").assertIsSelected()
+        rule.onAllNodesWithText(why).fetchSemanticsNodes().let { assertTrue("named: ${it.size}", it.isNotEmpty()) }
+    }
+
     @Test fun hlgFromOpenDrtOnlyWhenTheGradeEndsInIt() {
         val s = ExportSettings(hlg = true, height = 1080, codec = H264)
         val caps = Fake(mapOf(H264 to 2160, HEVC to 2160), hdr = Support.YES)
@@ -181,6 +232,40 @@ class ExportPlanTest {
         val on = good.copy(hlg = true, codec = HEVC)
         assertEquals(null, SimpleQuality.of(on, se.gendut.klipp.engine.ExportPreset.of(on, 3840, 2160, 30.0, caps)))
         assertEquals(SimpleQuality.GOOD, SimpleQuality.of(good, se.gendut.klipp.engine.ExportPreset.of(good, 3840, 2160, 30.0, caps)))
+    }
+
+    @Test fun dolbyVisionIsNotOfferedForAnExportThatKeepsPq() {
+        val DV = MimeTypes.VIDEO_DOLBY_VISION
+        val caps = Fake(mapOf(H264 to 2160, HEVC to 2160, DV to 2160), hdr = Support.YES, dolbyVision = Support.YES)
+        // the export keeps the first HDR clip's transfer; Dolby Vision 8.4 is HLG underneath, and the phone's encoder made
+        // a plain HDR10 file from PQ while the dialog said Dolby Vision: it is HEVC, and said
+        val pq = ExportPlan.resolve(ExportSettings(hdr = true, dolby = true, height = 1080), 3840, 2160, 30.0, true, false, false, caps, hdrPq = true)
+        assertTrue(pq.hdr)
+        assertFalse(pq.effective.dolby)
+        assertEquals(HEVC, pq.effective.codec)
+        assertEquals(Kind.DV_PQ, pq.warnings.single().kind)
+        // HLG made from the grade is HLG whatever the clips are: Dolby Vision as before
+        val hlg = ExportPlan.resolve(ExportSettings(hlg = true, dolby = true, height = 1080), 3840, 2160, 30.0, true, false, graded = true, caps = caps, hlgReady = true, hdrPq = true)
+        assertTrue(hlg.effective.dolby)
+        assertEquals(DV, hlg.effective.codec)
+        // PQ kept without Dolby Vision asked for: nothing to say
+        assertTrue(ExportPlan.resolve(ExportSettings(hdr = true, height = 1080), 3840, 2160, 30.0, true, false, false, caps, hdrPq = true).warnings.isEmpty())
+    }
+
+    @Test fun hdrChecksResolutionAndRateForBothOutputPaths() {
+        val dv = MimeTypes.VIDEO_DOLBY_VISION
+        val caps = Fake(mapOf(HEVC to 2160, dv to 1080), hdr = Support.YES,
+            dolbyVision = Support.YES, maxFps = 30.0)
+        for (keep in listOf(false, true)) {
+            val s = ExportSettings(hlg = !keep, hdr = keep, dolby = true, height = 2160)
+            val p = ExportPlan.resolve(s, 3840, 2160, 60.0, true, true, false, caps, hlgReady = true)
+            assertTrue(p.errors.isEmpty())
+            assertEquals(keep, p.hdr)
+            assertEquals(!keep, p.hlg)
+            assertFalse(p.effective.dolby)
+            assertEquals(HEVC, p.effective.codec)
+            assertEquals(setOf(Kind.DV_NONE, Kind.RATE_UNLISTED), p.warnings.map { it.kind }.toSet())
+        }
     }
 
     @Test fun dolbyVisionIsEitherHdrFileOnAPhoneWithTheEncoder() {
@@ -286,5 +371,25 @@ class ExportPlanTest {
         assertTrue(mb(se.gendut.klipp.engine.ExportPreset.QUALITY) > mb(se.gendut.klipp.engine.ExportPreset.COMPATIBLE))
         // no HEVC on the phone: H.264 for all of them
         assertEquals(H264, se.gendut.klipp.engine.ExportPreset.SMALLER.apply(mine, 1920, 1080, 30.0, Fake(mapOf(H264 to 2160))).codec)
+    }
+
+    @Test fun matchingIsOnlyOnWhereSomeoneTurnedItOn() {
+        val e = se.gendut.klipp.engine.ExportSettings()
+        org.junit.Assert.assertFalse(e.matchShots); org.junit.Assert.assertFalse(se.gendut.klipp.engine.ExportSettings.fromJson(null).matchShots)
+        // saved while it was on by default
+        org.junit.Assert.assertFalse(se.gendut.klipp.engine.ExportSettings.fromJson(org.json.JSONObject("""{"hlg":true,"matchShots":true}""")).matchShots)
+        for (on in listOf(true, false)) org.junit.Assert.assertEquals(on, se.gendut.klipp.engine.ExportSettings.fromJson(org.json.JSONObject(e.copy(matchShots = on).toJson().toString())).matchShots)
+    }
+
+    /** What changes the picture is a project's own choice: a new project never starts with another's. */
+    @Test fun aNewProjectInheritsNoPictureChanges() {
+        val c = org.robolectric.RuntimeEnvironment.getApplication()
+        val a = se.gendut.klipp.engine.ExportSettings(height = 720, matchShots = true, wideGrade = true)
+        se.gendut.klipp.engine.ExportSettings.save(c, "a", a)
+        assertEquals(a, se.gendut.klipp.engine.ExportSettings.load(c, "a"))
+        assertEquals(a.copy(matchShots = false, wideGrade = false), se.gendut.klipp.engine.ExportSettings.load(c, "b"))
+        // saved by 580 and 581
+        c.getSharedPreferences("export", 0).edit().putString("last", a.toJson().toString()).commit()
+        assertEquals(false, se.gendut.klipp.engine.ExportSettings.load(c, "b").matchShots)
     }
 }

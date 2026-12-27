@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -62,11 +63,11 @@ import androidx.compose.ui.semantics.scrollBy
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.animation.core.animateDecay
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import kotlinx.coroutines.launch
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -173,13 +174,15 @@ object SimpleStripModel {
     /**
      * Music and sound moved, trimmed or added in simple mode stay where they are put in the film – they don't hang on the
      * clip under them (a tune that jumps when a clip earlier in the film is shortened is what a beginner doesn't
-     * expect). Kept as the magnetic timeline's "disconnected", part of the edit (not an undo step of its own).
+     * expect). Kept as the magnetic timeline's "disconnected", part of the edit: the side state before it is returned
+     * (null = unchanged) for the edit to undo with its step, and to put back when the edit doesn't happen.
      */
-    fun pinInTime(state: EditorState, ids: Collection<Long>) {
+    fun pinInTime(state: EditorState, ids: Collection<Long>): MagSide? {
         val s = state.magSide
-        if (ids.isEmpty() || s.disconnected.containsAll(ids)) return
+        if (ids.isEmpty() || s.disconnected.containsAll(ids)) return null
         state.magSide = s.copy(disconnected = s.disconnected + ids)
         state.props?.requestSave()
+        return s
     }
 
     /**
@@ -189,9 +192,9 @@ object SimpleStripModel {
      */
     fun moveTo(state: EditorState, c: Clip, toStart: Float, level: Int): Boolean {
         if (moveBlock(state, c) != null) return false
-        if (c.kind.track == TrackKind.AUDIO) pinInTime(state, listOf(c.id))
+        val sideBefore = if (c.kind.track == TrackKind.AUDIO) pinInTime(state, listOf(c.id)) else null
         val dragged = if (state.linkedSelection) state.withPartners(listOf(c.id)) else setOf(c.id)
-        return state.magEdit(Str.t(R.string.projectcontroller_undo_move), state.carried(dragged, all = true), dragged) {
+        return state.magEdit(Str.t(R.string.projectcontroller_undo_move), state.carried(dragged, all = true), dragged, sideBefore) {
             it.move(c.id, toStart.coerceAtLeast(0f), level, state.keepConnected)
         }
     }
@@ -361,8 +364,8 @@ object SimpleStripModel {
         if (block(state, c, startEdge) != null) return false
         val d = clamp(state, c, startEdge, delta)
         if (abs(d) < 1e-4f) return false
-        if (c.kind.track == TrackKind.AUDIO) pinInTime(state, listOf(c.id))
-        return state.magTrim(c.id, startEdge, d)
+        val sideBefore = if (c.kind.track == TrackKind.AUDIO) pinInTime(state, listOf(c.id)) else null
+        return state.magTrim(c.id, startEdge, d, sideBefore)
     }
 
     /** Brings back everything trimmed off [c]'s start (or end), as one undo step (a clip from a file only). */
@@ -408,7 +411,11 @@ internal fun SimpleStrip(state: EditorState, modifier: Modifier = Modifier) {
     val stripScope = androidx.compose.runtime.rememberCoroutineScope()
     val line = SimpleStripModel.storyline(state)
     val others = SimpleStripModel.others(state)
-    val total = maxOf(state.clips.maxOfOrNull { it.end } ?: 0f, 1f)
+    val audioOnly = line.isEmpty() && state.clips.isNotEmpty() && state.clips.all { it.kind.track == TrackKind.AUDIO }
+    // no storyline yet (titles, captions and sound have their own rows): the first clip is offered where it will land, at zero
+    val noLine = line.isEmpty()
+    // Include sound past V1. Keep the existing minimum scale for films and the empty strip.
+    val total = state.projectEnd.let { if (audioOnly && it > 0f) it else maxOf(it, 1f) }
     val lanes = SimpleStripModel.lanes(state)
     val laneClips = lanes.flatMap { it.clips }
     // (a clip in the storyline or on a row: its handles and the line over the strip)
@@ -453,13 +460,17 @@ internal fun SimpleStrip(state: EditorState, modifier: Modifier = Modifier) {
     // (for the pinch, from the last layout: px a second at zoom 1, the room before the film, the strip's width, the
     // furthest it scrolls in s)
     val geo = remember { floatArrayOf(1f, 0f, 1f, 0f) }
-    Column(modifier.fillMaxSize().testTag("simpleStrip")) {
+    // the trim handles on the screen (start, end), for the large loupe over the one dragged
+    var origin by remember { mutableStateOf(Offset.Zero) }
+    val handles = remember { arrayOf(androidx.compose.ui.geometry.Rect.Zero, androidx.compose.ui.geometry.Rect.Zero) }
+    Box(modifier.fillMaxSize().onGloballyPositioned { origin = it.positionInRoot() }) {
+    Column(Modifier.fillMaxSize().testTag("simpleStrip")) {
         // what is going on: the drag's result, the selected clip's choices, or how to start
         StripInfo(state, selected, dragEdge, dragDelta, moving = movingId != null, onOpenAdvanced = { state.switchMode(false) },
             // (only when zoomed in past the whole film – a short film fits from the start)
             onOverview = if (zoomNow <= 1.01f) null else ({ zoom = 1f }))
         SimpleTip()
-        if (line.isEmpty() && state.clips.isNotEmpty()) {
+        if (noLine && lanes.any { it.kind == SimpleStripModel.LaneKind.OVERLAY }) {
             // the film is only on other tracks: the strip can't show it – left as it is
             AdvancedOnly(stringResource(R.string.simple_only_other_tracks)) { state.switchMode(false) }
             return@Column
@@ -473,9 +484,12 @@ internal fun SimpleStrip(state: EditorState, modifier: Modifier = Modifier) {
                     awaitEachGesture {
                         awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                         var anchor = Float.NaN
+                        var many = false
                         do {
                             val ev = awaitPointerEvent(PointerEventPass.Initial)
-                            if (ev.changes.count { it.pressed } >= 2) {
+                            // (a third finger ends it, also one beside the strip – the editor has taken the event then: three do nothing in Klipp)
+                            if (ev.changes.count { it.pressed } > 2 || ev.changes.any { it.isConsumed }) many = true
+                            if (!many && ev.changes.count { it.pressed } == 2) {
                                 val z = ev.calculateZoom()
                                 if (z != 1f) {
                                     // (from the zoom just set: several moves can come before the strip is laid out again)
@@ -736,11 +750,10 @@ internal fun SimpleStrip(state: EditorState, modifier: Modifier = Modifier) {
             }
             // let go moving ([v] px a second, + = later in the film): it runs on, slowing
             suspend fun runOn(v: Float, step: (Float) -> Float) {
-                if (abs(v) < 400f) return
                 var last = 0f
-                androidx.compose.animation.core.AnimationState(0f, v).animateDecay(androidx.compose.animation.core.exponentialDecay(frictionMultiplier = 1.4f)) {
+                runOut(0f, v, density.density) { value ->
                     val d = value - last; last = value
-                    if (d != 0f && step(d) == 0f) cancelAnimation()
+                    d == 0f || step(d) != 0f
                 }
             }
             // without the centred line the scrubbed playhead is kept in view: as it comes to the strip's edge the strip
@@ -821,7 +834,7 @@ internal fun SimpleStrip(state: EditorState, modifier: Modifier = Modifier) {
             // (the clip shown where it will land: at the snapped place)
             fun shownAt(c: Clip) = Offset(if (snapStart != null) (snapStart - c.start) * pps else movingDx, movingDy)
             // a trimmed edge snaps the same way (not to the playhead: it follows the edge while trimming)
-            fun snapTrim(c: Clip): (Float) -> Float? = { t -> edgesBut(c, false).minByOrNull { abs(it - t) }?.takeIf { abs(it - t) < snapSec } }
+            fun snapTrim(c: Clip, from: Float): (Float) -> Float? = { t -> FineTrim.points(edgesBut(c, false), from, pps / density.density).minByOrNull { abs(it - t) }?.takeIf { abs(it - t) < snapSec * FineTrim.slowest(pps / density.density) } }
             // more rows over the storyline than fit: it starts in view (the rows over it a swipe down away)
             val vscroll = rememberScrollState()
             val viewH = with(density) { maxHeight.toPx() }
@@ -871,18 +884,27 @@ internal fun SimpleStrip(state: EditorState, modifier: Modifier = Modifier) {
                             state.playing = false
                             // (from where the drag began, past the touch slop: the slop's own way isn't added at once)
                             var lastX = drag.position.x - over
+                            // (a finger held still wanders: the playhead doesn't, see FingerLeash)
+                            val leash = FingerLeash.of(this)
                             val vt = androidx.compose.ui.input.pointer.util.VelocityTracker()
-                            when {
+                            val tracking = centered || down.position.y < bottom
+                            if (tracking) state.scrubFinger = true
+                            try { when {
                                 centered -> {
                                     var raw = state.playhead.coerceIn(0f, total)
                                     fun to(x: Float, ms: Long) {
                                         vt.addPosition(ms, Offset(x, 0f))
-                                        raw = (raw - (x - lastX) / pps).coerceIn(0f, total); lastX = x
+                                        val held = leash.at(x, ms)
+                                        raw = (raw - (held - lastX) / pps).coerceIn(0f, total); lastX = held
                                         scrubTo(raw, within)
                                     }
+                                    leash.start(lastX, drag.uptimeMillis)
                                     to(drag.position.x, drag.uptimeMillis)
-                                    val ended = horizontalDrag(drag.id) { ch -> ch.consume(); to(ch.position.x, ch.uptimeMillis) }
-                                    val v = if (ended) -vt.calculateVelocity().x else 0f
+                                    var upMs = drag.uptimeMillis
+                                    val ended = horizontalDrag(drag.id) { ch -> ch.consume(); upMs = ch.uptimeMillis; to(ch.position.x, ch.uptimeMillis) }
+                                    upMs = currentEvent.changes.firstOrNull { it.id == drag.id }?.uptimeMillis ?: upMs
+                                    if (ended) { val x = leash.lift(upMs); raw = (raw - (x - lastX) / pps).coerceIn(0f, total); lastX = x; scrubTo(raw, within) }
+                                    val v = if (ended && !leash.resting(upMs)) -vt.calculateVelocity().x else 0f
                                     flingJob[0] = stripScope.launch { runOn(v) { d -> panBy(d) }; settle(within) }
                                 }
                                 down.position.y < bottom -> {
@@ -890,16 +912,25 @@ internal fun SimpleStrip(state: EditorState, modifier: Modifier = Modifier) {
                                     // jump to show it, and no line is seen to leap)
                                     val lineX = sidePx + state.playhead * pps - scrollPx()
                                     scrubRaw[0] = if (lineX < 0f || lineX > viewPx) ((scrollPx() + lastX - sidePx) / pps).coerceIn(0f, total) else state.playhead
-                                    fun to(x: Float) {
-                                        if (kotlin.math.abs(x - lastX) > 0.5f) scrubDir[0] = kotlin.math.sign(x - lastX)
+                                    var lastFinger = lastX
+                                    fun to(finger: Float, ms: Long) {
+                                        val x = leash.at(finger, ms)
+                                        // (the finger's own way, at once: turned back at the edge, the carry stops with it)
+                                        if (kotlin.math.abs(finger - lastFinger) > 0.5f) scrubDir[0] = kotlin.math.sign(finger - lastFinger)
+                                        lastFinger = finger
                                         scrubRaw[0] = (scrubRaw[0] + (x - lastX) / pps).coerceIn(0f, total); lastX = x
-                                        scrubX = x
+                                        scrubX = finger
                                         keepInView(scrubTo(scrubRaw[0], within))
                                     }
                                     val ended = try {
-                                        to(drag.position.x)
-                                        horizontalDrag(drag.id) { ch -> ch.consume(); to(ch.position.x) }
+                                        leash.start(lastX, drag.uptimeMillis)
+                                        to(drag.position.x, drag.uptimeMillis)
+                                        horizontalDrag(drag.id) { ch -> ch.consume(); to(ch.position.x, ch.uptimeMillis) }
                                     } finally { scrubX = null }
+                                    if (ended) {
+                                        val x = leash.lift(currentEvent.changes.firstOrNull { it.id == drag.id }?.uptimeMillis ?: drag.uptimeMillis)
+                                        if (x != lastX) { scrubRaw[0] = (scrubRaw[0] + (x - lastX) / pps).coerceIn(0f, total); lastX = x; scrubTo(scrubRaw[0], within) }
+                                    }
                                     if (ended) flingJob[0] = stripScope.launch { settle(within) } else snapAt = null
                                 }
                                 else -> {
@@ -909,7 +940,7 @@ internal fun SimpleStrip(state: EditorState, modifier: Modifier = Modifier) {
                                     val v = if (ended) -vt.calculateVelocity().x else 0f
                                     flingJob[0] = stripScope.launch { runOn(v) { d -> panBy(d) } }
                                 }
-                            }
+                            } } finally { if (tracking) state.scrubFinger = false }
                         }
                     }
             ) {
@@ -920,7 +951,7 @@ internal fun SimpleStrip(state: EditorState, modifier: Modifier = Modifier) {
                         .graphicsLayer { translationX = -scrollPx().roundToInt().toFloat() }
                         // a tap beside the clips: nothing stays selected; in the ruler and the storyline's row the
                         // playhead goes there too (elsewhere, in the black, the tap only deselects)
-                        .pointerInput(pps, sidePx, mainTopPx) {
+                        .pointerInput(pps, sidePx, mainTopPx, total) {
                             detectTapGestures { o ->
                                 state.playing = false
                                 if (state.selected != null || state.multi.isNotEmpty()) haptics.press()
@@ -994,11 +1025,12 @@ internal fun SimpleStrip(state: EditorState, modifier: Modifier = Modifier) {
                         }
                     }
                     // the transitions on the edit points and the fades, and a + where two clips meet without one (not
-                    // while a clip is held, trimmed or landing: the clips aren't where the marks would be)
-                    if (movingId == null && preview.isEmpty() && landingStarts.isEmpty() && dragEdge == null) {
+                    // while the storyline makes room or a clip lands: the clips aren't where the marks would be – nor on a
+                    // held clip, nor on the row of the one being trimmed; the others stay)
+                    if (preview.isEmpty() && landingStarts.isEmpty()) {
                         val rows = listOf(Triple(state.tracks.videoRow(0), line, mainTop to MAIN_H)) +
                             (above + under).filter { it.kind != SimpleStripModel.LaneKind.CAPTIONS }.map { Triple(it.track, it.clips, laneY(it) to LANE_H) }
-                        for ((track, clips, place) in rows) for (j in SimpleStripModel.joints(state, track, clips)) key("joint", track, j.left, j.right) {
+                        for ((track, clips, place) in rows) if (dragEdge == null || clips.none { it.id == state.selected }) for (j in SimpleStripModel.joints(state, track, clips)) if (movingId == null || (j.left != movingId && j.right != movingId)) key("joint", track, j.left, j.right) {
                             JointMark(state, j, clips, pps, sidePx, place.first, place.second)
                         }
                     }
@@ -1006,11 +1038,15 @@ internal fun SimpleStrip(state: EditorState, modifier: Modifier = Modifier) {
                     KnifeLine(knife, pps, sidePx)
                     // the new layer's place, over the ruler (lit when the finger is over it)
                     if (offerNew) NewLayerRow(with(density) { scrollPx().toDp() }, with(density) { viewPx.toDp() }, overNew)
-                    // after the last clip: add more (the media import, as the bar's Add)
-                    if (!centered) state.onAddAction?.let { add ->
+                    // Without a storyline, offer the first clip at zero in the space reserved for V1.
+                    // Otherwise keep the add tile after the last clip.
+                    if (noLine || !centered) state.onAddAction?.let { add ->
                         val addDesc = stringResource(R.string.simple_add_clips)
                         Box(
-                            Modifier.offset { IntOffset((sidePx + total * pps + 8.dp.toPx()).roundToInt(), mainTop.roundToPx()) }
+                            Modifier.offset {
+                                val x = sidePx + (if (noLine) 0f else total * pps) + 8.dp.toPx()
+                                IntOffset(x.roundToInt(), mainTop.roundToPx())
+                            }
                                 .size(MAIN_H).clip(RoundedCornerShape(12.dp)).background(K.SurfaceHigh)
                                 .clickable(onClickLabel = addDesc, role = Role.Button) { haptics.press(); add(AddAction.MEDIA) }
                                 .semantics { contentDescription = addDesc }.testTag("simpleStrip:add"),
@@ -1057,11 +1093,12 @@ internal fun SimpleStrip(state: EditorState, modifier: Modifier = Modifier) {
                             state, selected, startEdge, pps, side,
                             top = if (inLine || lane == null) mainTop - 6.dp else laneY(lane) - 4.dp,
                             height = if (inLine || lane == null) MAIN_H + 12.dp else LANE_H + 8.dp,
-                            snap = snapTrim(selected),
+                            snap = snapTrim(selected, if (startEdge) selected.start else selected.end),
                             onBlocked = { b -> haptics.heavy(); blocked = b; blockedEdge = selected.id to startEdge },
                             onDrag = { d -> dragEdge = startEdge; dragDelta = d },
                             onEnd = { dragEdge = null; dragDelta = 0f },
                             onLanded = { t -> landing = t },
+                            onPlaced = { handles[if (startEdge) 0 else 1] = it },
                         )
                     }
                     if (!centered) Playhead(state, pps, side, total, with(density) { contentW.toPx() }, lineH)
@@ -1085,6 +1122,24 @@ internal fun SimpleStrip(state: EditorState, modifier: Modifier = Modifier) {
             pluralStringResource(R.plurals.simple_others_follow, others, others),
             color = K.OnSurfaceVar, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 24.dp, vertical = 4.dp).testTag("simpleStrip:others"),
         )
+    }
+    // the dragged edge large, over the clips: it lies on the line above (its words are in it) and takes no touches
+    val trimmed = selected?.takeIf { dragEdge != null }
+    val loupeOf = trimmed?.let { c ->
+        val start = dragEdge == true
+        val onLine = c.track == state.tracks.v1Row
+        val place = handles[if (start) 0 else 1].translate(-origin)
+        val out = with(density) { 24.dp.toPx() }
+        val after = SimpleStripModel.lengthAfter(c, start, dragDelta)
+        // (on the storyline what follows closes up: the clip beside stays against the edge)
+        val beside = state.clips.firstOrNull { o -> o.track == c.track && o.id != c.id &&
+            abs(if (start) o.end - (if (onLine) c.start else c.start + dragDelta) else o.start - (if (onLine) c.end else c.start + after)) < 0.02f }
+        EdgeView(c, start, if (start) dragDelta else after, beside, if (start) beside?.length ?: 0f else 0f, place.top, place.bottom,
+            (if (start) place.left + out else place.right - out) + dragDelta * geo[0] * zoomNow,
+            stringResource(if (onLine) R.string.simple_trim_release else R.string.simple_trim_release_row),
+            stringResource(R.string.simple_trim_left, SimpleStripModel.clock(after), SimpleStripModel.clock(c.length)))
+    }
+    EdgeLoupe({ loupeOf }, { geo[0] * zoomNow / density.density }, { c -> if (c.item > 0) state.uriOfItem?.invoke(c.item) else null })
     }
     blocked?.let { b ->
         // a transition in the way: it can be taken away here (then the edge trims); a locked track only in advanced mode
@@ -1117,7 +1172,8 @@ private fun StripInfo(
     onOverview: (() -> Unit)?,
 ) {
     Row(
-        Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 16.dp),
+        // (taller with large text: the hint lost its last line)
+        Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 16.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -1125,7 +1181,8 @@ private fun StripInfo(
             when {
                 moving -> Text(stringResource(R.string.simple_move_hint), color = K.OnSurface, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.testTag("simpleStrip:moveInfo"))
-                selected != null && dragEdge != null -> Column {
+                // (seen by a screen reader; on the screen the loupe over the clip says it, and lies partly over this)
+                selected != null && dragEdge != null -> Column(Modifier.graphicsLayer { alpha = 0f }) {
                     val after = SimpleStripModel.lengthAfter(selected, dragEdge, dragDelta)
                     Text(
                         stringResource(R.string.simple_trim_left, SimpleStripModel.clock(after), SimpleStripModel.clock(selected.length)),
@@ -1330,6 +1387,9 @@ private fun JointMark(state: EditorState, j: SimpleStripModel.Joint, clips: List
         left != null && right != null -> stringResource(R.string.simple_joint_transition, TransitionType.of(tr.effect).label, left.name, right.name)
         else -> stringResource(R.string.simple_joint_fade, stringResource(if (left == null) R.string.app_fade_in else R.string.app_fade_out), (right ?: left)?.name ?: "")
     }
+    // (fades in when it comes back)
+    val seen = remember { androidx.compose.animation.core.Animatable(0f) }
+    LaunchedEffect(Unit) { seen.animateTo(1f, androidx.compose.animation.core.tween(180)) }
     val touch = if (small) 32.dp else 40.dp
     val mark = when { tr == null -> if (small) 20.dp else 24.dp; small -> 22.dp; else -> 28.dp }
     val x = sidePx + j.t * pps
@@ -1354,7 +1414,7 @@ private fun JointMark(state: EditorState, j: SimpleStripModel.Joint, clips: List
         contentAlignment = Alignment.Center,
     ) {
         Box(
-            Modifier.size(mark).shadow(3.dp, CircleShape).clip(CircleShape).background(bg)
+            Modifier.graphicsLayer { alpha = seen.value }.size(mark).shadow(3.dp, CircleShape).clip(CircleShape).background(bg)
                 .then(if (tr == null && !cutOn) Modifier.border(1.dp, K.Outline, CircleShape) else Modifier),
             contentAlignment = Alignment.Center,
         ) { Icon(if (tr != null) Ic.Transition else Ic.Plus, null, tint = fg, modifier = Modifier.size(mark * 0.6f)) }
@@ -1376,7 +1436,8 @@ private fun StripGap(start: Float, length: Float, pps: Float, side: androidx.com
 }
 
 /**
- * One of the selected clip's trim handles: a lime bar on its edge, 48 dp to touch. A drag shows its result as it goes
+ * One of the selected clip's trim handles: a lime bar on its edge, 48 dp to touch – less of it inside a small clip, whose
+ * middle is always left for moving it ([TrimZone]). A drag shows its result as it goes
  * (the picture at the new edge in the monitor) and becomes one trim when the finger lifts – one undo step. An edge
  * simple mode can't trim safely (a transition, a locked track) says why and offers advanced mode instead.
  */
@@ -1387,6 +1448,8 @@ private fun TrimHandle(
     /** The edge's new time snapped to an edge nearby (null = none near). */
     snap: (Float) -> Float? = { null },
     onBlocked: (SimpleStripModel.Block) -> Unit, onDrag: (Float) -> Unit, onEnd: () -> Unit, onLanded: (Float) -> Unit,
+    /** Where the handle is (in the root). */
+    onPlaced: (androidx.compose.ui.geometry.Rect) -> Unit,
 ) {
     val density = LocalDensity.current
     val haptics = rememberHaptics()
@@ -1394,7 +1457,9 @@ private fun TrimHandle(
     val snapNow by rememberUpdatedState(snap)
     val clipNow by rememberUpdatedState(c)
     val ppsNow by rememberUpdatedState(pps)
-    val touch = 48.dp
+    val out = 24.dp
+    val inside = with(density) { TrimZone.inside((c.length * pps).toDp(), out) }
+    val bar = if (height < 60.dp) 10.dp else 14.dp
     val edgeX = with(density) { side.toPx() } + (if (startEdge) c.start else c.end) * pps
     val label = stringResource(if (startEdge) R.string.simple_handle_start else R.string.simple_handle_end, c.name)
     val shorten = stringResource(R.string.simple_a11y_shorten)
@@ -1402,8 +1467,9 @@ private fun TrimHandle(
     // half a second each way, for a screen reader (each one trim, one undo step)
     val step = 0.5f
     Box(
-        Modifier.offset { IntOffset((edgeX - touch.toPx() / 2).roundToInt(), top.roundToPx()) }
-            .zIndex(3f).size(touch, height)
+        Modifier.offset { IntOffset((edgeX - (if (startEdge) out else inside).toPx()).roundToInt(), top.roundToPx()) }
+            .zIndex(3f).size(out + inside, height)
+            .onGloballyPositioned { onPlaced(androidx.compose.ui.geometry.Rect(it.positionInRoot(), androidx.compose.ui.geometry.Size(it.size.width.toFloat(), it.size.height.toFloat()))) }
             .semantics {
                 contentDescription = label
                 customActions = if (block != null) emptyList() else listOf(
@@ -1420,6 +1486,7 @@ private fun TrimHandle(
                     return@pointerInput
                 }
                 var raw = 0f
+                var fine = FineTrim(ppsNow / density.density)
                 var playheadBefore = 0f
                 var dragging = false
                 // the clip as it was when the drag began: the trim is measured from its edge
@@ -1437,11 +1504,13 @@ private fun TrimHandle(
                     detectHorizontalDragGestures(
                         onDragStart = {
                             c0 = clipNow; raw = 0f; caught = null; dragging = true
+                            fine = FineTrim(ppsNow / density.density)
                             playheadBefore = state.playhead; state.playing = false; haptics.press()
                         },
                         onHorizontalDrag = { ch, dx ->
                             ch.consume()
-                            raw += dx / ppsNow
+                            // (zoomed out a slow finger moves the edge finely: see FineTrim)
+                            raw += fine.move(dx / density.density, ch.uptimeMillis - ch.previousUptimeMillis) * density.density / ppsNow
                             val d = trimOf(raw)
                             onDrag(d)
                             // the monitor shows the frame at the new edge (shortening: the material is there to show) –
@@ -1474,10 +1543,11 @@ private fun TrimHandle(
                 }
             }
             .testTag("simpleHandle:${if (startEdge) "start" else "end"}"),
-        contentAlignment = Alignment.Center,
+        contentAlignment = Alignment.CenterStart,
     ) {
+        // (centered on the edge)
         Box(
-            Modifier.width(if (height < 60.dp) 10.dp else 14.dp).height(height - 8.dp).clip(RoundedCornerShape(7.dp))
+            Modifier.offset(x = (if (startEdge) out else inside) - bar / 2).requiredWidth(bar).height(height - 8.dp).clip(RoundedCornerShape(7.dp))
                 .background(if (block != null) K.OnSurfaceVar else K.Primary),
             contentAlignment = Alignment.Center,
         ) {
@@ -1492,7 +1562,7 @@ private fun TrimHandle(
 private fun Playhead(state: EditorState, pps: Float, side: androidx.compose.ui.unit.Dp, total: Float, width: Float, lineH: androidx.compose.ui.unit.Dp) {
     val density = LocalDensity.current
     val x = with(density) { side.toPx() } + state.playhead.coerceIn(0f, total) * pps
-    val text = stringResource(R.string.simple_playhead, SimpleStripModel.clock(state.playhead.coerceIn(0f, total)), SimpleStripModel.clock(total))
+    val text = stringResource(R.string.simple_playhead, SimpleStripModel.clock(state.playhead.coerceIn(0f, total)), SimpleStripModel.clock(minOf(total, state.projectEnd)))
     Box(
         Modifier.offset { IntOffset((x - 1.dp.toPx()).roundToInt(), 22.dp.roundToPx()) }.zIndex(5f).width(2.dp).height(lineH).background(Color.White)
             .testTag("simplePlayhead")
@@ -1534,7 +1604,7 @@ private fun Ruler(pps: Float, sidePx: Float, total: Float) {
 /** The centred playhead: a line in the middle of the strip (which moves under it) with the time over it. */
 @Composable
 private fun CenterPlayhead(state: EditorState, total: Float, lineH: androidx.compose.ui.unit.Dp, modifier: Modifier) {
-    val text = stringResource(R.string.simple_playhead, SimpleStripModel.clock(state.playhead.coerceIn(0f, total)), SimpleStripModel.clock(total))
+    val text = stringResource(R.string.simple_playhead, SimpleStripModel.clock(state.playhead.coerceIn(0f, total)), SimpleStripModel.clock(minOf(total, state.projectEnd)))
     Column(modifier.testTag("simplePlayhead"), horizontalAlignment = Alignment.CenterHorizontally) {
         Text(
             text, color = K.OnSurface, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1,
@@ -1681,10 +1751,14 @@ private fun CaptionTile(state: EditorState, cap: UiCaption, pps: Float, sidePx: 
     // (the playhead where it began: it follows the drag, so it isn't snapped to as it goes)
     val run = remember { floatArrayOf(0f, 0f) }
     val lastSnap = remember { arrayOfNulls<Float>(1) }
-    fun begin() { dragging = true; run[0] = 0f; run[1] = state.playhead; lastSnap[0] = null; state.playing = false }
+    // (the gestures live on while the caption moves: its times are read as each one begins – a second drag went from where
+    // it had been before the first)
+    val capNow by rememberUpdatedState(cap)
+    val held = remember { arrayOf(cap) }
+    fun begin() { held[0] = capNow; dragging = true; run[0] = 0f; run[1] = state.playhead; lastSnap[0] = null; state.playing = false }
     fun step(edge: Int, dx: Float, total: Float? = null) {
         run[0] = total ?: (run[0] + dx)
-        val (ns, ne, snapped) = captionDrag(state, cap, edge, run[0] / pps, snapSec, run[1])
+        val (ns, ne, snapped) = captionDrag(state, held[0], edge, run[0] / pps, snapSec, run[1])
         if (snapped != lastSnap[0]) { if (snapped != null) haptics.tick(); lastSnap[0] = snapped }
         shown = ns to ne
         // the picture follows the start (or the end being trimmed)
@@ -1693,6 +1767,7 @@ private fun CaptionTile(state: EditorState, cap: UiCaption, pps: Float, sidePx: 
     fun end(edge: Int, cancelled: Boolean) {
         dragging = false
         val sh = shown
+        val cap = held[0]
         val b = state.props
         if (cancelled || sh == null || b == null || (abs(sh.first - cap.start) < 1e-4f && abs(sh.second - cap.end) < 1e-4f)) { shown = null; return }
         haptics.confirm()
@@ -1822,7 +1897,11 @@ internal fun Modifier.swipeCut(state: EditorState, clip: Clip, pps: Float, hapti
             val ch = ev.changes.firstOrNull { it.id == down.id } ?: run { if (cutting) onKnife(null, false); return@awaitEachGesture }
             if (cutting) {
                 ch.consume()
-                if (!ch.pressed) break
+                if (!ch.pressed) {
+                    // (taken away by the system: nothing is cut)
+                    if (ev.isSystemCancel()) { onKnife(null, false); return@awaitEachGesture }
+                    break
+                }
                 // back up: taken back (grey); down again: it cuts again
                 if (back.update(ch.position.y - down.position.y)) { haptics.press(); onKnife(t, back.on) }
                 continue

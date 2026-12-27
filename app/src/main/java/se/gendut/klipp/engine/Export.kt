@@ -67,10 +67,20 @@ data class ExportSettings(
      * change time and the content's hash before publishing, but one put back with its old change time is not.
      */
     val copySources: Boolean = true,
+    /** Opt-in per project. Only affects floating-point HLG export of HDR sources. */
+    val wideGrade: Boolean = false,
+    /** Independent opt-in for HDR clips containing a Rec.709 film grade. */
+    val wideFilm: Boolean = false,
+    /** Opt-in per project: SDR clips' exposure matched to an HDR shot of the same scene beside them ([HlgMatch]). */
+    val matchShots: Boolean = false,
+    val soundOnly: Boolean = false,
+    val soundFormat: SoundFormat = SoundFormat.WAV,
+    val mp3Kbps: Int = 256,
 ) {
     fun toJson(): JSONObject = JSONObject().put("h", height).put("fps", fps).put("codec", codec).put("mbps", bitrateMbps.toDouble())
         .put("cbr", cbr).put("key", keyframeSec.toDouble()).put("high", highProfile).put("hdr", hdr)
-        .put("audio", audio).put("akbps", audioKbps).put("sr", sampleRate).put("mono", mono).put("bits", bitDepth).put("hlg", hlg).put("dv", dolby).put("now", exportDate).put("sdrHlg", sdrHlg).put("copy", copySources)
+        .put("audio", audio).put("akbps", audioKbps).put("sr", sampleRate).put("mono", mono).put("bits", bitDepth).put("hlg", hlg).put("now", exportDate).put("dv", dolby).put("sdrHlg", sdrHlg).put("copy", copySources).put("wideGrade", wideGrade).put("wideFilm", wideFilm).put("matchExposure", matchShots)
+        .put("soundOnly", soundOnly).put("soundFormat", soundFormat.name).put("mp3Kbps", mp3Kbps)
 
     /** Output frame size for a [w]×[h] project (even dimensions, as encoders require). */
     fun outputSize(w: Int, h: Int): Pair<Int, Int> {
@@ -101,6 +111,9 @@ data class ExportSettings(
         return (v + a) * seconds / 8.0
     }
 
+    /** As a project without its own settings starts from them. */
+    private fun inherited() = copy(soundOnly = false, wideGrade = false, wideFilm = false, matchShots = false)
+
     companion object {
         private fun even(v: Int) = (v.coerceAtLeast(2) / 2) * 2
 
@@ -119,6 +132,13 @@ data class ExportSettings(
                 exportDate = o.optBoolean("now", false),
                 sdrHlg = o.optBoolean("sdrHlg", false),
                 copySources = o.optBoolean("copy", true),
+                wideGrade = o.optBoolean("wideGrade", false),
+                wideFilm = o.optBoolean("wideFilm", false),
+                // ("matchShots" was saved as on in every project while that was the default: never anyone's choice)
+                matchShots = o.optBoolean("matchExposure", false),
+                soundOnly = o.optBoolean("soundOnly", false),
+                soundFormat = SoundFormat.entries.find { it.name == o.optString("soundFormat") } ?: SoundFormat.WAV,
+                mp3Kbps = o.optInt("mp3Kbps").takeIf { it in SoundFormat.mp3Rates } ?: d.mp3Kbps,
             )
         }
 
@@ -127,14 +147,20 @@ data class ExportSettings(
         /** Settings for project [projectId] (otherwise the last used, otherwise the defaults). */
         fun load(c: Context, projectId: String?): ExportSettings {
             val p = prefs(c)
-            val s = projectId?.let { p.getString("p:$it", null) } ?: p.getString("last", null)
-            return runCatching { fromJson(s?.let { JSONObject(it) }) }.getOrDefault(ExportSettings())
+            val own = projectId?.let { p.getString("p:$it", null) }
+            val s = runCatching { fromJson((own ?: p.getString("last", null))?.let { JSONObject(it) }) }.getOrDefault(ExportSettings())
+            return if (own != null) s else s.inherited()
         }
 
         /** [last]: also the settings projects without their own start from (an imported project's own aren't). */
         fun save(c: Context, projectId: String?, s: ExportSettings, last: Boolean = true) {
             val j = s.toJson().toString()
-            prefs(c).edit().apply { projectId?.let { putString("p:$it", j) }; if (last || projectId == null) putString("last", j) }.apply()
+            prefs(c).edit().apply {
+                projectId?.let { putString("p:$it", j) }
+                // What changes the image is chosen per project: never inherited from another one.
+                if (last || projectId == null)
+                    putString("last", s.inherited().toJson().toString())
+            }.apply()
         }
 
         /** Project [projectId]'s own settings go (an import that failed, a project deleted). */
@@ -223,14 +249,22 @@ object EncoderCaps {
         }.ifEmpty { "none" }
 
     /** Can the phone encode HDR (HLG or PQ, 10-bit) with HEVC? */
-    val hdrSupported: Boolean by lazy {
-        runCatching {
-            listOf(C.COLOR_TRANSFER_HLG, C.COLOR_TRANSFER_ST2084).any { tr ->
-                val ci = ColorInfo.Builder().setColorSpace(C.COLOR_SPACE_BT2020).setColorRange(C.COLOR_RANGE_LIMITED).setColorTransfer(tr).build()
-                EncoderUtil.getSupportedEncodersForHdrEditing(MimeTypes.VIDEO_H265, ci).isNotEmpty()
-            }
-        }.getOrDefault(false)
-    }
+    val hdrSupported: Boolean get() = hlgSupported || pqSupported
+
+    /**
+     * Per transfer – an export is checked for the one it writes ([keeps]): a phone that can encode HLG but not PQ passed
+     * [hdrSupported], and Media3 then fell back from keeping HDR to tone mapping without a word (review of 519).
+     */
+    val hlgSupported: Boolean by lazy { encodes(C.COLOR_TRANSFER_HLG) }
+    val pqSupported: Boolean by lazy { encodes(C.COLOR_TRANSFER_ST2084) }
+
+    /** Can the phone keep HDR as PQ ([pq]) or HLG with HEVC? */
+    fun keeps(pq: Boolean): Boolean = if (pq) pqSupported else hlgSupported
+
+    private fun encodes(transfer: Int): Boolean = runCatching {
+        val ci = ColorInfo.Builder().setColorSpace(C.COLOR_SPACE_BT2020).setColorRange(C.COLOR_RANGE_LIMITED).setColorTransfer(transfer).build()
+        EncoderUtil.getSupportedEncodersForHdrEditing(MimeTypes.VIDEO_H265, ci).isNotEmpty()
+    }.getOrDefault(false)
 }
 
 /**
@@ -264,18 +298,43 @@ class FrameRateEffect(
     val pick: PausedPick? = null,
     /** See [Streams]. */
     val cutsUs: LongArray = LongArray(0),
-) : androidx.media3.effect.GlEffect {
+    /** Which build the rule runs in (play, export, render) – for [TauTrace] only. */
+    val traceLabel: String = "",
+    /**
+     * Test builds' prototype (TimeMap, off by default: null), playback: each frame is CHOSEN at its canonical time, from
+     * its item's own mapping reported by the renderer; its timestamp in and the output rule stay as they are. A frame of
+     * a prototype run without its mapping, and every frame after it, is not passed on (the run is invalid).
+     */
+    val timeMap: TimeMap.Run? = null,
+) : androidx.media3.effect.GlEffect, androidx.media3.effect.KlippPrecision.FrameOwner {
+    // Each composition creates its own instance. Export and cache renders
+    // have no receipt, even while the viewer is seeking.
+    @Volatile internal var receipt: androidx.media3.effect.KlippPrecision.FrameReceipt? = null
+    override fun receiptFor(output: android.view.Surface): androidx.media3.effect.KlippPrecision.FrameReceipt? {
+        val pending = receipt ?: return null
+        return if (output === FrameHook.monitor) pending else null
+    }
+
     override fun toGlShaderProgram(context: Context, useHdr: Boolean): androidx.media3.effect.GlShaderProgram =
-        Program(Streams(fps, startsUs, originUs, nominalUs, itemEnds && startsUs.isNotEmpty(), cutAtStart, cutsUs), pick)
+        Program(Streams(fps, startsUs, originUs, nominalUs, itemEnds && startsUs.isNotEmpty(), cutAtStart, cutsUs), pick, traceLabel, originUs, timeMap)
 
     /**
      * Frames that aren't needed are handed back at once – as Media3's own frame dropping does: the input texture is
      * released to the stage before and the next frame is asked for (the frame never reaches the output, so this stage
      * holds nothing). The others pass through unchanged (only the timestamp changes).
      */
-    private class Program(private val rule: Streams, private val pick: PausedPick?) : androidx.media3.effect.PassthroughShaderProgram() {
+    private class Program(private val rule: Streams, private val pick: PausedPick?, private val label: String = "", private val originUs: Long = 0L,
+                          private val timeMap: TimeMap.Run? = null) : androidx.media3.effect.PassthroughShaderProgram() {
         override fun queueInputFrame(gl: androidx.media3.common.GlObjectsProvider, tex: androidx.media3.common.GlTextureInfo, presentationTimeUs: Long) {
-            val ruled = rule.next(presentationTimeUs)
+            // (the prototype: the time the frame is chosen at – its own unless the run maps; a prototype run's frame without
+            // its mapping makes the run invalid, and none of its frames is passed on from then: handed back as dropped)
+            val choice = if (timeMap == null || !timeMap.prototype) presentationTimeUs else timeMap.take(presentationTimeUs) ?: run {
+                if (TauTrace.on) TauTrace.log("rate $label in=$presentationTimeUs dropped: run invalid")
+                inputListener.onInputFrameProcessed(tex)
+                inputListener.onReadyToAcceptInputFrame()
+                return
+            }
+            val ruled = rule.next(presentationTimeUs, choice)
             // a paused seek: the rule runs over every frame, only the slot's frame is shown (at its own presented time);
             // a held frame goes back without the next one asked for (the seek's flush asks again)
             val out = if (pick == null || !pick.active) ruled else when (pick.onFrame(presentationTimeUs, ruled)) {
@@ -285,6 +344,8 @@ class FrameRateEffect(
             }
             // (diagnostics: every frame's time into and out of the rule, the cut trace)
             if (CutTrace.on) CutTrace.log("rate", "in=$presentationTimeUs out=${out ?: "drop"}")
+            // (test builds: the same with the rule's segment and slot – read after it decided)
+            if (TauTrace.on) TauTrace.log("rate $label in=$presentationTimeUs c=$choice origin=$originUs seg=${rule.segForTrace} segStart=${rule.segStartForTrace} slot=${rule.slotForTrace} ruled=${ruled ?: "drop"} out=${out ?: "drop"}")
             if (out == null) {
                 inputListener.onInputFrameProcessed(tex)
                 inputListener.onReadyToAcceptInputFrame()
@@ -301,6 +362,8 @@ class FrameRateEffect(
         override fun flush() {
             rule.reset()
             pick?.onFlush()
+            // (the prototype: every frame queued before the flush is dropped by it – their entries go, a new generation)
+            timeMap?.takeIf { it.prototype }?.let { m -> m.onChainFlush(); if (TauTrace.on) TauTrace.log("map ${m.label}#${m.id} flush rule") }
             super.flush()
         }
     }
@@ -329,10 +392,20 @@ class FrameRateEffect(
 
         fun reset() { sampler.reset(); seg = Int.MIN_VALUE; prevIn = Long.MIN_VALUE; lastOut = Long.MIN_VALUE }
 
-        fun next(tUs: Long): Long? {
+        /** [TauTrace]: the segment the last frame was counted in (−1 before the first start), its start (µs), and its slot. */
+        val segForTrace: Int get() = seg
+        val segStartForTrace: Long get() = if (seg < 0) 0L else startsUs[seg]
+        val slotForTrace: Long get() = sampler.lastCForTrace
+
+        /**
+         * [cUs]: the time the frame is CHOSEN at – its own ([tUs]) unless the prototype gives its canonical time (TimeMap):
+         * the segment and the slot follow it; the frame's own time still decides an item's last frames (kept at or after
+         * it, for Media3's end of the item).
+         */
+        fun next(tUs: Long, cUs: Long = tUs): Long? {
             // the segment the frame belongs to (its first frame is read up to LEAD early); a new one starts a new stream
             var i = -1
-            while (i + 1 < startsUs.size && tUs >= startsUs[i + 1] - FrameGrid.LEAD_US) i++
+            while (i + 1 < startsUs.size && cUs >= startsUs[i + 1] - FrameGrid.LEAD_US) i++
             if (i != seg) {
                 val fresh = seg != Int.MIN_VALUE
                 sampler.startSegment((if (i < 0) 0L else startsUs[i]) + originUs, nominalUs.getOrElse(i + 1) { 0L },
@@ -344,7 +417,7 @@ class FrameRateEffect(
             val step = if (prevIn != Long.MIN_VALUE && tUs > prevIn) tUs - prevIn else 0L
             prevIn = tUs
             val end = if (i + 1 < startsUs.size) startsUs[i + 1] else Long.MAX_VALUE
-            val out = sampler.next(tUs + originUs)?.let { it - originUs }
+            val out = sampler.next(cUs + originUs)?.let { it - originUs }
             val at = if (itemEnds && step > 0 && FrameGrid.nearEnd(tUs, end, step)) FrameGrid.lastFrameAt(tUs, out, end, lastOut, grid.stepUs, originUs) else out
             if (at != null) lastOut = at
             return at

@@ -46,6 +46,8 @@ data class LayerPlan(
     val origin: Double = 0.0,
     /** Pre-rendered parts ([RenderCache]): there the image already has its fades (BlackFade skips them). */
     val rendered: List<ClosedFloatingPointRange<Double>> = emptyList(),
+    /** Test builds' prototype: what the plan was made under ([TimeMap.decide]; off = the code paths of before). */
+    val timeMap: TimeMap.Decision = TimeMap.Decision.OFF,
 ) {
     /** The composition's length (s). */
     val length get() = total - origin
@@ -55,7 +57,7 @@ data class LayerPlan(
 
 /** One layer = one Media3 sequence. */
 data class Layer(val name: String, val segs: List<Seg>) {
-    private companion object {
+    internal companion object {
         /** Half a µs: times are whole µs, segment edges doubles. */
         const val EDGE = 5e-7
     }
@@ -84,8 +86,8 @@ sealed interface SegSrc {
     val item: Long
     /** A piece of a media file: source time and speed. */
     data class Media(override val item: Long, val srcIn: Double, val speed: Double) : SegSrc
-    /** Freeze frame: the frame at source time [sec] for the whole segment. */
-    data class Still(override val item: Long, val sec: Double) : SegSrc
+    /** Freeze frame: the frame at source time [sec] for the whole segment, chosen as [pick] says ([HoldPick]). */
+    data class Still(override val item: Long, val sec: Double, val pick: HoldPick = HoldPick.From) : SegSrc
 }
 
 /** The piece of clip [c] starting [offset] s after the clip's start (negative: before, for a transition). */
@@ -107,6 +109,20 @@ data class Ramp(val t0: Double, val t1: Double, val a0: Float, val a1: Float) {
         return a0 + (a1 - a0) * k
     }
     fun covers(t: Double) = t >= t0 && t < t1
+
+    companion object {
+        /**
+         * The fades to black of a layer played alone (BlackFade, over the whole picture): each segment's fade within its
+         * own times only. A clip's fade taken whole darkened whatever plays in its place: under a full-frame clip moved
+         * down beside it (StackCover) a fade 0–4 s on V1 with V2 over 1–3 s darkened V2 too.
+         */
+        fun ofSegs(segs: List<Seg>): List<Ramp> = segs.mapNotNull { s ->
+            val r = s.ramp ?: return@mapNotNull null
+            val a = maxOf(r.t0, s.start)
+            val b = minOf(r.t1, s.end)
+            if (b - a <= 1e-9) null else if (a == r.t0 && b == r.t1) r else Ramp(a, b, r.at(a), r.at(b))
+        }.distinct()
+    }
 }
 
 /**
@@ -123,6 +139,13 @@ data class Seg(
      * RenderCache.liveAfterChunks): its first frame isn't pinned to its first slot (SourceSampler).
      */
     val cut: Boolean = false,
+    /**
+     * The upper picture of a cross dissolve with nothing on the tracks below: its empty parts (the bars beside a portrait
+     * clip) are black, not see-through ([FlattenBlack]). Seen through, the clip under it stood there at full strength
+     * while the rest was dissolved: a dissolve between a portrait and a landscape clip jumped in brightness half way,
+     * where the two change places (the trial's film editor, preview and export).
+     */
+    val flat: Boolean = false,
 ) {
     val end get() = start + dur
     /** The transition's geometry at timeline time [t] (null = no transition). */
@@ -151,7 +174,12 @@ data class OverlayItem(
     /** What the title follows, when it is not the open project's (an export's own, see ProjectSide). */
     val follow: TitleFollow.Data? = null,
 ) {
-    /** Drawn at [t]? [margin]: the preview's Float playhead can land a hair before a frame's time. */
+    companion object {
+        /** How far before a frame's time a time still means that frame (s): far less than a frame at any rate. */
+        const val MARGIN = 5e-4
+    }
+
+    /** Drawn at [t]? [margin]: the preview's Float playhead, or a time in whole microseconds, lands a hair before a frame's time. */
     fun shows(t: Double, margin: Double = 0.0) = t >= shownFrom - margin && t < shownTo - margin
     fun alpha(t: Double): Float {
         var a = ((clip?.at(t)?.opacity ?: 100.0) / 100.0).toFloat().coerceIn(0f, 1f)
@@ -161,8 +189,15 @@ data class OverlayItem(
     }
 }
 
+/** Whether [seg] is drawn on black ([Seg.flat]) – not one that is blended with what lies below in another way. */
+internal fun flattens(seg: Seg, blendOf: (Long) -> BlendMode): Boolean =
+    seg.flat && (seg.clip?.let { blendOf(it.id) } ?: BlendMode.NORMAL) == BlendMode.NORMAL
+
 object LayerPlanner {
     private const val EPS = 1e-6
+
+    /** A picture of a cross dissolve in the layer above its track: it comes or goes with a ramp over the other clip. */
+    private fun isDissolve(s: Seg) = s.ramp != null && !s.hasFx
 
     /** How many plans have been made (tests: playback's update plans each thing once, see PlaybackPlans). */
     @androidx.annotation.VisibleForTesting
@@ -177,9 +212,15 @@ object LayerPlanner {
     fun plan(s: Snapshot, transitions: Boolean = true,
              /** The transitions' motion blur (from, to → amount): the open project's unless given (see ProjectSide). */
              blur: (Long?, Long?) -> Float = TransitionLooks::blurOf,
+             /**
+              * The items' original files, for the test builds' prototype's decision (TimeMap.decide: its freeze frames'
+              * readiness); null: a timeline with a freeze frame is then not in its scope.
+              */
+             uriOf: ((Long) -> android.net.Uri?)? = null,
              mediaDur: (Long) -> Double?): LayerPlan? {
         planCalls.incrementAndGet()
-        val q = s.playable().sequence ?: return null
+        val sp = s.playable()
+        val q = sp.sequence ?: return null
         val layers = ArrayList<Layer>()
         val overlays = ArrayList<OverlayItem>()
         // tracks top to bottom (… V3, V2, V1): all of them – the preview keeps its live players to the overlaps it can carry (RenderCache.liveLanes)
@@ -322,9 +363,27 @@ object LayerPlanner {
             }
         }
         if (layers.isEmpty() && overlays.isEmpty()) return null
+        // (test builds' prototype, off by default: the plan's decision – every path that plans the snapshot gets the same)
+        val timeMap = TimeMap.decide(sp, layers.size, uriOf)
+        // the freeze-frame clips' frames: chosen as playback shows them where the clip moved through (HoldPicks – the same
+        // function the freeze frames' list uses, FrameHolds.holdsOf); with the prototype, on Media3's own speed
+        val picks = HashMap<Long, HoldPick>()
+        for (t in q.video) for (c in t.clips) if (c.hold != null) picks[c.id] = HoldPicks.forClip(s.fps, t.clips, c, timeMap.prototype)
+        val picked = if (picks.isEmpty()) layers else layers.map { l ->
+            l.copy(segs = l.segs.map { sg ->
+                val st = sg.src as? SegSrc.Still
+                val pick = sg.clip?.takeIf { st != null && it.hold != null }?.let { picks[it.id] }
+                if (st != null && pick != null) sg.copy(src = st.copy(pick = pick)) else sg
+            })
+        }
+        val flattened = picked.mapIndexed { i, l ->
+            // (a "transitions" layer lies right above its track: what counts is under that)
+            if (!l.name.endsWith(" transitions") || l.segs.none { isDissolve(it) }) l else l.copy(segs = l.segs.map { sg ->
+                if (isDissolve(sg) && picked.drop(i + 2).none { b -> b.segs.any { it.start < sg.end - EPS && it.end > sg.start + EPS } }) sg.copy(flat = true) else sg })
+        }
         // simple path: fades to black are done as an effect on the whole image
-        val fades = if (layers.size == 1) layers[0].segs.mapNotNull { it.ramp }.distinct() else emptyList()
-        return LayerPlan(q.width.coerceAtLeast(2), q.height.coerceAtLeast(2), q.duration, layers, overlays.sortedBy { it.start }, fades)
+        val fades = if (picked.size == 1) picked[0].segs.mapNotNull { it.ramp }.distinct() else emptyList()
+        return LayerPlan(q.width.coerceAtLeast(2), q.height.coerceAtLeast(2), q.duration, flattened, overlays.sortedBy { it.start }, fades, timeMap = timeMap)
     }
 
     /**
@@ -379,12 +438,12 @@ object LayerPlanner {
         val out = ArrayList<Seg>()
         // before the file's start: the first frame
         val tA = start + (a - s0) / sp
-        if (tA - start > EPS) out += Seg(start, (tA - start).coerceAtMost(len), SegSrc.Still(c.item, 0.0), c, ramp, fx)
+        if (tA - start > EPS) out += Seg(start, (tA - start).coerceAtMost(len), SegSrc.Still(c.item, 0.0, HoldPick.From), c, ramp, fx)
         if (b - a > EPS) out += Seg(tA, (b - a) / sp, SegSrc.Media(c.item, a, c.speed), c, ramp, fx)
         // after the file's end: the last frame (just before the end – there is no frame there)
         if (md != null && s1 > md + EPS) {
             val tB = maxOf(start + (md - s0) / sp, start)
-            if (start + len - tB > EPS) out += Seg(tB, start + len - tB, SegSrc.Still(c.item, (md - LAST_FRAME).coerceAtLeast(0.0)), c, ramp, fx)
+            if (start + len - tB > EPS) out += Seg(tB, start + len - tB, SegSrc.Still(c.item, (md - LAST_FRAME).coerceAtLeast(0.0), HoldPick.Last), c, ramp, fx)
         }
         return out
     }
@@ -393,8 +452,11 @@ object LayerPlanner {
     private const val LAST_FRAME = 0.001
 
     /** The freeze frames the plan needs (freeze frames and the transitions' padding where the file runs out): (media item, source time). */
-    fun stillsOf(plan: LayerPlan?): List<Pair<Long, Double>> =
-        plan?.layers.orEmpty().flatMap { l -> l.segs.mapNotNull { (it.src as? SegSrc.Still)?.let { st -> st.item to st.sec } } }.distinct()
+    fun stillsOf(plan: LayerPlan?): List<Pair<Long, Double>> = stillSrcsOf(plan).map { it.item to it.sec }.distinct()
+
+    /** [stillsOf] with how each frame is chosen. */
+    fun stillSrcsOf(plan: LayerPlan?): List<SegSrc.Still> =
+        plan?.layers.orEmpty().flatMap { l -> l.segs.mapNotNull { it.src as? SegSrc.Still } }.distinct()
 
     private fun shift(src: SegSrc, by: Double): SegSrc = when (src) {
         is SegSrc.Media -> src.copy(srcIn = src.srcIn + by * src.speed)
@@ -717,51 +779,47 @@ fun Placement.inArt(r: TitleArt.Region): Placement {
     return copy(ovX = (ax - r.left) / (r.right - r.left) * 2f - 1f, ovY = 1f - (ay - r.top) / (r.bottom - r.top) * 2f, scale = scale / r.k)
 }
 
+/**
+ * The overlay's settings as Media3 reads them. Its own StaticOverlaySettings refuses an anchor outside −1..1 ("Video frame
+ * processing error": a lower third bouncing in on a vertical frame), but its matrix takes any: nothing is moved or cut here.
+ */
 @OptIn(UnstableApi::class)
-fun Placement.toSettings(): OverlaySettings = inRange().let { p ->
-    StaticOverlaySettings.Builder()
-        .setAlphaScale(p.alpha.coerceIn(0f, 1f))
-        .setOverlayFrameAnchor(p.ovX, p.ovY)
-        .setBackgroundFrameAnchor(p.bgX, p.bgY)
-        .setScale(p.scale.coerceAtLeast(0.001f), p.scale.coerceAtLeast(0.001f))
-        .setRotationDegrees(p.rotation)
-        .build()
+class PlacedSettings(private val p: Placement) : OverlaySettings {
+    private val bg = android.util.Pair(p.bgX, p.bgY)
+    private val ov = android.util.Pair(p.ovX, p.ovY)
+    private val k = p.scale.coerceAtLeast(0.001f).let { android.util.Pair(it, it) }
+    override fun getAlphaScale() = p.alpha.coerceIn(0f, 1f)
+    override fun getBackgroundFrameAnchor() = bg
+    override fun getOverlayFrameAnchor() = ov
+    override fun getScale() = k
+    override fun getRotationDegrees() = p.rotation
 }
 
 /**
- * The same placement with both anchors inside −1..1, which is all Media3's overlay settings take (outside it they
- * throw, and the export failed with "Video frame processing error": a title whose entrance starts beyond the frame's
- * edge, e.g. a lower third bouncing in on a vertical frame). The part of the frame anchor that lies outside is moved
- * over to the overlay's own anchor – the overlay is a frame-size image, so moving the frame anchor by d is moving the
- * overlay anchor by −d / scale. What can't be expressed either way is far outside the picture and is clamped.
+ * The placement for Media3. A [Placement] is turned around its anchor ([Placement.rotation], counterclockwise), as the
+ * preview draws it; Media3 turns the overlay around its own middle and then moves it by its anchor (OverlayMatrixProvider)
+ * – so the anchor is turned here (a rotated lower third came out of the export somewhere else than in the preview).
+ * [aspect]: the frame's width / height; [picW], [picH]: the overlay's size in frames (a title drawn past the frame, a
+ * credits roll's tall picture).
  */
-fun Placement.inRange(aspect: Float = 1f): Placement {
-    if (bgX in -1f..1f && bgY in -1f..1f && ovX in -1f..1f && ovY in -1f..1f) return this
-    val k = scale.coerceAtLeast(0.001f)
-    val cx = bgX.coerceIn(-1f, 1f)
-    val cy = bgY.coerceIn(-1f, 1f)
-    // the overlay is turned around its anchor ([rotation], counterclockwise, in pixels – hence [aspect] = width / height):
-    // the move in the frame turned back into the overlay's own directions
-    val th = Math.toRadians(-rotation.toDouble())
-    val dx = (bgX - cx) * aspect
-    val dy = bgY - cy
-    val ux = (dx * kotlin.math.cos(th) - dy * kotlin.math.sin(th)).toFloat() / aspect
-    val uy = (dx * kotlin.math.sin(th) + dy * kotlin.math.cos(th)).toFloat()
-    return copy(bgX = cx, bgY = cy, ovX = (ovX - ux / k).coerceIn(-1f, 1f), ovY = (ovY - uy / k).coerceIn(-1f, 1f))
+@OptIn(UnstableApi::class)
+fun Placement.toSettings(aspect: Float, picW: Float = 1f, picH: Float = 1f): OverlaySettings {
+    if (rotation == 0f || (ovX == 0f && ovY == 0f)) return PlacedSettings(this)
+    val th = Math.toRadians(rotation.toDouble())
+    val c = kotlin.math.cos(th).toFloat()
+    val s = kotlin.math.sin(th).toFloat()
+    val px = ovX * picW * aspect
+    val py = ovY * picH
+    return PlacedSettings(copy(ovX = (px * c - py * s) / (picW * aspect), ovY = (px * s + py * c) / picH))
 }
 
-/** The engine's motion (sequence pixels, %, degrees clockwise) → Media3 overlay (NDC, factor, degrees counterclockwise). */
 @OptIn(UnstableApi::class)
 fun motionSettings(c: ClipSnap?, alpha: Float, w: Int, h: Int): OverlaySettings {
     if (c == null || !c.hasMotion(w, h)) return StaticOverlaySettings.Builder().setAlphaScale(alpha.coerceIn(0f, 1f)).build()
     val px = c.x ?: (w / 2.0)
     val py = c.y ?: (h / 2.0)
-    // (a clip moved so its center is outside the frame – sliding in from a side: kept in the range the settings take)
-    val p = Placement(0f, 0f, (px / w * 2 - 1).toFloat(), (1 - py / h * 2).toFloat(), (c.scale / 100.0).toFloat().coerceAtLeast(0.001f), (-c.rotation).toFloat(), alpha)
-        .inRange(if (h > 0) w.toFloat() / h else 1f)
-    return StaticOverlaySettings.Builder().setAlphaScale(p.alpha.coerceIn(0f, 1f))
-        .setOverlayFrameAnchor(p.ovX, p.ovY).setBackgroundFrameAnchor(p.bgX, p.bgY)
-        .setScale(p.scale, p.scale).setRotationDegrees(p.rotation).build()
+    return Placement(0f, 0f, (px / w * 2 - 1).toFloat(), (1 - py / h * 2).toFloat(), (c.scale / 100.0).toFloat(), (-c.rotation).toFloat(), alpha)
+        .toSettings(if (h > 0) w.toFloat() / h else 1f)
 }
 
 /**
@@ -794,6 +852,8 @@ class LayerCompositor(
         val seg = t?.let { layer.at(it) }
         val out = when {
             t == null || seg == null -> if (bottom) StaticOverlaySettings.Builder().build() else hidden
+            // (its place and opacity are in the picture already, on black – see Seg.flat)
+            flattens(seg, blendOf) -> StaticOverlaySettings.Builder().setAlphaScale((seg.ramp?.at(t) ?: 1f).coerceIn(0f, 1f)).build()
             else -> motionSettings(seg.clip?.at(t), seg.alpha(t), plan.width, plan.height).let { o ->
                 val mode = seg.clip?.let { blendOf(it.id) } ?: BlendMode.NORMAL
                 if (mode == BlendMode.NORMAL || bottom) o else BlendOverlay(o, mode.ordinal)
@@ -856,9 +916,12 @@ class TimedOverlay(
     val time: TimeBase,
     /** Klipp Lab: the HLG export – the images' SDR colours as HLG ([SdrHlg]). */
     private val hlg: Boolean = false,
+    /** An export that keeps HDR: where the images' SDR white goes in the HDR signal ([HdrKeep.white]). */
+    private val hdrWhite: Float = HdrKeep.HLG_WHITE,
 ) : BitmapOverlay(), androidx.media3.effect.KlippSdrOverlay {
-    /** Klipp Lab: in an export that keeps HDR, the SDR images go in at the SDR white's level ([HdrTitles17u]). */
-    override fun sdrToHdrMatrix(): FloatArray = HdrTitles17u.matrix()
+    // (HDR video only – Media3 draws the SDR images with it there, see KlippSdrOverlay)
+    override fun sdrToHdrMatrix(): FloatArray = HdrKeep.matrix(hdrWhite)
+
     private val empty: Bitmap by lazy { Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.TRANSPARENT) } }
     private val cache = object : LinkedHashMap<Overlay, Bitmap>(8, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Overlay, Bitmap>?) = size > 6
@@ -866,7 +929,9 @@ class TimedOverlay(
     private val hidden = StaticOverlaySettings.Builder().setAlphaScale(0f).build()
     private val items = allItems.filter { (it.overlay is Overlay.Caption) == captions }
 
-    fun at(t: Double): OverlayItem? = items.lastOrNull { it.shows(t) }
+    // (a frame's time comes in whole microseconds, often a hair before the frame: without the margin the first frame after a
+    // caption still had its last word, and a title could begin a frame late – the preview has had the same margin)
+    fun at(t: Double): OverlayItem? = items.lastOrNull { it.shows(t, OverlayItem.MARGIN) }
 
     /** A pinned title drawn in perspective into a frame-size image (redrawn per frame, reused). */
     private var warped: Bitmap? = null
@@ -894,7 +959,11 @@ class TimedOverlay(
         // pinned: the image is already in place – only the opacity (fades, the entrance's fade)
         if (item.clip?.id?.let { TitleFollow.hasPin(it, item.follow ?: TitleFollow.now) } == true) return StaticOverlaySettings.Builder().setAlphaScale(pl.alpha.coerceIn(0f, 1f)).build()
         val title = item.overlay as? Overlay.Title
-        return (if (title != null) pl.inArt(TitleArt.region(title.t, w, h)) else pl).toSettings()
+        val aspect = if (h > 0) w.toFloat() / h else 1f
+        if (title == null) return pl.toSettings(aspect)
+        val r = TitleArt.region(title.t, w, h)
+        val (pw, ph) = TitleArt.sizeOf(title.t, r, w, h)
+        return pl.inArt(r).toSettings(aspect, pw, ph)
     }
 }
 
@@ -1046,8 +1115,8 @@ object OverlayRenderer {
      * Where a caption is drawn in a [w]×[h] frame (px): its text with the outline and the background plate – the
      * whole block, with room for a marked word grown at its largest. Null for an empty caption.
      */
-    fun captionBounds(text: String, st: CaptionStyle, w: Int, h: Int): RectF? {
-        val lay = layoutCaption(text, st, w, h, st.wordColor != null) ?: return null
+    fun captionBounds(text: String, st: CaptionStyle, w: Int, h: Int, shift: Float = 0f): RectF? {
+        val lay = layoutCaption(text, st, w, h, st.wordColor != null, shift) ?: return null
         val p = lay.p
         val fm = p.fontMetrics
         val edge = if (st.outline > 0f) st.outline * (h / 1080f) else 0f
@@ -1066,6 +1135,10 @@ object OverlayRenderer {
         }
         return out
     }
+
+    /** What a caption's block has outside its text on each side, in a frame [h] px high: the plate's padding, else the outline. */
+    fun captionPad(st: CaptionStyle, h: Int): Float =
+        if (st.background) st.size.coerceIn(8f, 300f) * (h / 1080f) * 0.3f else if (st.outline > 0f) st.outline * (h / 1080f) else 0f
 
     fun drawCaption(cv: Canvas, text: String, st: CaptionStyle, w: Int, h: Int, word: Int = -1, shift: Float = 0f) {
         val scale = h / 1080f

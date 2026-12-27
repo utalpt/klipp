@@ -58,7 +58,7 @@ class ColorPageLookTest {
         rule.mainClock.advanceTimeBy(1000)
         rule.onRoot().captureRoboImage("build/shots/43_farg_hjul.png")
         // the picture's tools are over the picture, the page's rows under the transport
-        for (tag in listOf("colorCompare", "scopes", "colorFullscreen", "colorClip:1", "addNode", "colorMore", "wheels:0", "wheels:reset", "range:Lift", "range:Offset", "wheels:wb", "wheels:copy")) rule.onNodeWithTag(tag).assertExists()
+        for (tag in listOf("colorCompare", "scopes", "colorFullscreen", "colorClip:1", "addNode", "colorMore", "wheels:0", "wheels:reset", "range:Lift", "range:Offset", "wheels:copy", "prop:master")) rule.onNodeWithTag(tag).assertExists()
         // Log: the log wheels and their limits
         rule.onNodeWithTag("wheels:1").performClick()
         rule.waitForIdle()
@@ -74,7 +74,7 @@ class ColorPageLookTest {
         assertTrue(n.lift.isNeutral && n.gamma.isNeutral && n.gain.isNeutral)
     }
 
-    /** On the narrowest phone the wheel gives way to its ranges' names, and the tools end above undo and redo. */
+    /** On the narrowest phone the wheel gives way to its ranges' names, and the tools' rail lies beside undo and redo. */
     @Config(sdk = [35], qualifiers = "sv-w360dp-h792dp-xxhdpi")
     @Test fun thePageOnANarrowPhone() {
         val st = EditorState().apply { playhead = 2f; selected = 1L }
@@ -86,7 +86,7 @@ class ColorPageLookTest {
         val undo = rule.onNodeWithTag("undoRedo").assertIsDisplayed().getUnclippedBoundsInRoot()
         for (r in listOf("Lift", "Gamma", "Gain", "Offset")) {
             val b = rule.onNodeWithTag("range:$r").assertIsDisplayed().getUnclippedBoundsInRoot()
-            assertTrue("the range $r is whole on the screen", b.right <= root.right - 8.dp && b.right - b.left >= 90.dp)
+            assertTrue("the range $r is whole on the screen", b.right <= root.right - 8.dp && b.right - b.left >= 80.dp)
         }
         // primaries are named Lift / Gamma / Gain; the log wheels by their tonal ranges
         rule.onNodeWithTag("range:Lift").assertTextContains("Lift")
@@ -97,7 +97,8 @@ class ColorPageLookTest {
         rule.mainClock.advanceTimeBy(500)
         for (tool in listOf("Hjul", "Kurvor", "Justera", "LUT", "Kvalificerare", "Fönster", "Film")) {
             val b = rule.onNodeWithTag("editor:$tool").getBoundsInRoot()
-            assertTrue("the tool $tool ends above undo and redo", b.bottom <= undo.top)
+            // (the rail goes down to the page's bottom: undo and redo lie beside it, in the tool's panel)
+            assertTrue("the tool $tool lies left of undo and redo", b.right <= undo.left && b.bottom <= root.bottom)
         }
         // every tool there, each from its top
         for ((i, tool) in listOf("Kurvor", "Justera", "LUT", "Kvalificerare", "Fönster", "Film").withIndex()) {

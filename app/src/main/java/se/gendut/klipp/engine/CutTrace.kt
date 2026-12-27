@@ -42,6 +42,8 @@ object CutTrace {
         // (the frames go through the one frame hook, which logs them while the trace runs – see FrameHook)
         FrameHook.install()
         androidx.media3.effect.KlippPrecision.compositeTrace = if (trace) androidx.media3.effect.KlippPrecision.CompositeTrace { line -> log("comp", line) } else null
+        androidx.media3.exoplayer.KlippPeriodTrace.listener =
+            if (trace) androidx.media3.exoplayer.KlippPeriodTrace.Listener { line -> log("comp", line) } else null
         log("config", "trace=$trace mode=$mode")
     }
 
@@ -49,8 +51,17 @@ object CutTrace {
     private val lines = java.util.concurrent.ConcurrentLinkedQueue<String>()
     private val count = java.util.concurrent.atomic.AtomicInteger()
 
+    /** Diagnostics (test runs): the paused landing as before test 588 – layer seeks, layer wait, held surface. */
+    @Volatile var before588 = false
+    @Volatile var playerScrub = "auto"
+    /** Test runs: the frame grabber's stills get stronger colours, as on phones that convert them (StillColor). */
+    @Volatile var grabberColors = false
+
+    /** Diagnostics: only these kinds, without turning the trace on (it changes the frame path's timing). */
+    @Volatile var only: Set<String> = emptySet()
+
     fun log(kind: String, msg: String) {
-        if (!on) return
+        if (!on && kind !in only) return
         val line = "${System.nanoTime()} $kind $msg"
         Log.i("KlippCut", line)
         lines.add(line)

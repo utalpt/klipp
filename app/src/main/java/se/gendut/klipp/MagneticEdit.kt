@@ -107,10 +107,15 @@ fun EditorState.magEdit(
     label: String,
     carry: List<CarriedTransition> = emptyList(),
     dragged: Set<Long> = emptySet(),
+    sideBefore: MagSide? = null,
     plan: (MagTimeline) -> MPlan?,
 ): Boolean {
+    // (side state changed for this edit: back to before it when the edit doesn't happen)
+    // (only what this edit pinned: another one's, made meanwhile, stays)
+    val pinned = if (sideBefore == null) emptySet() else magSide.disconnected - sideBefore.disconnected
+    val giveBack = { if (pinned.isNotEmpty()) { magSide = magSide.copy(disconnected = magSide.disconnected - pinned); props?.requestSave() } }
     val mt = mag()
-    val p = plan(mt) ?: return false
+    val p = plan(mt) ?: return false.also { giveBack() }
     // a locked track: nothing on it may move, change or go
     val before = mt.clips.associateBy { it.id }
     val touched = p.removed.mapNotNull { before[it] } + p.clips.mapNotNull { f ->
@@ -123,14 +128,20 @@ fun EditorState.magEdit(
     } + p.pieces.mapNotNull { before[it.from] }
     val lockedLanes = touched.map { tracks.rowOf(it.video, it.level) } + p.clips.filter { f -> before[f.id]?.let { it.level != f.level } == true }
         .mapNotNull { f -> if (f.level < (if (f.video) tracks.videoCount else tracks.audioCount)) tracks.rowOf(f.video, f.level) else null }
-    if (lockedLanes.any { locked(it) }) { onNotice?.invoke(Str.t(R.string.model_track_locked)); return false }
+    if (lockedLanes.any { locked(it) }) { onNotice?.invoke(Str.t(R.string.model_track_locked)); giveBack(); return false }
     if (p.stuck > 0) onNotice?.invoke(Str.t(R.string.magnetic_no_free_track))
-    backend?.let { b -> b.magnetic(label) { m -> plan(m)?.let { x -> if (carry.isEmpty()) x else x.copy(carry = carry, dragged = dragged) } }; return true }
+    backend?.let { b ->
+        val withCarry: (MagTimeline) -> MPlan? = { m -> plan(m)?.let { x -> if (carry.isEmpty()) x else x.copy(carry = carry, dragged = dragged) } }
+        if (sideBefore != null && sideBefore != magSide) b.magnetic(label, sideBefore to magSide, withCarry) else b.magnetic(label, withCarry)
+        return true
+    }
+
     val rows = if (p.videoLanes > tracks.videoCount || p.audioLanes > tracks.audioCount)
         trackRows(maxOf(p.videoLanes, tracks.videoCount), maxOf(p.audioLanes, tracks.audioCount)) else tracks
     val next = applyMagPlan(clips.filter { it.id !in removing }, p, rows, ::newId)
     if (rows != tracks) setTrackRows(rows)
     commit(next)
+    if (pinned.isNotEmpty()) linkToLastStep({ magSide = magSide.copy(disconnected = magSide.disconnected - pinned) }, { magSide = magSide.copy(disconnected = magSide.disconnected + pinned) })
     // (the local timeline's captions: moved with what they hang on – not part of its undo, as there)
     if (p.captionShift.isNotEmpty() || p.captionsRemoved.isNotEmpty()) captions = captions.filter { it.id !in p.captionsRemoved }
         .map { c -> p.captionShift[c.id]?.let { d -> c.copy(start = c.start + d, end = c.end + d) } ?: c }
@@ -149,9 +160,18 @@ fun EditorState.magMove(orig: Clip, start: Float, track: Int, position: Boolean,
     }
 }
 
-/** The selected clips dragged together by [dt]. */
-fun EditorState.magMoveBlock(ids: Set<Long>, dt: Float): Boolean =
-    magEdit(Str.t(R.string.projectcontroller_undo_move), carried(ids), ids) { it.moveBlock(ids, dt, keepConnected) }
+/**
+ * The selected clips dragged together by [dt]. The [captions] chosen with them that lie over other clips go as far as the
+ * finger went; those over the dragged clips go where their clip goes.
+ */
+fun EditorState.magMoveBlock(ids: Set<Long>, dt: Float, captions: Set<Long> = emptySet()): Boolean =
+    magEdit(Str.t(R.string.projectcontroller_undo_move), carried(ids), ids) { m ->
+        val own = m.clips.filter { it.id in ids }
+        val apart = m.captions.filter { c -> c.id in captions && own.none { c.start >= it.start - 1e-3f && c.start < it.end - 1e-3f } }
+        m.moveBlock(ids, dt, keepConnected)?.let { p ->
+            if (apart.isEmpty()) p else p.copy(captionShift = p.captionShift + apart.associate { it.id to dt.coerceAtLeast(-it.start) })
+        }
+    }
 
 /**
  * The transitions that go with a drag of [dragged]: those selected with it ([EditorState.carriedTransitionIds]), or –
@@ -166,7 +186,8 @@ fun EditorState.carried(dragged: Set<Long>, all: Boolean = false): List<CarriedT
         val to = t.to ?: return@mapNotNull null
         if (from !in dragged && to !in dragged) return@mapNotNull null
         val cut = clips.firstOrNull { it.id == to }?.start ?: t.cut
-        CarriedTransition(from, to, t.effect, t.reverse, t.end - t.start, t.start - cut, tracks.getOrNull(t.track)?.kind == TrackKind.AUDIO)
+        CarriedTransition(from, to, t.effect, t.reverse, t.end - t.start, t.start - cut, tracks.getOrNull(t.track)?.kind == TrackKind.AUDIO,
+            se.gendut.klipp.engine.TransitionLooks.blurOf(from, to))
     }
 }
 
@@ -182,12 +203,12 @@ fun EditorState.magDelete(ids: Set<Long>, ripple: Boolean, captions: Collection<
     }
 
 /** Trim clip [id]'s edge by [delta] (see [MagTimeline.trim]): storyline clips ripple. */
-fun EditorState.magTrim(id: Long, inEdge: Boolean, delta: Float): Boolean {
-    val c = clips.firstOrNull { it.id == id } ?: return false
-    if (locked(c.track)) { onNotice?.invoke(Str.t(R.string.model_track_locked)); return false }
+fun EditorState.magTrim(id: Long, inEdge: Boolean, delta: Float, sideBefore: MagSide? = null): Boolean {
+    val c = clips.firstOrNull { it.id == id } ?: return false.also { if (sideBefore != null) magSide = sideBefore }
+    if (locked(c.track)) { onNotice?.invoke(Str.t(R.string.model_track_locked)); if (sideBefore != null) magSide = sideBefore; return false }
     val keep = keepConnected
     val position = positionMode
-    return magEdit(Str.t(R.string.projectcontroller_undo_trim)) { if (position) it.positionTrim(id, inEdge, delta) else it.trim(id, inEdge, delta, keep) }
+    return magEdit(Str.t(R.string.projectcontroller_undo_trim), sideBefore = sideBefore) { if (position) it.positionTrim(id, inEdge, delta) else it.trim(id, inEdge, delta, keep) }
 }
 
 /**

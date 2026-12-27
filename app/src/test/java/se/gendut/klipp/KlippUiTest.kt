@@ -122,18 +122,9 @@ class KlippUiTest {
     }
 
     @Test
-    fun threeFingerSwipeChangesMode() {
+    fun theColorPageAndALook() {
         val (_, ui) = setUp()
-        rule.onRoot().performTouchInput {
-            val y = height * 0.75f
-            val xs = listOf(width * 0.6f, width * 0.7f, width * 0.8f)
-            xs.forEachIndexed { i, x -> down(i, Offset(x, y)) }
-            for (s in 1..15) {
-                xs.forEachIndexed { i, x -> updatePointerTo(i, Offset(x - width * 0.45f * s / 15, y)) }
-                move()
-            }
-            xs.indices.forEach { up(it) }
-        }
+        rule.onNodeWithTag("modeTab:1").performClick()
         rule.waitForIdle()
         assertEquals(1f, ui.page.value, 0.01f)
         rule.onRoot().captureRoboImage("$dir/06_farg.png")
@@ -240,6 +231,26 @@ class KlippUiTest {
         rule.waitForIdle()
         rule.onNodeWithTag("source:target").assertExists()
         rule.onNodeWithText("Till ${state.tracks[other].name} · tryck på ett spårnamn i tidslinjen för att välja ett annat").assertExists()
+    }
+
+    @Test
+    fun magneticSoundOffersOnlyConnect() {
+        val state = EditorState()
+        val sound = se.gendut.klipp.engine.MediaInfo(1, "x", null, 42.0, false, true, 0, 0, 25.0, null, null)
+        var connected = false
+        rule.setContent {
+            KlippTheme {
+                val ctx = androidx.compose.ui.platform.LocalContext.current
+                val src = androidx.compose.runtime.remember { se.gendut.klipp.engine.SourcePlayback(ctx) }
+                SourcePanel(sound, android.net.Uri.parse("file:///none.m4a"), src, state, setMarks = { _, _ -> },
+                    edit = { _, _ -> error("insert") }, onClose = {}, connect = { connected = true }, replace = { error("replace") })
+            }
+        }
+        rule.onNodeWithText("Infoga").assertDoesNotExist()
+        rule.onNodeWithText("Skriv över").assertDoesNotExist()
+        rule.onNodeWithTag("source:replace").assertDoesNotExist()
+        rule.onNodeWithTag("source:connect").performClick()
+        rule.runOnIdle { assertEquals(true, connected) }
     }
 
     @Test

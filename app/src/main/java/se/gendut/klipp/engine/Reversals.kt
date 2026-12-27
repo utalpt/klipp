@@ -81,7 +81,7 @@ object Reversals {
     /** Messages to the user (start, errors). */
     @Volatile var onMessage: ((String) -> Unit)? = null
 
-    private fun dir(c: Context): File = dir ?: File(c.filesDir, "reversed").apply { mkdirs() }.also { dir = it; load(it) }
+    private fun dir(c: Context): File = dir ?: File(c.filesDir, "reversed").let { if (VideoPipeline.curveTag.isEmpty()) it else File(it, VideoPipeline.curveTag) }.apply { mkdirs() }.also { dir = it; load(it) }
 
     fun init(context: Context) { dir(context.applicationContext) }
 
@@ -375,6 +375,9 @@ object Reversals {
         err?.let { throw IllegalStateException("${it.errorCodeName} ${it.message}", it) }
     }
 
+    /** Where frame [i] of [times] (rising, µs) begins in the reversed file of length [end]; [frame]: the last one's length. */
+    internal fun reversedStart(times: List<Long>, i: Int, frame: Long, end: Long): Long = end - (times.getOrNull(i + 1) ?: (times[i] + frame))
+
     /**
      * The frames in reverse order (file time r ↔ source time b − r). false = the file has inter frames (cannot be
      * reversed without decoding).
@@ -409,13 +412,15 @@ object Reversals {
             val buf = ByteBuffer.allocateDirect(maxSize.coerceAtLeast(1))
             val info = MediaCodec.BufferInfo()
             var last = -1L
-            for (t in times.asReversed()) {
+            for (i in times.indices.reversed()) {
+                val t = times[i]
                 ex.seekTo(t, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
                 if (ex.sampleTime != t) error("could not read the frame at ${t / 1000} ms")
                 buf.clear()
                 val size = ex.readSampleData(buf, 0)
-                // the frame was shown [t, t + frame) → reversed: [end − t − frame, end − t)
-                val pts = (end - t - frame).coerceAtLeast(last + 1)
+                // the frame was shown until the next one (a phone's frames aren't evenly spaced: with one length for all, the
+                // picture drifted from its sound) → reversed: [end − next, end − t)
+                val pts = reversedStart(times, i, frame, end).coerceAtLeast(last + 1)
                 // a video shorter than the range (the audio track runs longer): the muxer moves the first frame to 0,
                 // which would slide the whole file forward – the first frame is held from 0 instead
                 if (last < 0 && pts > 0) {
@@ -461,23 +466,29 @@ object Reversals {
 
     /** Decode [a, b) of the job's audio stream to raw 16-bit (or [float32]) PCM in [raw]; returns (sample rate, channels). */
     private fun decodePcm(c: Context, j: Job, raw: File, float32: Boolean = false, onMask: (Int) -> Unit = {}): Pair<Int, Int> {
-        // (Android's extractor, or the player's for what Android doesn't read – AC-3 in Matroska)
-        val ex = AudioExtractor.open(c, j.uri)
-        var dec: MediaCodec? = null
+        // (Android's extractor, or the player's for what Android doesn't read – AC-3 in Matroska; a stream k ≥ 1 by the
+        // extractor that numbered the file's streams – Android's may list fewer of them)
+        val ex = if (j.stream > 0) AudioStreams.openStream(c, j.uri, j.stream) else AudioExtractor.open(c, j.uri)
+        var dec: MediaDecoder? = null
         try {
             val track = audioTrackIndex((0 until ex.trackCount).map { ex.getTrackFormat(it).getString(MediaFormat.KEY_MIME) }, j.stream)
                 ?: error("the file has no audio stream ${j.stream}")
             ex.selectTrack(track)
             val fmt = ex.getTrackFormat(track)
-            val codec = MediaCodec.createDecoderByType(fmt.getString(MediaFormat.KEY_MIME)!!).also { dec = it }
+            // uncompressed (24-bit, big-endian …): read in the input's encoding whatever the decoder says, as playback and the
+            // export do – a 24-bit WAV played right but came out as noise backwards or with a rendered effect
+            val rawIn = if (fmt.getString(MediaFormat.KEY_MIME) == MediaFormat.MIMETYPE_AUDIO_RAW) PcmSamples.RawPassthrough(fmt) else null
+            val codec = MediaDecoder.audio(fmt.getString(MediaFormat.KEY_MIME)!!).also { dec = it }
             codec.configure(fmt, null, null, 0)
             codec.start()
             val a = Math.round(j.a * 1_000_000); val b = Math.round(j.b * 1_000_000)
             ex.seekTo(a, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            // (read into a buffer of ours, copied into the decoder's when queued – see CodecInput)
+            val feed = CodecInput(codec)
             val io = object : PcmDecoder {
                 override fun dequeueInputBuffer(timeoutUs: Long) = codec.dequeueInputBuffer(timeoutUs)
-                override fun inputBuffer(index: Int): ByteBuffer = codec.getInputBuffer(index)!!
-                override fun queueInputBuffer(index: Int, size: Int, timeUs: Long, flags: Int) = codec.queueInputBuffer(index, 0, size, timeUs, flags)
+                override fun inputBuffer(index: Int): ByteBuffer = feed.buffer(index)
+                override fun queueInputBuffer(index: Int, size: Int, timeUs: Long, flags: Int) = feed.queue(index, size, timeUs, flags)
                 override fun dequeueOutputBuffer(info: MediaCodec.BufferInfo, timeoutUs: Long) = codec.dequeueOutputBuffer(info, timeoutUs)
                 override fun outputFormat(): Triple<Int, Int, Boolean> {
                     val f = codec.outputFormat
@@ -485,6 +496,7 @@ object Reversals {
                         f.containsKey(MediaFormat.KEY_PCM_ENCODING) && f.getInteger(MediaFormat.KEY_PCM_ENCODING) == android.media.AudioFormat.ENCODING_PCM_FLOAT)
                 }
                 override fun outputMask(): Int = codec.outputFormat.let { f -> if (f.containsKey(MediaFormat.KEY_CHANNEL_MASK)) f.getInteger(MediaFormat.KEY_CHANNEL_MASK) else 0 }
+                override fun outputEncoding(): Int? = codec.outputFormat.let { f -> if (f.containsKey(MediaFormat.KEY_PCM_ENCODING)) f.getInteger(MediaFormat.KEY_PCM_ENCODING) else null }
                 override fun outputBuffer(index: Int): ByteBuffer = codec.getOutputBuffer(index)!!
                 override fun releaseOutputBuffer(index: Int) = codec.releaseOutputBuffer(index, false)
             }
@@ -494,7 +506,7 @@ object Reversals {
                 override fun advance() { ex.advance() }
             }
             return raw.outputStream().buffered(1 shl 16).use { os ->
-                drainPcm(io, src, a, b, fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE), fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT), os, float32 = float32, onMask = onMask)
+                drainPcm(io, src, a, b, fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE), fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT), os, float32 = float32, rawIn = rawIn, onMask = onMask)
             }
         } finally {
             runCatching { dec?.stop() }; runCatching { dec?.release() }
@@ -512,6 +524,8 @@ object Reversals {
         fun outputFormat(): Triple<Int, Int, Boolean>
         /** The output's channel mask (Android's AudioFormat bits; 0 = not said) – asked with [outputFormat]. */
         fun outputMask(): Int = 0
+        /** The output's PCM encoding as the decoder says it (null = not said) – asked with [outputFormat]. */
+        fun outputEncoding(): Int? = null
         fun outputBuffer(index: Int): ByteBuffer
         fun releaseOutputBuffer(index: Int)
     }
@@ -535,12 +549,15 @@ object Reversals {
          * (the alpha.15 review's F14); else 16 bits (a reversed file: the source's own samples).
          */
         float32: Boolean = false,
+        /** Uncompressed input read in its own encoding, whatever the decoder says; null = as the decoder says. */
+        rawIn: PcmSamples.RawPassthrough? = null,
         /** The decoder's channel mask when it says it (the rendered effects fold more than two channels by it – F15). */
         onMask: (Int) -> Unit = {},
     ): Pair<Int, Int> {
         var rate = rate0
         var channels = channels0
         var float = false
+        var said: Int? = null
         val info = MediaCodec.BufferInfo()
         var inDone = false
         // the last time the decoder took a sample or gave something back: a decoder that stops doing either (one that
@@ -557,7 +574,7 @@ object Reversals {
                     val ib = codec.inputBuffer(i)
                     val n = ex.readSampleData(ib)
                     if (n < 0 || ex.sampleTime > b) { codec.queueInputBuffer(i, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM); inDone = true }
-                    else { codec.queueInputBuffer(i, n, ex.sampleTime, 0); ex.advance() }
+                    else { val t = ex.sampleTime; rawIn?.queued(t, n); codec.queueInputBuffer(i, n, t, 0); ex.advance() }
                 }
             }
             val o = codec.dequeueOutputBuffer(info, 10_000)
@@ -565,6 +582,7 @@ object Reversals {
             if (o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                 val (r, ch, fl) = codec.outputFormat()
                 rate = r; channels = ch; float = fl
+                said = codec.outputEncoding()
                 onMask(codec.outputMask())
                 continue
             }
@@ -572,7 +590,15 @@ object Reversals {
             val ob = codec.outputBuffer(o)
             if (info.size > 0) {
                 ob.position(info.offset); ob.limit(info.offset + info.size)
-                val pcm: ByteArray = if (float32) {
+                val how = rawIn?.encodingOf(info.presentationTimeUs, info.size, channels, said)
+                val pcm: ByteArray = if (how != null) {
+                    // (16-bit little-endian to 16 bits: the source's own bytes)
+                    if (!float32 && how.encoding == android.media.AudioFormat.ENCODING_PCM_16BIT && how.order == ByteOrder.LITTLE_ENDIAN) ByteArray(info.size).also { ob.get(it) }
+                    else {
+                        val f = PcmSamples.floats(ob.order(how.order), info.size, how.encoding)
+                        if (float32) ByteBuffer.allocate(f.size * 4).order(ByteOrder.LITTLE_ENDIAN).also { it.asFloatBuffer().put(f) }.array() else PcmSamples.to16(f)
+                    }
+                } else if (float32) {
                     val o = ByteBuffer.allocate(if (float) info.size else info.size * 2).order(ByteOrder.LITTLE_ENDIAN)
                     if (float) { val fb = ob.order(ByteOrder.nativeOrder()).asFloatBuffer(); while (fb.hasRemaining()) o.putFloat(fb.get()) }
                     else { val sb = ob.order(ByteOrder.nativeOrder()).asShortBuffer(); while (sb.hasRemaining()) o.putFloat(sb.get() / 32768f) }

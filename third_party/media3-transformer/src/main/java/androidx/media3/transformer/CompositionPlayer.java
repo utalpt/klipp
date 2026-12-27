@@ -909,6 +909,10 @@ public final class CompositionPlayer extends SimpleBasePlayer {
       return;
     }
     this.scrubbingModeEnabled = scrubbingModeEnabled;
+    // Klipp: order the audio gate with seeks on the sequences' shared playback
+    // looper. Capture this graph, since replacing a composition replaces it.
+    PlaybackAudioGraphWrapper graph = playbackAudioGraphWrapper;
+    playbackThreadHandler.post(() -> graph.klippSetScrubbing(scrubbingModeEnabled));
     if (scrubbingModeEnabled) {
       this.playWhenReadyBeforeScrubbingEnabled = this.playWhenReady;
     }
@@ -1056,6 +1060,12 @@ public final class CompositionPlayer extends SimpleBasePlayer {
 
   @Override
   protected ListenableFuture<?> handleSetPlayWhenReady(boolean playWhenReady) {
+    // Klipp: a pause asked for during scrubbing mode holds when the mode ends. The mode remembers that the player was
+    // playing when it was turned on and plays on afterwards: with the mode on a moment before the pause (a drag begun
+    // while playing), the film ran on although the app had paused it.
+    if (!playWhenReady) {
+      this.playWhenReadyBeforeScrubbingEnabled = false;
+    }
     updatePlayWhenReadyWithAudioFocus(
         playWhenReady, playbackSuppressionReason, PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST);
     return Futures.immediateVoidFuture();
@@ -1085,10 +1095,8 @@ public final class CompositionPlayer extends SimpleBasePlayer {
   protected ListenableFuture<?> handleRelease() {
     DebugTraceUtil.logEvent(
         COMPONENT_COMPOSITION_PLAYER, EVENT_RELEASE, /* presentationTimeUs= */ C.TIME_UNSET);
-    if (composition == null) {
-      return Futures.immediateVoidFuture();
-    }
-
+    // Klipp: also a player that never got a composition (an empty project): returning here left its
+    // playback thread running.
     audioFocusManager.release();
     checkState(checkNotNull(playbackThread).isAlive());
     // Release the players first so that they stop rendering.
@@ -1096,7 +1104,8 @@ public final class CompositionPlayer extends SimpleBasePlayer {
       playerHolders.get(i).release();
     }
     playerHolders.clear();
-    boolean internalPlayerSuccessfullyReleased = checkNotNull(compositionPlayerInternal).release();
+    boolean internalPlayerSuccessfullyReleased =
+        compositionPlayerInternal == null || compositionPlayerInternal.release();
     waitingForFrameAfterSeek = false;
     pendingSeekPositionMs = C.TIME_UNSET;
     removeSurfaceCallbacks();
@@ -1526,6 +1535,7 @@ public final class CompositionPlayer extends SimpleBasePlayer {
     // PlaybackAudioGraphWrapper needs to be recreated everytime a new composition is set.
     if (compositionPlayerInternalPrepared) {
       playbackAudioGraphWrapper = new PlaybackAudioGraphWrapper(audioMixerFactory, finalAudioSink);
+      playbackAudioGraphWrapper.klippScrubbing = scrubbingModeEnabled; // Klipp
       checkNotNull(compositionPlayerInternal)
           .replacePlaybackAudioGraphWrapper(playbackAudioGraphWrapper);
       return;
@@ -1804,7 +1814,9 @@ public final class CompositionPlayer extends SimpleBasePlayer {
                 // Klipp: the silence at the mix's rate (see KlippAudio, KlippSilenceMediaSource)
                 KlippAudio.playbackMixSampleRate > 0
                     ? new KlippSilenceMediaSource(
-                        editedMediaItem.durationUs, KlippAudio.playbackMixSampleRate)
+                        editedMediaItem.durationUs,
+                        KlippAudio.playbackMixSampleRate,
+                        editedMediaItem.mediaItem.clippingConfiguration.endPositionUs)
                     : new SilenceMediaSource(editedMediaItem.durationUs))
             .setStartPositionUs(editedMediaItem.mediaItem.clippingConfiguration.startPositionUs)
             .setEndPositionUs(editedMediaItem.mediaItem.clippingConfiguration.endPositionUs)

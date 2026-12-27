@@ -86,6 +86,7 @@ import androidx.compose.ui.input.pointer.AwaitPointerEventScope
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.boundsInRoot
@@ -135,6 +136,8 @@ class GradeState {
     var clipboard by mutableStateOf<ClipGrade?>(null)
     /** The color page's selected tool (the tab). */
     var editor by mutableStateOf(0)
+    /** The open part of each of the color page's tools (tool → part: Primaries/Log, the window's Shape/Effect/Tracking …). */
+    val parts = mutableStateMapOf<Int, Int>()
     /** The color page's grid (gallery, clip grade, timeline look) is open – back closes it first. */
     var grid by mutableStateOf(false)
     /** The clip the grade in [clipboard] was copied from. */
@@ -169,7 +172,10 @@ class GradeState {
     fun setAll(changes0: Map<Long, ClipGrade>, record: Boolean = true) {
         val changes = LinkedHashMap(changes0)
         // (stabilization, tracking and the layer – key, mask – belong to each clip and are not carried over)
-        if (record) siblings?.let { sib -> for ((id, g) in changes0) for (o in sib(id)) if (o !in changes0) changes[o] = g.forOtherClip(of(o).stab, of(o).layer, of(o).mblur) }
+        // (and only a changed color is: a mask, a key, the blur or a window's track set on one clip gave the others its whole
+        // grade in place of their own, and took their windows' tracking)
+        fun color(g: ClipGrade) = g.forOtherClip(null).nodes
+        if (record) siblings?.let { sib -> for ((id, g) in changes0) if (color(g) != color(of(id))) for (o in sib(id)) if (o !in changes0) changes[o] = g.forOtherClip(of(o).stab, of(o).layer, of(o).mblur) }
         val before = changes.keys.associateWith { grades[it] }
         for ((id, g) in changes) put(id, g)
         val after = changes.keys.associateWith { grades[it] }
@@ -188,6 +194,8 @@ class GradeState {
      * undo steps can bring the analyses back.
      */
     fun sourceReplaced(ids: Collection<Long>) {
+        // (those no longer in the grade too: a stabilization taken off before the file was replaced came back with Undo)
+        for (id in ids) made.remove(id)?.let { stale.addAll(it) }
         val changed = LinkedHashMap<Long, ClipGrade>()
         for (id in ids) grades[id]?.let { g -> g.forReplacedSource(stale).let { n -> if (n != g) changed[id] = n } }
         stale.remove(se.gendut.klipp.engine.WindowTrack.EMPTY)
@@ -195,8 +203,17 @@ class GradeState {
         for ((title, p) in pins.toMap()) p.track?.takeIf { it.clip in ids }?.let { t -> stale.add(t); putPin(title, p.copy(track = null)) }
     }
 
+    /** The analyses each clip has had since the project was opened (by identity): what an Undo step may hold. */
+    private val made = HashMap<Long, MutableSet<Any>>()
+
+    private fun noteAnalyses(id: Long, g: ClipGrade?) {
+        val a = g?.analyses().orEmpty()
+        if (a.isNotEmpty()) made.getOrPut(id) { java.util.Collections.newSetFromMap(java.util.IdentityHashMap()) }.addAll(a)
+    }
+
     private fun put(id: Long, g0: ClipGrade?) {
         val g = g0?.withoutStale(stale)
+        noteAnalyses(id, grades[id]); noteAnalyses(id, g)
         // empty = a node that neither grades nor has a window/qualifier (those must stay while being set up)
         // (a film turned off is kept for when it is turned on again)
         // (Klipp Lab: nor one that only says how the clip was recorded – its log curve, with no EI rating; and a node turned
@@ -208,6 +225,9 @@ class GradeState {
     }
 
     fun setLive(id: Long, g: ClipGrade) { live = id to g; liveToken++ }
+
+    /** A live change called off (a drag the system took): the saved grade shows again at once. */
+    fun dropLive() { live = null; liveToken++ }
 
     /** Hold to compare: the clip whose picture is shown without its grade while a finger is held on it (null: none). */
     var holding by mutableStateOf<Long?>(null)
@@ -403,6 +423,17 @@ class GradeState {
      * The pieces cut off a title keep what it follows and its pin, as a clip's pieces keep its grade (part of the cut:
      * no step of their own).
      */
+    /**
+     * New clips (not pieces – those get their clip's by [handOn] afterwards): what an earlier clip with the same id
+     * followed or was pinned to goes (the engine reuses ids after an undo; a new title came out pinned or following).
+     */
+    fun forgetFor(ids: Collection<Long>) {
+        var any = false
+        for (id in ids) { if (follows.remove(id) != null) any = true; if (pins.remove(id) != null) any = true }
+        if (heldPin?.first in ids) heldPin = null
+        if (any) revision++
+    }
+
     fun handOn(old: Long, fresh: List<Long>) {
         val f = follows[old]; val p = pins[old]
         if (f == null && p == null) return
@@ -428,16 +459,30 @@ class GradeState {
     }
 
     /** The corners while they are dragged (no undo step; [commitPin] when the finger lifts). */
-    fun livePin(title: Long, p: se.gendut.klipp.engine.CornerPin) = putPin(title, p)
+    fun livePin(title: Long, p: se.gendut.klipp.engine.CornerPin) {
+        if (heldPin?.first != title) heldPin = pins[title]?.let { title to it }
+        putPin(title, p)
+    }
+
+    /** A drag called off: the pin (and its tracking) as it was. */
+    fun cancelPin(title: Long, before: se.gendut.klipp.engine.CornerPin) { heldPin = null; putPin(title, before) }
+
+    /** The pins as they are saved: the one being dragged as it was before. */
+    fun savedPins(): Map<Long, se.gendut.klipp.engine.CornerPin> = HashMap(pins).also { m -> heldPin?.let { (t, v) -> if (t in m) m[t] = v } }
+
+    /** The pin a corner is being dragged from: what is saved while the finger is down (its tracking would be lost). */
+    private var heldPin: Pair<Long, se.gendut.klipp.engine.CornerPin>? = null
 
     /** After live drags: [p] becomes one undo step back to [before]. */
     fun commitPin(title: Long, p: se.gendut.klipp.engine.CornerPin?, before: se.gendut.klipp.engine.CornerPin?) {
+        heldPin = null
         putPin(title, p)
         if (before != p) history?.invoke(Str.t(R.string.colorpage_history_pin), { putPin(title, before) }, { putPin(title, p) })
     }
 
     private fun putPin(title: Long, p0: se.gendut.klipp.engine.CornerPin?) {
         val p = p0?.let { if (it.track != null && it.track in stale) it.copy(track = null) else it }
+        for (t in listOfNotNull(pins[title]?.track, p?.track)) made.getOrPut(t.clip) { java.util.Collections.newSetFromMap(java.util.IdentityHashMap()) }.add(t)
         if (p == null) pins.remove(title) else pins[title] = p
         revision++
     }
@@ -446,14 +491,16 @@ class GradeState {
         grades.forEach { (id, g) -> o.put(id.toString(), g.toJson()) }
         // (keys that are not clip ids are skipped by older versions)
         if (follows.isNotEmpty()) o.put("_follow", JSONObject().also { f -> follows.forEach { (t, v) -> f.put(t.toString(), v.encode()) } })
-        if (pins.isNotEmpty()) o.put("_pin", JSONObject().also { f -> pins.forEach { (t, v) -> f.put(t.toString(), v.toJson()) } })
+        if (pins.isNotEmpty()) o.put("_pin", JSONObject().also { f -> savedPins().forEach { (t, v) -> f.put(t.toString(), v.toJson()) } })
     }
     fun load(o: JSONObject?) {
         // (another project: a film change still being worked out for the last one must not land here, and no held or
         // dragged state of its clip stays on the same clip number)
         session++
+        heldPin = null
         live = null
         stale.clear()
+        made.clear()
         grades.clear()
         follows.clear()
         pins.clear()
@@ -526,7 +573,13 @@ fun ColorPage(
     var stillMenu by remember { mutableStateOf<Still?>(null) }
     var renaming by remember { mutableStateOf<GradeNode?>(null) }
     val ctx = LocalContext.current
-    LaunchedEffect(Unit) { runCatching { StillStore.init(ctx) } }
+    val galleryScope = rememberCoroutineScope()
+    val galleryMessages = LocalToaster.current
+    LaunchedEffect(Unit) {
+        try { StillStore.init(ctx) }
+        catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (_: Exception) { galleryMessages?.show(Str.t(R.string.gallery_load_failed)) }
+    }
     // Klipp Lab: a pasted grade (or one given to all clips) brings the RAW develop with it - its EI and output - so the
     // other RAW clips look the same without developing each by hand
     gs.rawFollow = { from, to -> followRawDevelop17u(ctx, gs, clips, from, to) }
@@ -543,7 +596,8 @@ fun ColorPage(
         current?.let { c -> if (!state.playing && (state.playhead < c.start || state.playhead >= c.end)) state.playhead = (c.start + c.end) / 2 }
     }
     Column(Modifier.fillMaxSize().testTag("colorPage")) {
-        ClipStrip(clips, current?.id, gs) { c ->
+        // the selected clip's card is its scrubber (the window's tracked stretch marked on it while the Window tool shows)
+        ClipStrip(clips, current?.id, gs, state, node?.win?.takeIf { gs.editor == 5 && it.on }?.track?.let { it.t0..it.end }) { c ->
             haptics.tick()
             state.selected = c.id
             state.playing = false
@@ -573,9 +627,8 @@ fun ColorPage(
                 more -> ColorMore(state, gs, clips, current, look, moreTab, { moreTab = it }, setNode = { nodeId = it }, onStillMenu = { haptics.heavy(); stillMenu = it }, onDone = { more = false }, timeline = timeline)
                 current == null || node == null -> NoClip()
                 else -> Column(Modifier.fillMaxSize()) {
-                    // the playhead within the clip, for every tool: a grade is judged over the clip, not on one frame
-                    // (the Window tool also marks the stretch its tracking covers)
-                    ClipScrubber(state, current, node.win.takeIf { editor == 5 && it.on }?.track?.let { it.t0..it.end }, Modifier.padding(bottom = 6.dp))
+                    // (the playhead within the clip – a grade is judged over the clip, not on one frame – is the selected
+                    // clip's card in the strip above: drag along it)
                     NodeTools(state, gs, current, node, editor, { editor = it }, onImportLut, setNode = { nodeId = it })
                 }
             }
@@ -597,7 +650,14 @@ fun ColorPage(
                         stillMenu = null; gs.compare = if (gs.compare?.id == st.id) null else st
                     }
                     NodeMenuRow(stringResource(R.string.colorpage_delete_still)) {
-                        stillMenu = null; if (gs.compare?.id == st.id) gs.compare = null; StillStore.delete(st)
+                        stillMenu = null
+                        galleryScope.launch {
+                            try {
+                                StillStore.delete(st)
+                                if (gs.compare?.id == st.id) gs.compare = null
+                            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                            catch (_: Exception) { galleryMessages?.show(Str.t(R.string.gallery_delete_failed)) }
+                        }
                     }
                 }
                 // a message (an action refused, an error) shows in the dialog, not behind it
@@ -680,28 +740,59 @@ internal fun NoClip() {
     Text(stringResource(R.string.colorpage_no_clip), color = K.OnSurfaceVar, fontSize = 14.sp, modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp))
 }
 
-/** The clips in timeline order: small pictures, a ring around the one being graded and a dot on those with a grade. */
+/**
+ * The clips in timeline order: small pictures – graded as the clips are – a dot on those with a grade. The one being graded is a wide card in the
+ * accent's ring that is the clip's scrubber ([state] given): drag or tap along it and the picture follows, frame by
+ * frame, the playhead on it ([track]: the stretch a window's tracking covers, a line along its bottom). Without
+ * [state] the selected one is a small picture with a ring, as the others.
+ */
 @Composable
-internal fun ClipStrip(clips: List<ColorClip>, current: Long?, gs: GradeState, onPick: (ColorClip) -> Unit) {
+internal fun ClipStrip(
+    clips: List<ColorClip>, current: Long?, gs: GradeState, state: EditorState? = null, track: ClosedFloatingPointRange<Double>? = null,
+    onPick: (ColorClip) -> Unit,
+) {
     val scroll = rememberScrollState()
     val density = LocalDensity.current
-    // the clip being graded stays in view (two clips' room before it)
+    // the clip being graded stays in view (a clip's room before it)
     val at = clips.indexOfFirst { it.id == current }
-    LaunchedEffect(at) { if (at >= 0) scroll.animateScrollTo(with(density) { (70.dp * (at - 2)).roundToPx() }.coerceAtLeast(0)) }
-    Row(
-        Modifier.fillMaxWidth().height(52.dp).sideScroll(scroll).padding(horizontal = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically,
-    ) {
-        for ((i, c) in clips.withIndex()) key(c.id) {
-            ClipThumb(i + 1, c, c.id == current, graded = gs.grades[c.id]?.isNeutral == false) { onPick(c) }
+    LaunchedEffect(at) { if (at >= 0) scroll.animateScrollTo(with(density) { (70.dp * (at - if (state != null) 1 else 2)).roundToPx() }.coerceAtLeast(0)) }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        // the selected card: about half the width, so the filmstrip has room to scrub in
+        val wide = (maxWidth * 0.55f).coerceIn(180.dp, 360.dp)
+        Row(
+            Modifier.fillMaxWidth().height(if (state != null) 60.dp else 52.dp).sideScroll(scroll).padding(horizontal = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically,
+        ) {
+            for ((i, c) in clips.withIndex()) key(c.id) {
+                val graded = gs.grades[c.id]?.isNeutral == false
+                if (state != null && c.id == current) ScrubThumb(state, c, gs, graded, track, wide)
+                else ClipThumb(i + 1, c, gs, c.id == current, graded) { onPick(c) }
+            }
         }
     }
 }
 
+/** The selected clip in the strip: its filmstrip to scrub, the ring, the time in the clip and the graded dot. */
 @Composable
-private fun ClipThumb(n: Int, c: ColorClip, selected: Boolean, graded: Boolean, onClick: () -> Unit) {
-    val ctx = LocalContext.current
-    val img by produceState<ImageBitmap?>(null, c.uri, c.srcIn) { value = c.uri?.let { Thumbs.load(ctx, it, c.srcIn + 0.2) } }
+private fun ScrubThumb(state: EditorState, c: ColorClip, gs: GradeState, graded: Boolean, track: ClosedFloatingPointRange<Double>?, wide: androidx.compose.ui.unit.Dp) {
+    // it grows from a small picture's width when chosen
+    val w = remember { Animatable(64f) }
+    LaunchedEffect(wide) { w.animateTo(wide.value, spring(0.8f, 500f)) }
+    val shape = RoundedCornerShape(14.dp)
+    Box(
+        Modifier.size(w.value.dp, 52.dp).clip(shape).semantics { selected = true }.testTag("colorClip:${c.id}"),
+    ) {
+        ClipScrubStrip(state, c, track, Modifier.fillMaxSize(), gs)
+        Box(Modifier.matchParentSize().border(3.dp, K.Primary, shape))
+        ClipTimeChip(state, c, Modifier.align(Alignment.BottomStart).padding(start = 7.dp, bottom = 6.dp))
+        if (graded) Box(Modifier.align(Alignment.TopEnd).padding(7.dp).size(7.dp).clip(CircleShape).background(K.OnSurface))
+    }
+}
+
+@Composable
+private fun ClipThumb(n: Int, c: ColorClip, gs: GradeState, selected: Boolean, graded: Boolean, onClick: () -> Unit) {
+    // the clip as the monitor shows it: with its grade and the timeline's look (see GradedThumbs)
+    val img = rememberClipThumb(c.uri, c.srcIn + 0.2, c.id, gs)
     val ring by animateColorAsState(if (selected) K.Primary else K.Primary.copy(alpha = 0f), label = "ct")
     val shape = RoundedCornerShape(10.dp)
     Box(
@@ -760,8 +851,7 @@ private fun NodeRow(
                 val src = remember { MutableInteractionSource() }
                 Box(
                     Modifier.pressPop(src, 0.88f).size(44.dp).clip(RoundedCornerShape(14.dp)).border(1.5.dp, K.Outline, RoundedCornerShape(14.dp))
-                        .combinedClickable(interactionSource = src, indication = null, role = Role.Button,
-                            onLongClick = onLongHelp17u(stringResource(R.string.colorpage_new_node), Help17uText.of("addNode")), onClick = onAdd).testTag("addNode"),
+                        .combinedClickable(interactionSource = src, indication = null, role = Role.Button, onLongClick = longHelp(stringResource(R.string.colorpage_new_node), HelpTexts.of("addNode")), onClick = onAdd).testTag("addNode"),
                     contentAlignment = Alignment.Center,
                 ) { Icon(Ic.Plus, stringResource(R.string.colorpage_new_node), tint = K.OnSurface, modifier = Modifier.size(18.dp)) }
             }
@@ -771,7 +861,7 @@ private fun NodeRow(
         val bg by animateColorAsState(if (more) K.Primary else K.Primary.copy(alpha = 0f), label = "gm")
         Box(
             Modifier.pressPop(src, 0.88f).size(44.dp).clip(RoundedCornerShape(14.dp)).background(bg)
-                .clickable(interactionSource = src, indication = null, role = Role.Button, onClick = onMore).testTag("colorMore"),
+                .combinedClickable(interactionSource = src, indication = null, role = Role.Button, onLongClick = longHelp(stringResource(R.string.design_color_more), HelpTexts.of("colorMore")), onClick = onMore).testTag("colorMore"),
             contentAlignment = Alignment.Center,
         ) { Icon(Ic.Grid, stringResource(R.string.design_color_more), tint = if (more) K.OnPrimary else K.OnSurface, modifier = Modifier.size(20.dp)) }
     }
@@ -918,15 +1008,32 @@ private fun NodeTools(
         ToolTab(stringResource(R.string.colorpage_tool_window), Ic.Window, "editor:Fönster", marked = node.win.on),
         ToolTab(stringResource(R.string.colorpage_tool_film), Ic.Film, "editor:Film", marked = node.film != null),
     )
+    // the part of each tool that is open (Primaries/Log, Custom/an HSL curve, …): kept per tool while the page lives
+    fun part(tool: Int) = gs.parts[tool] ?: 0
+    fun setPart(tool: Int, p: Int) { gs.parts[tool] = p }
+    // with the dock: the rail goes down to the page's bottom, and undo and redo lie beside it in line with the tool's
+    // main control (the bar moves them there while this shows)
+    val dock = LocalColorDock.current
+    val bar = LocalBarSpace.current
+    androidx.compose.runtime.DisposableEffect(dock, bar) {
+        dock?.tools = bar > 0.dp
+        onDispose { dock?.tools = false }
+    }
     Row(Modifier.fillMaxSize()) {
-        ToolRail(tabs, editor, setEditor, dense = true)
-        // each tool starts at its top; the column lies right of undo and redo, so it only needs air at its end
-        val scroll = key(editor) { rememberScrollState() }
-        Column(Modifier.weight(1f).fillMaxHeight().verticalScroll(scroll).testTag("colorScroll").padding(bottom = 16.dp)) {
+        ToolRail(tabs, editor, setEditor, dense = true, toBottom = dock != null)
+        // each tool starts at its top; its main control lies in the dock beside undo and redo, so the column ends above it
+        // (and each part of it from its top: the parts are chosen in the header there)
+        val scroll = key(editor, gs.parts[editor] ?: 0) { rememberScrollState() }
+        BoxWithConstraints(Modifier.weight(1f).fillMaxHeight().padding(bottom = toolDockSpace())) {
+        // every tool has the same edges: 8 dp after the rail (where undo and redo begin too) and 12 dp at the right
+        CompositionLocalProvider(LocalToolViewport provides maxHeight, LocalSliderInset provides 0.dp) {
+        Column(Modifier.fillMaxSize().verticalScroll(scroll).testTag("colorScroll").padding(start = 8.dp, end = 12.dp, bottom = 4.dp)) {
             AnimatedContent(editor, transitionSpec = { fadeIn() togetherWith fadeOut() }, label = "editor") { e ->
+                // the tool fading out gives up the dock at once (the next tool may have nothing to put there)
+                CompositionLocalProvider(LocalToolShown provides (transition.targetState == androidx.compose.animation.EnterExitState.Visible)) {
                 when (e) {
-                    0 -> Flush { WheelsPanel(node, onLive = ::live, onCommit = ::commit, wbOn = wbOn, onWb = ::pickWb, canPaste = canPaste, onCopyPaste = ::copyOrPaste) }
-                    1 -> CurvesEditor(node, onLive = ::live, onCommit = ::commit, picking = gs.pick != null, onPick = { got ->
+                    0 -> Column { WheelsPanel(node, onLive = ::live, onCommit = ::commit, log = part(0) == 1, setLog = { setPart(0, if (it) 1 else 0) }, canPaste = canPaste, onCopyPaste = ::copyOrPaste) }
+                    1 -> CurvesEditor(node, onLive = ::live, onCommit = ::commit, picking = gs.pick != null, mode = part(1) - 1, setMode = { setPart(1, it + 1) }, onPick = { got ->
                         if (got == null) { gs.pick = null; return@CurvesEditor }
                         val clip = current
                         val nid = node.id
@@ -940,9 +1047,7 @@ private fun NodeTools(
                         }
                     })
                     3 -> NodeLutEditor(node, onLive = ::live, onCommit = ::commit, onImport = onImportLut, preview = lutPreview, logHint = logHint,
-                        drtIgnored = ClipGrade.drtIgnored(gs.of(current.id), node.id),
-                        // Klipp Lab: the EI curve (picked by hand) first, then what the camera says, then another OpenDRT's, the RAW develop's
-                        clipInput = gs.of(current.id).let { g -> g.ei?.input ?: logHint?.key ?: g.nodes.firstNotNullOfOrNull { it.drt }?.input ?: rawOut })
+                        drtIgnored = ClipGrade.drtIgnored(gs.of(current.id), node.id), part = part(3), setPart = { setPart(3, it) })
                     6 -> {
                         // the film's own target, fixed here: its changes land later (see GradeState.commitFilm)
                         val session = gs.session
@@ -973,28 +1078,51 @@ private fun NodeTools(
                         }
                     })
                     5 -> Column {
-                        WindowEditor(current.id, node, gs, onLive = ::live, onCommit = ::commit, colorClip = current, playhead = { state.playhead }, seek = { state.playing = false; state.playhead = it })
+                        WindowEditor(current.id, node, gs, onLive = ::live, onCommit = ::commit, colorClip = current, playhead = { state.playhead },
+                            seek = { state.playing = false; state.playhead = it }, part = part(5), setPart = { setPart(5, it) })
                     }
-                    else -> Flush {
-                        PillButton(if (wbOn) stringResource(R.string.colorpage_wb_tap) else stringResource(R.string.colorpage_wb_dropper), ::pickWb,
-                            Modifier.padding(vertical = 6.dp).testTag("adj:wb"), icon = Ic.Dropper, filled = false, on = wbOn)
-                        SectionLabel(stringResource(R.string.colorpage_group_balance))
-                        PropSlider(stringResource(R.string.colorpage_temperature), node.temp, -1f, 1f, 0f, { "%+.0f".format(it * 100) }, "temp", onLive = { live(node.copy(temp = it)) }) { commit(node.copy(temp = it)) }
-                        PropSlider(stringResource(R.string.colorpage_tint), node.tint, -1f, 1f, 0f, { "%+.0f".format(it * 100) }, "tint", onLive = { live(node.copy(tint = it)) }) { commit(node.copy(tint = it)) }
-                        SectionLabel(stringResource(R.string.colorpage_group_tone))
-                        PropSlider(stringResource(R.string.colorpage_contrast), node.contrast, 0f, 2f, 1f, { "%.2f".format(it) }, "contrast", onLive = { live(node.copy(contrast = it)) }) { commit(node.copy(contrast = it)) }
-                        PropSlider(stringResource(R.string.colorpage_pivot), node.pivot, 0f, 1f, 0.435f, { "%.3f".format(it) }, "pivot", onLive = { live(node.copy(pivot = it)) }) { commit(node.copy(pivot = it)) }
-                        SectionLabel(stringResource(R.string.colorpage_group_color))
-                        PropSlider(stringResource(R.string.colorpage_saturation), node.sat, 0f, 2f, 1f, { "%.0f".format(it * 50) }, "sat", onLive = { live(node.copy(sat = it)) }) { commit(node.copy(sat = it)) }
-                        PropSlider(stringResource(R.string.colorpage_hue), node.hue, -180f, 180f, 0f, { "%.0f°".format(it) }, "hue", onLive = { live(node.copy(hue = it)) }) { commit(node.copy(hue = it)) }
-                        PropSlider(stringResource(R.string.colorpage_film_density), node.density * 100f, 0f, 100f, 0f, { "%.0f".format(it) }, "density", onLive = { live(node.copy(density = it / 100f)) }) { commit(node.copy(density = it / 100f)) }
-                        SectionLabel(stringResource(R.string.colorpage_group_finish))
-                        PropSlider(stringResource(R.string.colorpage_noise_reduction), node.denoise * 100f, 0f, 100f, 0f, { "%.0f".format(it) }, "denoise", onLive = { live(node.copy(denoise = it / 100f)) }) { commit(node.copy(denoise = it / 100f)) }
-                        PropSlider(stringResource(R.string.colorpage_node_mix), node.mix, 0f, 1f, 1f, { "%.0f %%".format(it * 100) }, "mix", onLive = { live(node.copy(mix = it)) }) { commit(node.copy(mix = it)) }
-                    }
+                    else -> Column { AdjustPanel(node, ::live, ::commit, part(2), { setPart(2, it) }, wbOn, ::pickWb) }
+                }
                 }
             }
         }
+        }
+        }
+    }
+}
+
+/**
+ * Adjust in two parts: white balance and tone (temperature, tint, contrast, pivot), and color and finish (saturation,
+ * hue, density, noise reduction, the node's mix). Reset takes the open part's values back; the dropper for white
+ * balance is the main control (in the dock).
+ */
+@Composable
+private fun AdjustPanel(node: GradeNode, live: (GradeNode) -> Unit, commit: (GradeNode) -> Unit, part: Int, setPart: (Int) -> Unit, wbOn: Boolean, onWb: () -> Unit) {
+    val haptics = rememberHaptics()
+    val names = listOf(stringResource(R.string.colorpage_adjust_tab_balance), stringResource(R.string.colorpage_adjust_tab_color))
+    val firstUsed = node.temp != 0f || node.tint != 0f || node.contrast != 1f || node.pivot != 0.435f
+    val secondUsed = node.sat != 1f || node.hue != 0f || node.density != 0f || node.denoise != 0f || node.mix < 1f
+    ToolHeader(names, part, setPart, tag = { "adj:part:$it" }, marked = { if (it == 0) firstUsed else secondUsed }) {
+        HeaderIcon(Ic.Reset, stringResource(R.string.colorpage_reset_part, names[part]), "adj:reset") {
+            val reset = if (part == 0) node.copy(temp = 0f, tint = 0f, contrast = 1f, pivot = 0.435f)
+            else node.copy(sat = 1f, hue = 0f, density = 0f, denoise = 0f, mix = 1f)
+            if (reset != node) { haptics.heavy(); commit(reset) }
+        }
+    }
+    if (part == 0) {
+        PropSlider(stringResource(R.string.colorpage_temperature), node.temp, -1f, 1f, 0f, { "%+.0f".format(it * 100) }, "temp", lane = false, onLive = { live(node.copy(temp = it)) }) { commit(node.copy(temp = it)) }
+        PropSlider(stringResource(R.string.colorpage_tint), node.tint, -1f, 1f, 0f, { "%+.0f".format(it * 100) }, "tint", lane = false, onLive = { live(node.copy(tint = it)) }) { commit(node.copy(tint = it)) }
+        PropSlider(stringResource(R.string.colorpage_contrast), node.contrast, 0f, 2f, 1f, { "%.2f".format(it) }, "contrast", lane = false, onLive = { live(node.copy(contrast = it)) }) { commit(node.copy(contrast = it)) }
+        PropSlider(stringResource(R.string.colorpage_pivot), node.pivot, 0f, 1f, 0.435f, { "%.3f".format(it) }, "pivot", lane = false, onLive = { live(node.copy(pivot = it)) }) { commit(node.copy(pivot = it)) }
+    } else {
+        PropSlider(stringResource(R.string.colorpage_saturation), node.sat, 0f, 2f, 1f, { "%.0f".format(it * 50) }, "sat", lane = false, onLive = { live(node.copy(sat = it)) }) { commit(node.copy(sat = it)) }
+        PropSlider(stringResource(R.string.colorpage_hue), node.hue, -180f, 180f, 0f, { "%.0f°".format(it) }, "hue", lane = false, onLive = { live(node.copy(hue = it)) }) { commit(node.copy(hue = it)) }
+        PropSlider(stringResource(R.string.colorpage_film_density), node.density * 100f, 0f, 100f, 0f, { "%.0f".format(it) }, "density", lane = false, onLive = { live(node.copy(density = it / 100f)) }) { commit(node.copy(density = it / 100f)) }
+        PropSlider(stringResource(R.string.colorpage_noise_reduction), node.denoise * 100f, 0f, 100f, 0f, { "%.0f".format(it) }, "denoise", lane = false, onLive = { live(node.copy(denoise = it / 100f)) }) { commit(node.copy(denoise = it / 100f)) }
+        PropSlider(stringResource(R.string.colorpage_node_mix), node.mix, 0f, 1f, 1f, { "%.0f %%".format(it * 100) }, "mix", lane = false, onLive = { live(node.copy(mix = it)) }) { commit(node.copy(mix = it)) }
+    }
+    ToolFooter {
+        FooterButton(if (wbOn) stringResource(R.string.colorpage_wb_tap) else stringResource(R.string.colorpage_group_balance), Ic.Dropper, "adj:wb", on = wbOn, onClick = onWb)
     }
 }
 
@@ -1049,10 +1177,11 @@ internal fun rememberLutPreview(state: EditorState, gs: GradeState, current: Col
 internal fun rememberFilmPreviews(state: EditorState, gs: GradeState, current: ColorClip, nodeId: Int, active: Boolean): Pair<FilmPreview?, FilmPreview?> {
     val ctx = LocalContext.current
     val tick = remember(current) { derivedStateOf { (current.srcAt(state.playhead) * 2).roundToInt() } }.value
-    val frames by produceState<Pair<Bitmap, Pair<Bitmap, android.graphics.Rect>>?>(null, current.uri, tick, active, state.playing) {
+    val frames by produceState<FilmFrames?>(null, current.uri, tick, active, state.playing) {
         if (!active || state.playing) return@produceState
         val uri = current.uri ?: return@produceState
-        val f = Frames.gradeFrame(ctx, uri, current.srcAt(state.playhead), exact = false) ?: return@produceState
+        val sec = current.srcAt(state.playhead)
+        val f = Frames.gradeFrame(ctx, uri, sec, exact = false) ?: return@produceState
         value = withContext(Dispatchers.Default) {
             val b = f.asAndroidBitmap()
             val small = Bitmap.createScaledBitmap(b, 192, (192f * b.height / b.width).roundToInt().coerceAtLeast(1), true)
@@ -1071,15 +1200,20 @@ internal fun rememberFilmPreviews(state: EditorState, gs: GradeState, current: C
                 }
                 if (sum > best) { best = sum; bx = x; by = y }
             }
-            small to (big to android.graphics.Rect(bx, by, bx + cw, by + ch))
+            FilmFrames(uri, tick, sec, small, big, android.graphics.Rect(bx, by, bx + cw, by + ch))
         }
     }
     val base = gs.of(current.id).let { g -> g.copy(nodes = g.nodes.map { if (it.id == nodeId) it.copy(film = null) else it }) }
     val filmRef = se.gendut.klipp.engine.CompositionBuilder.filmRefOf(current.uri)
-    return remember(frames, base, nodeId, filmRef) {
-        val (small, bigRect) = frames ?: return@remember null to null
-        val (big, rect) = bigRect
-        val sec = current.srcAt(state.playhead)
+    // the frame of this clip and place only: the one before stays in the state until the new one is read, and made into
+    // previews with this clip's grade – and kept under this place's key – another clip chosen showed the clip before in
+    // every card, for as long as the playhead stood (the vivo, 2026-12-13). Until this place's frame is there the
+    // previews before stay as they are (the cards keep their pictures; nothing is made of a frame and a grade that
+    // don't belong together)
+    val own = frames?.takeIf { it.uri == current.uri && it.tick == tick }
+    val kept = remember { arrayOfNulls<Pair<FilmPreview?, FilmPreview?>>(1) }
+    val made = remember(own, base, nodeId, filmRef) {
+        val (small, big, rect, sec) = own ?: return@remember null
         val where = "${current.uri}|$tick|$filmRef"
         val gate = kotlinx.coroutines.sync.Semaphore(2)
         fun make(frame: Bitmap, crop: android.graphics.Rect?): FilmPreview = { film ->
@@ -1101,14 +1235,16 @@ internal fun rememberFilmPreviews(state: EditorState, gs: GradeState, current: C
         }
         make(small, null) to make(big, rect)
     }
+    if (made != null) kept[0] = made
+    return made ?: kept[0] ?: (null to null)
 }
 
-/** The tools drawn for this page lie flush with the rail; the shared editors keep their own margins. */
-@Composable
-private fun Flush(content: @Composable ColumnScope.() -> Unit) {
-    CompositionLocalProvider(LocalSliderInset provides 0.dp) {
-        Column(Modifier.padding(start = 8.dp, end = 12.dp), content = content)
-    }
+/** The film cards' frame: the clip's picture at a place ([tick], [sec] in the source), small, and bigger with its brightest part. */
+internal class FilmFrames(val uri: Any?, val tick: Int, val sec: Double, val small: Bitmap, val big: Bitmap, val rect: android.graphics.Rect) {
+    operator fun component1() = small
+    operator fun component2() = big
+    operator fun component3() = rect
+    operator fun component4() = sec
 }
 
 /**
@@ -1187,6 +1323,7 @@ private fun ColorMore(
     val haptics = rememberHaptics()
     val scope = rememberCoroutineScope()
     val ctx = LocalContext.current
+    val galleryMessages = LocalToaster.current
     val names = listOf(stringResource(R.string.colorpage_gallery), stringResource(R.string.colorpage_clip_grade), stringResource(R.string.colorpage_tab_timeline))
     val tags = listOf("lower:gallery", "lower:grade", "colorTab:timeline")
     // (pulled down it closes, as Done)
@@ -1198,10 +1335,16 @@ private fun ColorMore(
                 0 -> if (current == null) NoClip() else {
                     StillsRow(gs, onGrab = {
                         val clip = current
+                        val grade = gs.of(clip.id)
+                        val position = state.playhead
                         scope.launch {
-                            val img = grabStill(ctx, clip, state.playhead, gs.of(clip.id), look) ?: return@launch
-                            haptics.confirm()
-                            runCatching { StillStore.add(img, clip.name, gs.of(clip.id)) }
+                            try {
+                                StillStore.init(ctx)
+                                val img = checkNotNull(grabStill(ctx, clip, position, grade, look))
+                                StillStore.add(img, clip.name, grade)
+                                haptics.confirm()
+                            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                            catch (_: Exception) { galleryMessages?.show(Str.t(R.string.gallery_save_failed)) }
                         }
                     }, onMenu = onStillMenu)
                     Text(stringResource(R.string.colorpage_gallery_hint), color = K.Outline, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
@@ -1316,7 +1459,7 @@ fun ColorViewerTools(
                 val src = remember { MutableInteractionSource() }
                 Box(
                     Modifier.align(Alignment.BottomEnd).padding(end = 4.dp, bottom = 4.dp).pressPop(src, 0.88f).size(44.dp)
-                        .clickable(interactionSource = src, indication = null, role = Role.Button, onClick = onFullscreen).testTag("colorFullscreen"),
+                        .combinedClickable(interactionSource = src, indication = null, role = Role.Button, onLongClick = longHelp(stringResource(R.string.design_color_fullscreen), HelpTexts.of("colorFullscreen")), onClick = onFullscreen).testTag("colorFullscreen"),
                     contentAlignment = Alignment.Center,
                 ) {
                     Box(Modifier.size(32.dp).clip(CircleShape).background(Color(0x990F1012)), contentAlignment = Alignment.Center) {
@@ -1336,8 +1479,7 @@ private fun ViewerChip(label: String, icon: ImageVector, on: Boolean, tag: Strin
     val bg by animateColorAsState(if (on) K.Primary else Color(0xB20F1012), label = "vc")
     val fg = if (on) K.OnPrimary else Color.White
     Box(
-        Modifier.pressPop(src, 0.9f).height(44.dp).combinedClickable(interactionSource = src, indication = null, role = Role.Button,
-            onLongClick = onLongHelp17u(label, Help17uText.of(tag)), onClick = onClick).testTag(tag),
+        Modifier.pressPop(src, 0.9f).height(44.dp).combinedClickable(interactionSource = src, indication = null, role = Role.Button, onLongClick = longHelp(label, HelpTexts.of(tag)), onClick = onClick).testTag(tag),
         contentAlignment = Alignment.Center,
     ) {
         Row(
@@ -1369,10 +1511,9 @@ private class WheelRange(val key: String, val label: String, val wheel: Wheel, v
 @Composable
 private fun WheelsPanel(
     n: GradeNode, onLive: (GradeNode) -> Unit, onCommit: (GradeNode) -> Unit,
-    wbOn: Boolean, onWb: () -> Unit, canPaste: Boolean, onCopyPaste: () -> Unit,
+    log: Boolean, setLog: (Boolean) -> Unit, canPaste: Boolean, onCopyPaste: () -> Unit,
 ) {
     val haptics = rememberHaptics()
-    var log by rememberSaveable { mutableStateOf(false) }
     var at by rememberSaveable { mutableStateOf(1) }
     val shadow = stringResource(R.string.colorpage_wheel_shadow)
     val mid = stringResource(R.string.colorpage_wheel_midtone)
@@ -1390,117 +1531,74 @@ private fun WheelsPanel(
         WheelRange("Offset", "Offset", n.offset) { n.copy(offset = it) },
     )
     val cur = ranges[at.coerceIn(0, ranges.lastIndex)]
+    val primariesUsed = !(n.lift.isNeutral && n.gamma.isNeutral && n.gain.isNeutral)
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Row(Modifier.fillMaxWidth().height(44.dp), verticalAlignment = Alignment.CenterVertically) {
-            WheelMode(stringResource(R.string.colorpage_wheels_primaries), !log, first = true, tag = "wheels:0") { haptics.tick(); log = false }
-            Spacer(Modifier.width(3.dp))
-            WheelMode(stringResource(R.string.colorpage_wheels_log), log, first = false, tag = "wheels:1") { haptics.tick(); log = true }
-            Spacer(Modifier.weight(1f))
-            val src = remember { MutableInteractionSource() }
-            Box(
-                Modifier.pressPop(src, 0.88f).size(44.dp).clip(RoundedCornerShape(14.dp))
-                    .combinedClickable(interactionSource = src, indication = null, role = Role.Button,
-                        onLongClick = onLongHelp17u(stringResource(R.string.design_color_reset_wheels), Help17uText.of("wheels:reset"))) {
-                        // all of this mode's wheels in one step
-                        val reset = if (!log) n.copy(lift = Wheel(), gamma = Wheel(), gain = Wheel(), offset = Wheel())
-                        else n.copy(logShadow = Wheel(), logMid = Wheel(), logHi = Wheel(), offset = Wheel(), logLow = 0.333f, logHigh = 0.55f)
-                        if (reset != n) { haptics.heavy(); onCommit(reset) }
-                    }.testTag("wheels:reset"),
-                contentAlignment = Alignment.Center,
-            ) { Icon(Ic.Reset, stringResource(R.string.design_color_reset_wheels), tint = K.OnSurface, modifier = Modifier.size(20.dp)) }
+        ToolHeader(
+            listOf(stringResource(R.string.colorpage_wheels_primaries), stringResource(R.string.colorpage_wheels_log)), if (log) 1 else 0,
+            { setLog(it == 1) }, tag = { "wheels:$it" }, marked = { if (it == 0) primariesUsed else n.hasLog },
+        ) {
+            // a grade copied from another clip is offered once here: paste, then it copies again
+            HeaderIcon(if (canPaste) Ic.Paste else Ic.Copy, stringResource(if (canPaste) R.string.design_color_paste_grade else R.string.design_color_copy_grade), "wheels:copy", onClick = onCopyPaste)
+            HeaderIcon(Ic.Reset, stringResource(R.string.design_color_reset_wheels), "wheels:reset") {
+                // all of this mode's wheels in one step
+                val reset = if (!log) n.copy(lift = Wheel(), gamma = Wheel(), gain = Wheel(), offset = Wheel())
+                else n.copy(logShadow = Wheel(), logMid = Wheel(), logHi = Wheel(), offset = Wheel(), logLow = 0.333f, logHigh = 0.55f)
+                if (reset != n) { haptics.heavy(); onCommit(reset) }
+            }
         }
-        BoxWithConstraints(Modifier.fillMaxWidth().height(176.dp)) {
-            // on a narrow phone the wheel gives way, so the ranges' names fit beside it
-            val wheel = (maxWidth - 114.dp).coerceIn(140.dp, 176.dp)
-            Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                key(cur.key) {
-                    ColorWheel(cur.key, cur.wheel, Modifier.size(wheel), { onLive(cur.with(it)) }) { onCommit(cur.with(it)) }
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            // the wheel as large as the panel lets it be: the width beside the ranges, and the height under the header
+            // (the log wheels' two limits scroll in under it)
+            val view = LocalToolViewport.current
+            val tall = if (view != androidx.compose.ui.unit.Dp.Unspecified) view - 62.dp else 240.dp
+            val wheel = minOf(maxWidth - 92.dp, tall).coerceIn(140.dp, 240.dp)
+            Row(Modifier.fillMaxWidth().height(wheel), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                    key(cur.key) {
+                        ColorWheel(cur.key, cur.wheel, Modifier.size(wheel), { onLive(cur.with(it)) }) { onCommit(cur.with(it)) }
+                    }
                 }
-                Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Column(Modifier.width(84.dp).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     for ((i, r) in ranges.withIndex()) {
-                        RangeButton(r.label, r.wheel, r === cur, Modifier.weight(1f).testTag("range:${r.key}"), Help17uText.of("range:${r.key}")) { haptics.tick(); at = i }
+                        RangeButton(r.label, r.wheel, r === cur, Modifier.weight(1f).testTag("range:${r.key}"), "range:${r.key}") { haptics.tick(); at = i }
                     }
                 }
             }
         }
-        PropSlider(stringResource(R.string.design_color_luma, cur.label.lowercase()), cur.wheel.master, -1f, 1f, 0f, { "%+.2f".format(it) }, "master", lane = false,
-            onLive = { onLive(cur.with(cur.wheel.copy(master = it))) }) { onCommit(cur.with(cur.wheel.copy(master = it))) }
         if (log) {
             PropSlider(stringResource(R.string.colorpage_log_low), n.logLow * 100f, 5f, n.logHigh * 100f - 5f, 33.3f, { "%.0f".format(it) }, "logLow", lane = false,
                 onLive = { onLive(n.copy(logLow = it / 100f)) }) { onCommit(n.copy(logLow = it / 100f)) }
             PropSlider(stringResource(R.string.colorpage_log_high), n.logHigh * 100f, n.logLow * 100f + 5f, 95f, 55f, { "%.0f".format(it) }, "logHigh", lane = false,
                 onLive = { onLive(n.copy(logHigh = it / 100f)) }) { onCommit(n.copy(logHigh = it / 100f)) }
         }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            FlatButton(if (wbOn) stringResource(R.string.design_color_cancel_pick) else stringResource(R.string.colorpage_group_balance), Ic.Dropper, wbOn, Modifier.weight(1f).testTag("wheels:wb"), onWb, Help17uText.of("wheels:wb"))
-            FlatButton(stringResource(if (canPaste) R.string.design_color_paste_grade else R.string.design_color_copy_grade), if (canPaste) Ic.Paste else Ic.Copy, false, Modifier.weight(1f).testTag("wheels:copy"), onCopyPaste, Help17uText.of("wheels:copy"))
+        // the range's luminance: the main control, in the dock beside undo and redo
+        ToolFooter {
+            key(cur.key) {
+                PropSlider(stringResource(R.string.design_color_luma, cur.label.lowercase()), cur.wheel.master, -1f, 1f, 0f, { "%+.2f".format(it) }, "master", lane = false,
+                    onLive = { onLive(cur.with(cur.wheel.copy(master = it))) }) { onCommit(cur.with(cur.wheel.copy(master = it))) }
+            }
         }
     }
 }
 
-/** Primaries or Log: the chosen one a light pill, the other gray with its small corners toward it. */
+/** A range beside the wheel: its name; the chosen one in the accent; a dot when its wheel is off neutral. */
 @Composable
-@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
-private fun WheelMode(label: String, on: Boolean, first: Boolean, tag: String, onClick: () -> Unit) {
-    val bg by animateColorAsState(if (on) K.OnSurface else K.SurfaceHigh, label = "wm")
-    val inner by animateDpAsState(if (on) 22.dp else 8.dp, spring(0.55f, 700f), label = "wmr")
-    val shape = if (first) RoundedCornerShape(22.dp, inner, inner, 22.dp) else RoundedCornerShape(inner, 22.dp, 22.dp, inner)
-    Box(
-        Modifier.height(44.dp).clip(shape).background(bg)
-            .combinedClickable(role = Role.Tab, onLongClick = onLongHelp17u(label, Help17uText.of(tag)), onClick = onClick).semantics { selected = on }
-            .padding(horizontal = if (on) 18.dp else 16.dp).testTag(tag),
-        contentAlignment = Alignment.Center,
-    ) { Text(label, color = if (on) K.Bg else K.OnSurface, fontSize = 13.sp, fontWeight = if (on) FontWeight.Bold else FontWeight.SemiBold, maxLines = 1) }
-}
-
-/** A range beside the wheel: its wheel small (the dot is where its puck is) and its name. */
-@Composable
-@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
-private fun RangeButton(label: String, w: Wheel, on: Boolean, modifier: Modifier, help: String? = null, onClick: () -> Unit) {
+private fun RangeButton(label: String, w: Wheel, on: Boolean, modifier: Modifier, tag: String, onClick: () -> Unit) {
     val src = remember { MutableInteractionSource() }
-    val r by animateDpAsState(if (on) 28.dp else 12.dp, spring(0.55f, 600f), label = "rr")
     val bg by animateColorAsState(if (on) K.Primary else K.SurfaceHigh, label = "rb")
     val fg = if (on) K.OnPrimary else K.OnSurface
-    // (on the accent the ring is in the accent's ink – the accent itself would not show)
-    val ring = if (on) K.OnPrimary else K.Outline
-    Row(
-        modifier.fillMaxWidth().pressPop(src, 0.94f).clip(RoundedCornerShape(r)).background(bg)
-            .combinedClickable(interactionSource = src, indication = null, role = Role.Tab, onLongClick = onLongHelp17u(label, help), onClick = onClick).semantics { selected = on }
-            .padding(horizontal = if (on) 8.dp else 6.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp),
+    Box(
+        modifier.fillMaxWidth().pressPop(src, 0.94f).clip(RoundedCornerShape(16.dp)).background(bg)
+            .combinedClickable(interactionSource = src, indication = null, role = Role.Tab, onLongClick = longHelp(label, HelpTexts.of(tag)), onClick = onClick).semantics { selected = on },
+        contentAlignment = Alignment.Center,
     ) {
-        Canvas(Modifier.size(30.dp)) {
-            drawCircle(ring, size.minDimension / 2f - 1.5.dp.toPx(), style = Stroke(3.dp.toPx()))
-            val t = 9.dp.toPx()
-            drawCircle(fg, 3.dp.toPx(), Offset(center.x + w.x * t, center.y - w.y * t))
-        }
         // a long name shrinks to the button's width instead of being cut
         BasicText(
             label, color = { fg }, maxLines = 1,
-            style = TextStyle(fontSize = 11.sp, fontWeight = if (on) FontWeight.Bold else FontWeight.SemiBold, fontFamily = Type.Plain),
-            autoSize = TextAutoSize.StepBased(8.sp, 11.sp, 0.5.sp), modifier = Modifier.weight(1f),
+            style = TextStyle(fontSize = 14.sp, fontWeight = if (on) FontWeight.Bold else FontWeight.SemiBold, fontFamily = Type.Plain, textAlign = androidx.compose.ui.text.style.TextAlign.Center),
+            autoSize = TextAutoSize.StepBased(9.sp, 14.sp, 0.5.sp), modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp),
         )
-    }
-}
-
-/** A wide, flat button under a tool: an icon and a name; in the accent's container color while [on]. */
-@Composable
-@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
-private fun FlatButton(label: String, icon: ImageVector, on: Boolean, modifier: Modifier, onClick: () -> Unit, help: String? = null) {
-    val src = remember { MutableInteractionSource() }
-    val bg by animateColorAsState(if (on) K.Primary else K.SurfaceHigh, label = "fb")
-    val fg = if (on) K.OnPrimary else K.OnSurface
-    Row(
-        modifier.pressPop(src, 0.94f).height(44.dp).clip(RoundedCornerShape(14.dp)).background(bg)
-            .combinedClickable(interactionSource = src, indication = null, role = Role.Button, onLongClick = onLongHelp17u(label, help), onClick = onClick).padding(horizontal = 8.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
-    ) {
-        Icon(icon, null, tint = fg, modifier = Modifier.size(18.dp))
-        BasicText(
-            label, color = { fg }, maxLines = 1,
-            style = TextStyle(fontSize = 13.sp, fontWeight = FontWeight.SemiBold, fontFamily = Type.Plain),
-            autoSize = TextAutoSize.StepBased(9.sp, 14.sp, 0.5.sp), modifier = Modifier.weight(1f, fill = false),
-        )
+        if (!w.isNeutral) Box(Modifier.align(Alignment.TopEnd).padding(7.dp).size(6.dp).clip(CircleShape).background(if (on) K.OnPrimary else K.Primary))
     }
 }
 
@@ -1611,31 +1709,27 @@ private suspend fun AwaitPointerEventScope.claimHorizontal(down: PointerInputCha
     }
 }
 
-/** The curves: the custom Y/R/G/B curves or one of the six HSL curves (a row of choices on top). */
+/** The curves: the custom Y/R/G/B curves or one of the six HSL curves (the header's parts), reset for the open one. */
 @Composable
-fun CurvesEditor(n: GradeNode, onLive: (GradeNode) -> Unit, onCommit: (GradeNode) -> Unit, picking: Boolean = false, onPick: ((PickedRgb?) -> Unit)? = null) {
+fun CurvesEditor(
+    n: GradeNode, onLive: (GradeNode) -> Unit, onCommit: (GradeNode) -> Unit, picking: Boolean = false,
+    /** −1 the custom curves, else the HSL curve's index ([HslKind]). */
+    mode: Int = -1, setMode: (Int) -> Unit = {},
+    onPick: ((PickedRgb?) -> Unit)? = null,
+) {
     val haptics = rememberHaptics()
-    var mode by remember { mutableStateOf(-1) }
-    val labels = listOf(R.string.colorpage_curves_custom) + HslKind.entries.map { hslLabel(it) }
+    var ch by remember { mutableStateOf(0) }
+    val labels = (listOf(R.string.colorpage_curves_custom) + HslKind.entries.map { hslLabel(it) }).map { stringResource(it) }
+    fun used(k: Int) = if (k < 0) n.hasCurves else !n.hsl[HslKind.entries[k]].isNeutral
     Column {
-        Row(Modifier.fillMaxWidth().sideScroll().padding(horizontal = 14.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            for ((i, l) in labels.withIndex()) {
-                val k = i - 1
-                val on = mode == k
-                val used = if (k < 0) n.hasCurves else !n.hsl[HslKind.entries[k]].isNeutral
-                Box(
-                    Modifier.height(44.dp).clip(RoundedCornerShape(if (on) 22.dp else 12.dp)).background(if (on) K.Primary else K.SurfaceHigh)
-                        .clickable(role = Role.Tab) { if (!on) haptics.tick(); mode = k }.semantics { selected = on }
-                        .padding(horizontal = 14.dp).testTag("curveMode:$k"),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(stringResource(l) + if (used && !on) " •" else "", color = if (on) K.OnPrimary else K.OnSurface, fontSize = 13.sp,
-                        fontWeight = if (on) FontWeight.Bold else FontWeight.Medium, maxLines = 1)
-                }
+        ToolHeader(labels, mode + 1, { setMode(it - 1) }, tag = { "curveMode:${it - 1}" }, marked = { used(it - 1) }) {
+            HeaderIcon(Ic.Reset, stringResource(R.string.colorpage_reset_part, labels[mode + 1]), "curves:reset") {
+                haptics.confirm()
+                if (mode < 0) onCommit(when (ch) { 1 -> n.copy(curveR = Curve()); 2 -> n.copy(curveG = Curve()); 3 -> n.copy(curveB = Curve()); else -> n.copy(curveY = Curve()) })
+                else onCommit(n.copy(hsl = n.hsl.with(HslKind.entries[mode], HslCurve())))
             }
         }
-        Spacer(Modifier.height(8.dp))
-        if (mode < 0) CustomCurves(n, onLive, onCommit) else HslCurveEditor(n, HslKind.entries[mode], onLive, onCommit, picking, onPick)
+        if (mode < 0) CustomCurves(n, onLive, onCommit, ch) { ch = it } else HslCurveEditor(n, HslKind.entries[mode], onLive, onCommit, picking, onPick)
     }
 }
 
@@ -1711,7 +1805,8 @@ fun HslCurveEditor(
     androidx.compose.runtime.DisposableEffect(kind) { onDispose { alive[0] = false; if (pickingNow) pickFn?.invoke(null) } }
     // the last tap on a point (time, index): a second tap on the same point soon after deletes it
     val lastTap = remember(kind) { LongArray(2) { -1L } }
-    Column(Modifier.padding(horizontal = 14.dp)) {
+    val view = LocalToolViewport.current
+    Column {
         run {
             // the value under the finger (or the last point touched), in the panel's terms
             val sel = active?.let { pts.getOrNull(it) }
@@ -1724,23 +1819,26 @@ fun HslCurveEditor(
                 }
                 stringResource(R.string.colorpage_hsl_input, input) + " · " + out
             } ?: ""
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                if (onPick != null) {
-                    // (while it waits for a tap its long text takes the room Reset leaves)
-                    PillButton(stringResource(if (picking) R.string.colortools_tap_image else R.string.colorpage_hsl_pick), {
-                        haptics.tick()
-                        onPick(if (picking) null else { rgb -> if (alive[0]) addPicked(HslCurves.axis(kind, rgb)) })
-                    }, Modifier.weight(1f, fill = false).testTag("hslPick"), icon = Ic.Dropper, filled = false, on = picking)
-                } else Spacer(Modifier.width(1.dp))
-                PillButton(stringResource(R.string.colorpage_reset), { haptics.confirm(); pts = defaults(); active = null; commit(node.copy(hsl = node.hsl.with(kind, HslCurve()))) },
-                    Modifier.padding(start = 6.dp), icon = Ic.Reset, filled = false)
+            // the dropper (a color in the picture → a point on the curve there) is the main control, in the dock
+            if (onPick != null) ToolFooter {
+                FooterButton(stringResource(if (picking) R.string.colortools_tap_image else R.string.colorpage_hsl_pick), Ic.Dropper, "hslPick", on = picking) {
+                    onPick(if (picking) null else { rgb -> if (alive[0]) addPicked(HslCurves.axis(kind, rgb)) })
+                }
             }
-            // a line of its own (beside the buttons it broke into four on a phone), there also when empty: nothing moves
+            // a line of its own, there also when empty: nothing moves
             Text(readout, color = K.OnSurfaceVar, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.fillMaxWidth().padding(top = 6.dp).testTag("hslReadout"))
+                modifier = Modifier.fillMaxWidth().padding(top = 2.dp).testTag("hslReadout"))
         }
         Canvas(
-            Modifier.fillMaxWidth().aspectRatio(1.6f).padding(vertical = 8.dp).clip(RoundedCornerShape(12.dp)).background(Color(0xFF15171C)).testTag("hslCurve")
+            Modifier.fillMaxWidth().layout { m, c ->
+                // 1.6 wide to 1 high, but no higher than the room under the header and the readout: on a low panel (a small
+                // phone) the field went on under the dock, and a finger moved down in it scrolled the tool instead
+                val w = c.maxWidth
+                val room = if (view != androidx.compose.ui.unit.Dp.Unspecified) (view - 78.dp).roundToPx() else Int.MAX_VALUE
+                val h = (w / 1.6f).roundToInt().coerceAtMost(room).coerceAtLeast(112.dp.roundToPx())
+                val p = m.measure(androidx.compose.ui.unit.Constraints.fixed(w, h))
+                layout(w, h) { p.place(0, 0) }
+            }.padding(vertical = 8.dp).clip(RoundedCornerShape(12.dp)).background(Color(0xFF15171C)).testTag("hslCurve")
                 .pointerInput(kind) {
                     awaitEachGesture {
                         val down = awaitFirstDown()
@@ -1868,9 +1966,10 @@ fun HslCurveEditor(
 
 /** Curves: Y affects all channels, R/G/B each separately. Tap = new point, drag = move, drag out of the box = delete. */
 @Composable
-private fun CustomCurves(n: GradeNode, onLive: (GradeNode) -> Unit, onCommit: (GradeNode) -> Unit) {
+private fun CustomCurves(n: GradeNode, onLive: (GradeNode) -> Unit, onCommit: (GradeNode) -> Unit, ch: Int, setCh: (Int) -> Unit) {
     val haptics = rememberHaptics()
-    var ch by remember { mutableStateOf(0) }
+    // the point last touched (its place in the list): its values are read out in the dock
+    var active by remember(ch) { mutableStateOf<Int?>(null) }
     val curveOf: (GradeNode, Int) -> Curve = { node, i -> when (i) { 1 -> node.curveR; 2 -> node.curveG; 3 -> node.curveB; else -> node.curveY } }
     fun with(node: GradeNode, i: Int, c: Curve) = when (i) { 1 -> node.copy(curveR = c); 2 -> node.copy(curveG = c); 3 -> node.copy(curveB = c); else -> node.copy(curveY = c) }
     // a single state the gesture (never restarted) reads and writes; follows the node/channel when not dragging
@@ -1886,14 +1985,18 @@ private fun CustomCurves(n: GradeNode, onLive: (GradeNode) -> Unit, onCommit: (G
     // the last tap on a point (time, index): a second tap on the same point soon after deletes it
     // (per channel: a tap on Y and then on the same point in R must not count as a double tap)
     val lastTap = remember(ch) { LongArray(2) { -1L } }
-    Column(Modifier.padding(horizontal = 14.dp)) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            // (the channels give way to Reset on a narrow phone)
-            ConnectedToggleGroup(listOf("Y", "R", "G", "B"), ch, { i -> ch = i; pts = curveOf(node, i).points }, Modifier.weight(1f, fill = false).widthIn(max = 200.dp), tag = { "curveCh:$it" })
-            PillButton(stringResource(R.string.colorpage_reset), { haptics.confirm(); pts = Curve.IDENTITY; commit(with(node, channel, Curve())) }, Modifier.padding(start = 6.dp), icon = Ic.Reset, filled = false)
-        }
+    // the curve with its channels beside it (Y for all three, then R, G and B on their own)
+    val ground = K.Surface
+    val mark = K.Primary
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(top = 4.dp)) {
+    // the curve as large as the panel lets it be (its width beside the channels, the height under the header)
+    val view = LocalToolViewport.current
+    val tall = if (view != androidx.compose.ui.unit.Dp.Unspecified) view - 60.dp else 320.dp
+    val side = minOf(maxWidth - 64.dp, tall).coerceAtLeast(140.dp)
+    Row(Modifier.fillMaxWidth().height(side), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
         Canvas(
-            Modifier.fillMaxWidth().aspectRatio(1f).padding(vertical = 8.dp).clip(RoundedCornerShape(12.dp)).background(Color(0xFF15171C)).testTag("curve")
+            Modifier.size(side).clip(RoundedCornerShape(12.dp)).background(K.SurfaceHigh.copy(alpha = 0.55f)).testTag("curve")
                 .pointerInput(Unit) {
                     awaitEachGesture {
                         val down = awaitFirstDown()
@@ -1927,6 +2030,7 @@ private fun CustomCurves(n: GradeNode, onLive: (GradeNode) -> Unit, onCommit: (G
                         val end = idx == 0 || idx == list.lastIndex
                         var removed = false
                         pts = list.toList()
+                        active = idx
                         if (tap) { commit(with(node, channel, Curve(pts))); return@awaitEachGesture }
                         dragging = true
                         live(with(node, channel, Curve(pts)))
@@ -1945,7 +2049,7 @@ private fun CustomCurves(n: GradeNode, onLive: (GradeNode) -> Unit, onCommit: (G
                                 if (!removed) { haptics.heavy(); removed = true }
                                 if (idx in list.indices) list.removeAt(idx)
                                 pts = list.toList(); live(with(node, channel, Curve(pts)))
-                                idx = -1
+                                idx = -1; active = null
                                 c.consume(); continue
                             }
                             if (idx < 0) continue
@@ -1964,6 +2068,7 @@ private fun CustomCurves(n: GradeNode, onLive: (GradeNode) -> Unit, onCommit: (G
                                 lastTap[0] = -1L; lastTap[1] = -1L
                                 haptics.heavy()
                                 pts = pts.filterIndexed { i, _ -> i != hit }
+                                active = null
                                 commit(with(node, channel, Curve(pts)))
                                 return@awaitEachGesture
                             }
@@ -1986,8 +2091,55 @@ private fun CustomCurves(n: GradeNode, onLive: (GradeNode) -> Unit, onCommit: (G
                 if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
             }
             drawPath(path, colors[ch], style = Stroke(2.5f * density))
-            for (p in pts) drawCircle(colors[ch], 6f * density, Offset(p.first * size.width, (1 - p.second) * size.height))
+            for ((i, p) in pts.withIndex()) {
+                val c = Offset(p.first * size.width, (1 - p.second) * size.height)
+                if (i == active) {
+                    // the point whose values are read out: filled in the accent, a ring around it
+                    drawCircle(mark, 7f * density, c)
+                    drawCircle(mark.copy(alpha = 0.45f), 12f * density, c, style = Stroke(2f * density))
+                } else {
+                    drawCircle(ground, 6f * density, c)
+                    drawCircle(colors[ch], 6f * density, c, style = Stroke(2.5f * density))
+                }
+            }
         }
+        }
+        Column(Modifier.width(56.dp).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            for ((i, name) in listOf("Y", "R", "G", "B").withIndex()) {
+                CurveChannel(name, colors[i], i == ch, used = !curveOf(n, i).isIdentity, Modifier.weight(1f).testTag("curveCh:$i")) {
+                    if (i != ch) haptics.tick()
+                    setCh(i); pts = curveOf(node, i).points
+                }
+            }
+        }
+    }
+    }
+    ToolFooter {
+        val p = active?.let { pts.getOrNull(it) }
+        FooterText(
+            if (p != null) stringResource(R.string.colorpage_curve_point, (active ?: 0) + 1, listOf("Y", "R", "G", "B")[ch])
+            else stringResource(R.string.colorpage_curve_add_hint),
+            p?.let { stringResource(R.string.colorpage_curve_point_value, "%.2f".format(it.first), "%.2f".format(it.second)) },
+            if (p != null) stringResource(R.string.colorpage_curve_point_hint) else null, "curveReadout",
+        )
+    }
+}
+
+/** A channel beside the curve: its color's dot and letter; the chosen one in the accent; a ring when its curve is changed. */
+@Composable
+private fun CurveChannel(name: String, color: Color, on: Boolean, used: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    val src = remember { MutableInteractionSource() }
+    val bg by animateColorAsState(if (on) K.Primary else K.SurfaceHigh, label = "cc")
+    val fg = if (on) K.OnPrimary else K.OnSurface
+    Row(
+        modifier.fillMaxWidth().pressPop(src, 0.92f).clip(RoundedCornerShape(16.dp)).background(bg)
+            .combinedClickable(interactionSource = src, indication = null, role = Role.Tab, onLongClick = longHelp(name, HelpTexts.of("curveCh")), onClick = onClick).semantics { selected = on },
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center,
+    ) {
+        Box(Modifier.size(8.dp).clip(CircleShape).background(if (on && name == "Y") fg else color)
+            .then(if (used && !on) Modifier.border(1.5.dp, K.OnSurface, CircleShape) else Modifier))
+        Spacer(Modifier.width(6.dp))
+        Text(name, color = fg, fontSize = 14.sp, fontWeight = if (on) FontWeight.Bold else FontWeight.SemiBold)
     }
 }
 

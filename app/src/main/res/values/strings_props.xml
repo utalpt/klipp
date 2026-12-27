@@ -126,7 +126,7 @@
     <string name="panels_voice_over">Voice-over</string>
     <string name="panels_record">● Record</string>
     <string name="panels_stop">■ Stop</string>
-    <string name="panels_recording_hint">Recording – the timeline plays muted so the speaker isn\'t picked up by the mic.</string>
+    <string name="panels_recording_hint">Recording · playback muted</string>
     <string name="panels_record_hint">Records from the playhead while the timeline plays, and puts the recording on the selected track.</string>
 
     <!-- MaskTrack.kt -->
@@ -192,4 +192,35 @@
     <string name="properties_channels_separate">Separate (each on both sides)</string>
     <string name="properties_channels_reset">As the file says</string>
     <string name="channel_layout_assumed">%1$s: the file doesn\'t say where its channels play – Klipp assumes %2$s. Change it under the clip\'s Properties → Volume.</string>
+    <string name="clipsheet_values">Values</string>
+    <string name="clipsheet_graph">Graph</string>
+    <string name="clipsheet_no_keys">No keyframes yet. Tap + to add one at the playhead.</string>
+    <string name="clipsheet_graph_back">Back to all the properties</string>
+    <string name="clipsheet_fit">Fit</string>
+    <string name="clipsheet_fill">The curve over the whole sheet</string>
+    <!-- the two values a graph row shows, each in its curve's color: left | right, top | bottom, width | height -->
+    <string name="clipsheet_part_left">L</string>
+    <string name="clipsheet_part_right">R</string>
+    <string name="clipsheet_part_top">T</string>
+    <string name="clipsheet_part_bottom">B</string>
+    <string name="clipsheet_part_width">W</string>
+    <string name="clipsheet_part_height">H</string>
+    <string name="clipsheet_ease">Ease: %1$s</string>
+    <string name="clipsheet_show_curve">Show the curve</string>
+    <string name="clipsheet_hide_curve">Hide the curve</string>
+    <string name="clipsheet_type_value">Type a value</string>
+    <string name="clipsheet_unchoose">Let go of the chosen keyframes</string>
+    <string name="clipsheet_all">All</string>
+    <string name="clipsheet_choose_all">Choose all keyframes</string>
+    <string name="clipsheet_type_keep">Different – empty keeps each</string>
+    <string name="clipsheet_type_time">Time</string>
+    <string name="clipsheet_type_time_hint">In the clip. + or − moves it from where it is (+10 = 10 frames later).</string>
+    <plurals name="clipsheet_n_chosen">
+        <item quantity="one">%d chosen</item>
+        <item quantity="other">%d chosen</item>
+    </plurals>
+    <plurals name="clipsheet_type_many">
+        <item quantity="one">The value for %d keyframe.</item>
+        <item quantity="other">One value for all %d keyframes.</item>
+    </plurals>
 </resources>

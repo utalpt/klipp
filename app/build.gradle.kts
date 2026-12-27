@@ -49,8 +49,8 @@ android {
         applicationId = "se.gendut.klipp"
         minSdk = 29
         targetSdk = 36
-        versionCode = 125
-        versionName = "0.23.0-alpha.16"
+        versionCode = 193
+        versionName = "0.23.0-alpha.17"
         ndk { abiFilters += "arm64-v8a" }
         // speech recognition is always built optimized (the debug build's -O0 would be tens of times slower)
         externalNativeBuild { cmake { arguments += listOf("-DCMAKE_BUILD_TYPE=Release", "-DANDROID_STL=c++_shared") } }
@@ -110,7 +110,7 @@ android {
         create("designTest") {
             initWith(getByName("release"))
             applicationIdSuffix = ".designtest"
-            versionNameSuffix = "-designtest.445"
+            versionNameSuffix = "-designtest.534"
             // the export's test points (the copy's latch, a refused foreground start, the time limit): this build only
             buildConfigField("boolean", "TEST_HOOKS", "true")
             manifestPlaceholders["appLabel"] = "Klipp test"
@@ -119,14 +119,14 @@ android {
             if (instrumentDesignTest) {
                 isMinifyEnabled = false
                 isShrinkResources = false
-                versionNameSuffix = "-designtest.445-instrumented"
+                versionNameSuffix = "-designtest.534-instrumented"
             }
         }
     }
     // Klipp Lab (fork utalpt/klipp, branch xiaomi-17u): its own app id and name, installed beside Klipp. The version is
     // Klipp's plus the fork's release number N: versionName <Klipp's>-17u.N, versionCode <Klipp's> * 100 + N (as in Rawr
     // 17U). Kept in this one block so Klipp's own lines merge unchanged.
-    val klipp17u = 2
+    val klipp17u = 1
     // Which app the build is (as Rawr 17U's): the release (a v*-17u.N tag) is Klipp Lab; the public debug build (each push
     // to xiaomi-17u, -Pklipp17uKind=debug) is Klipp Lab Debug; a private test build (-Pklipp17uKind=test) is Klipp Lab
     // Test - each with its own id, installed side by side, its projects its own
@@ -299,8 +299,10 @@ val checkNativeLibs = tasks.register<CheckNativeLibs>("checkNativeLibs") {
     names.set(listOf("libklipp_bridge.so", "libklipp_prores.so"))
     dir.set(layout.projectDirectory.dir("src/main/jniLibs/arm64-v8a"))
     val root = rootProject.layout.projectDirectory
-    bridgeSources.from(root.dir("rust/src"), root.dir("rust/models"), root.file("rust/Cargo.toml"), root.file("rust/Cargo.lock"))
-    proresSources.from(listOf("klipp_prores.c", "prores_core.h", "exports.map", "build.sh").map { root.file("tools/ffmpeg/$it") })
+    bridgeSources.from(root.dir("rust/src"), root.dir("rust/models"), root.file("rust/Cargo.toml"), root.file("rust/Cargo.lock"),
+        root.dir("third_party/filmcraft/project/src"), root.dir("third_party/filmcraft/edit/src"),
+        root.dir("third_party/filmcraft/engine/src"))
+    proresSources.from(listOf("klipp_prores.c", "prores_core.h", "ac3_core.h", "exports.map", "build.sh").map { root.file("tools/ffmpeg/$it") })
 }
 tasks.matching { it.name == "preReleaseBuild" }.configureEach { dependsOn(checkNativeLibs) }
 

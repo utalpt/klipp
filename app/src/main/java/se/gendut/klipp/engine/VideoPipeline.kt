@@ -1,5 +1,8 @@
 package se.gendut.klipp.engine
 
+import se.gendut.klipp.R
+import se.gendut.klipp.Str
+
 import android.content.Context
 import android.media.MediaCodecInfo
 import android.media.MediaExtractor
@@ -80,7 +83,14 @@ object VideoPipeline {
      */
     fun playerShortFor(w: Int, h: Int): Int = if (renderShortFor(w, h) == 0) 0 else previewShort
 
+    /** In the names of what is made from HDR video where its 10-bit samples are rescaled ([SdrYuvCheck]); otherwise empty. */
+    internal val sampleTag: String get() = if (KlippPrecision.wideTenBitYuv) "-y1020" else ""
+
+    internal val curveTag: String get() = androidx.media3.effect.KlippVideoColor.VERSION + sampleTag
+
     fun init(c: Context) {
+        // (what the lists don't tell: whether the encoder makes video of 10-bit pictures – asked anew once the answer is there)
+        if (tenBitInput) TenBitProbe.start(c) { synchronized(profileCache) { profileCache.clear() } }
         val p = prefs(c)
         highPrecision = p.getBoolean("video16f", true)
         displayTenBit = p.getBoolean("video10display", true)
@@ -110,11 +120,16 @@ object VideoPipeline {
     fun previewShortForSession(v: Int) { previewShort = v.takeIf { it in PREVIEW_SIZES } ?: 1080 }
 
     fun setPreviewShort(c: Context, v: Int) { previewShort = v.takeIf { it in PREVIEW_SIZES } ?: 1080; prefs(c).edit().putInt("videoPreviewShort", previewShort).apply() }
-    fun setHdrToneMap(c: Context, v: Int) { hdrToneMap = v.coerceIn(0, 1); prefs(c).edit().putInt("videoToneMap", hdrToneMap).apply() }
+    fun setHdrToneMap(c: Context, v: Int) {
+        val was = hdrToneMap
+        hdrToneMap = v.coerceIn(0, 1); prefs(c).edit().putInt("videoToneMap", hdrToneMap).apply()
+        // (the HDR proxies are tone mapped: made again the new way, see Proxies.sig)
+        if (hdrToneMap != was) Proxies.toneMappingChanged(c)
+    }
 
     /** The frame processor for an export/proxy: [tenBit] = encoder input RGBA_1010102. */
-    fun processorFactory(tenBit: Boolean, sdrYuv: Boolean? = null): DefaultVideoFrameProcessor.Factory =
-        DefaultVideoFrameProcessor.Factory.Builder().setGlObjectsProvider(TenBitGlObjectsProvider(tenBit, sdrYuv)).build()
+    fun processorFactory(tenBit: Boolean, sdrYuv: Boolean? = null, requireTenBit: Boolean = false): DefaultVideoFrameProcessor.Factory =
+        DefaultVideoFrameProcessor.Factory.Builder().setGlObjectsProvider(TenBitGlObjectsProvider(tenBit, sdrYuv, requireTenBit)).build()
 
     /** HDR → SDR per the setting (and the fallback if the first path didn't work on the phone). */
     fun toneMapMode(anyHdr: Boolean, firstFailed: Boolean): Int {
@@ -132,12 +147,28 @@ object VideoPipeline {
     private val depthCache = HashMap<String, Int>()
 
     /** Already probed bit depth (8 or 10), otherwise null. */
-    fun cachedBitDepth(uri: Uri): Int? = synchronized(depthCache) { depthCache[uri.toString()] }
+    fun cachedBitDepth(uri: Uri): Int? = synchronized(depthCache) { depthCache[depthKey(uri)] }
+
+    /** (kept per file content, [SourceIds.tag]: a file replaced under the same name is probed again) */
+    private fun depthKey(uri: Uri) = "$uri|${SourceIds.tag(uri)}"
 
     /** The file's bit depth (8 or 10) from the profile and color info. Not on the main thread. */
     fun bitDepth(context: Context, uri: Uri): Int {
-        cachedBitDepth(uri)?.let { return it }
-        val d = runCatching {
+        // (the key fixed before the file is read: a file replaced while it is probed gets a new generation, and what was
+        // read of the old one is kept under the old key – never as the new file's depth)
+        val key = depthKey(uri)
+        synchronized(depthCache) { depthCache[key] }?.let { return it }
+        val d = (depthReader ?: ::readDepth)(context, uri)
+        // (a file that couldn't be read: 8 for now, read again next time)
+        if (d != null) synchronized(depthCache) { depthCache[key] = d }
+        return d ?: 8
+    }
+
+    /** Tests: reads a file's bit depth in place of [readDepth] (null: the file couldn't be read). */
+    @androidx.annotation.VisibleForTesting internal var depthReader: ((Context, Uri) -> Int?)? = null
+
+    private fun readDepth(context: Context, uri: Uri): Int? =
+        runCatching {
             val ex = MediaExtractor()
             try {
                 ex.setSource(context, uri)
@@ -146,10 +177,7 @@ object VideoPipeline {
             } finally {
                 ex.release()
             }
-        }.getOrDefault(8)
-        synchronized(depthCache) { depthCache[uri.toString()] = d }
-        return d
-    }
+        }.getOrNull()
 
     /** The bit depth for a track format (8 or 10). */
     fun depthOf(f: MediaFormat): Int {
@@ -180,6 +208,7 @@ object VideoPipeline {
                     MimeTypes.VIDEO_AV1 -> MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10
                     else -> return@runCatching null
                 }
+                if (!tenBitInput || TenBitProbe.works == false) return@runCatching null
                 androidx.media3.transformer.EncoderUtil.getSupportedEncoders(mime).firstNotNullOfOrNull { info ->
                     val level = androidx.media3.transformer.EncoderUtil.findHighestSupportedEncodingLevel(info, mime, profile)
                     if (level != androidx.media3.transformer.EncoderUtil.LEVEL_UNSET) profile to level else null
@@ -188,6 +217,23 @@ object VideoPipeline {
         }
     }
     private val profileCache = HashMap<String, Pair<Int, Int>?>()
+
+    /**
+     * Whether the phone can make the buffers a 10-bit encoder is fed through (RGBA_1010102, drawn by the GPU, read by the
+     * encoder). Some list Main10 and can't: the Galaxy S21 Ultra's graphics memory refuses them, and every 10-bit export
+     * there failed on its first frame ("glError: out of memory") and was made in 8-bit after the dialog had said 10. One is
+     * made and let go – asking (isSupported) answers yes on that phone too.
+     */
+    val tenBitInput: Boolean by lazy {
+        try {
+            android.hardware.HardwareBuffer.create(1920, 1080, android.hardware.HardwareBuffer.RGBA_1010102, 1,
+                android.hardware.HardwareBuffer.USAGE_VIDEO_ENCODE or android.hardware.HardwareBuffer.USAGE_GPU_COLOR_OUTPUT).close()
+            true
+        } catch (e: IllegalArgumentException) {
+            se.gendut.klipp.CrashReport.note("no 10-bit encoder input on this phone – 8-bit")
+            false
+        } catch (e: Throwable) { true } // (can't tell: the export finds out)
+    }
 
     /** The codec for 10-bit SDR: HEVC if it supports Main10, otherwise AV1, otherwise none (null). */
     fun tenBitCodec(preferred: String): String? = when {
@@ -208,7 +254,7 @@ object VideoPipeline {
  * for SDR – otherwise like Media3's own. If the phone lacks such a config it falls back to 8-bit.
  */
 @OptIn(UnstableApi::class)
-class TenBitGlObjectsProvider(private val tenBit: Boolean, private val sdrYuv: Boolean? = null) : GlObjectsProvider, androidx.media3.effect.KlippYuv.Choice {
+class TenBitGlObjectsProvider(private val tenBit: Boolean, private val sdrYuv: Boolean? = null, private val requireTenBit: Boolean = false) : GlObjectsProvider, androidx.media3.effect.KlippYuv.Choice {
     override fun klippSdrYuv(): Boolean = sdrYuv ?: androidx.media3.effect.KlippPrecision.sdrYuv
 
     private val base = DefaultGlObjectsProvider()
@@ -235,6 +281,10 @@ class TenBitGlObjectsProvider(private val tenBit: Boolean, private val sdrYuv: B
                     return s
                 }
             }
+            // HLG code values travel over a nominally SDR surface. An 8-bit surface
+            // here would quantize them before the encoder wraps them in Main10.
+            if (isEncoderInputSurface && requireTenBit)
+                throw GlUtil.GlException(Str.t(R.string.playback_no_ten_surface))
         }
         if (!isEncoderInputSurface) lastDisplay = if (colorTransfer == C.COLOR_TRANSFER_SDR || colorTransfer == C.COLOR_TRANSFER_GAMMA_2_2) "RGBA_8888" else "HDR"
         return base.createEglSurface(eglDisplay, surface, colorTransfer, isEncoderInputSurface)

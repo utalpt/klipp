@@ -26,6 +26,11 @@ fun snapFrame(t: Float): Float = (Math.round(t * projectFps) / projectFps).toFlo
  */
 fun playheadSec(t: Float, fps: Double = projectFps): Double = Math.round(t * fps) / fps
 
+// All paused monitor paths must agree with the frame used by the editing engine.
+// During playback keep the continuous clock for audio and playback synchronization.
+internal fun EditorState.monitorTime(): Double =
+    if (playing) playhead.toDouble() else playheadSec(playhead)
+
 /**
  * A clip's colors in the timeline: quiet tonal blocks, told apart by hue – the accent is kept for what is selected.
  * [bg] is the block (behind a video clip's filmstrip), [fg] its name and waveform.
@@ -102,15 +107,25 @@ val SCENES = listOf(
     Triple(Color(0xFF1C2B33), Color(0xFF214452), Color(0xFF7DD5C6)),
 )
 
+/**
+ * The frame that has begun at [sec], at [rate] frames a second. The player gives its place in whole milliseconds, a hair
+ * before a frame that begins between two (frame 2350 at 30 fps: 78.333 s is 2349.99) – the timecode then said the frame
+ * before the one on screen. A frame counts as begun from a millisecond before it.
+ */
+internal fun frameBegun(sec: Double, rate: Double): Int = (sec.coerceAtLeast(0.0) * rate + minOf(0.001 * rate, 0.25)).toInt()
+
 fun formatTc(sec: Float): String {
     // frame number at the exact rate, split up using the nominal rate (timecode without drop frame)
-    val totalFrames = (sec.coerceAtLeast(0f) * projectFps + 1e-4).toInt()
+    val totalFrames = frameBegun(sec.toDouble(), projectFps.toDouble())
     val f = totalFrames % FPS
     val s = (totalFrames / FPS) % 60
     val m = (totalFrames / FPS / 60) % 60
     val h = totalFrames / FPS / 3600
     return "%02d:%02d:%02d:%02d".format(h, m, s, f)
 }
+
+internal fun sourceLengthTc(seconds: Double, fps: Double) =
+    formatTcAt(seconds, fps, nearest = true).removePrefix("00:")
 
 /**
  * Timecode at a clip's own frame rate [fps] (the source monitor: a 30 fps clip in a 25 fps project counts 30 frames a
@@ -121,7 +136,7 @@ fun formatTcAt(sec: Double, fps: Double, nearest: Boolean = false): String {
     val rate = if (fps > 1.0) fps else projectFps
     val n = kotlin.math.round(rate).toInt().coerceAtLeast(1)
     val s0 = sec.coerceAtLeast(0.0)
-    val totalFrames = if (nearest) Math.round(s0 * rate).toInt() else (s0 * rate + 1e-4).toInt()
+    val totalFrames = if (nearest) Math.round(s0 * rate).toInt() else frameBegun(s0, rate)
     return "%02d:%02d:%02d:%02d".format(totalFrames / n / 3600, (totalFrames / n / 60) % 60, (totalFrames / n) % 60, totalFrames % n)
 }
 
@@ -199,6 +214,11 @@ interface EditBackend {
      * carried out with the engine's edits.
      */
     fun magnetic(label: String, plan: (MagTimeline) -> MPlan?) {}
+    /**
+     * [magnetic] with the app's side state changed for it ([side]: before → after, already set): undone and redone with
+     * the edit's step, and taken back when the edit makes none (refused, failed, nothing to do).
+     */
+    fun magnetic(label: String, side: Pair<MagSide, MagSide>, plan: (MagTimeline) -> MPlan?) = magnetic(label, plan)
 }
 
 /** Track states (as in other editing programs' track headers): lock, sync lock, visible (video) / mute and solo (audio). */
@@ -336,6 +356,12 @@ data class UiKf(
 )
 
 /**
+ * One keyframe's change in an edit of several (PropsBackend.editKeyframes): keyframe [mt] (its media time) gets the
+ * value(s) [v] (null = kept) and goes to timeline time [t] (null = stays).
+ */
+data class KfEdit(val mt: Long, val v: List<Double>? = null, val t: Float? = null)
+
+/**
  * A transition drawn by the timeline. anchor: −1 = fade in (locked to the clip's start), +1 = fade out (locked to the
  * end), 0 = cross dissolve (centered on the edit point, [cut]).
  */
@@ -438,6 +464,17 @@ interface PropsBackend {
     fun setInfluence(id: Long, key: String, mt: Long, inInf: Double?, outInf: Double?, interp: String? = null) {}
     /** The keyframe's value (position: x, y). */
     fun setKeyframeValue(id: Long, key: String, mt: Long, v: List<Double>) {}
+    /**
+     * Several of property [key]'s keyframes changed at once – their values, their times or both – as one undo step
+     * (keyframes moved together keep their spacing; one moved onto a keyframe that stays is replaced, as by one move).
+     */
+    fun editKeyframes(id: Long, key: String, edits: List<KfEdit>) {
+        for (e in edits) { e.v?.let { setKeyframeValue(id, key, e.mt, it) }; e.t?.let { moveKeyframe(id, key, e.mt, it) } }
+    }
+    /** Several keyframes removed, as one undo step. */
+    fun deleteKeyframes(id: Long, key: String, mts: List<Long>) { for (m in mts) deleteKeyframe(id, key, m) }
+    /** Several keyframes' ease (see [setEase]), as one undo step. */
+    fun setEases(id: Long, key: String, mts: List<Long>, ease: String) { for (m in mts) setEase(id, key, m, ease) }
     /** The volume line in the timeline: a level keyframe at [at] with the value the line has there. */
     fun addLevelKey(id: Long, at: Float) {}
     /** A level keyframe dragged on the line: to timeline time [to] and [db]. One undo step. */
@@ -454,6 +491,13 @@ interface PropsBackend {
     /** A caption at [at]: with [text] (else the default words) on [track] (else the first visible caption track). */
     fun addCaption(at: Float, text: String? = null, track: Long? = null, seconds: Float? = null, onAdded: (Long) -> Unit = {}) {}
     fun splitCaption(id: Long, at: Float) {}
+    /** Caption [id] joined with [next], the one after it on its track: both texts, from the first's start to the last's end. One undo step. */
+    fun mergeCaptions(id: Long, next: Long) {}
+    /**
+     * Several captions' texts changed (search and replace), as one undo step and all or nothing: a caption whose text is
+     * no longer the edit's "before" stops it. Times and styles stay. [done]: whether they were changed, once they show.
+     */
+    fun replaceCaptionTexts(edits: List<CaptionTextEdit>, done: (Boolean) -> Unit) { done(false) }
     /** The track's style (applies to all lines on the track), e.g. "font" to "Serif", "size" to 60. */
     fun setCaptionStyle(track: Long, values: Map<String, Any>) {}
     fun captionStyle(track: Long): se.gendut.klipp.engine.CaptionStyle? = null
@@ -625,10 +669,23 @@ class EditorState(initial: List<Clip> = initialClips()) {
     var inspecting by mutableStateOf(false)
     /** Which of the clip's tool groups the properties panel shows: 0 = all, [GROUP_PICTURE]. */
     var inspectGroup by mutableStateOf(0)
+    /**
+     * Undo (true) or redo (false) as the floating bar does it (set by the app): the clip sheet's head has them where the
+     * bar steps aside for the sheet.
+     */
+    var undoRedo: ((Boolean) -> Unit)? = null
+    /**
+     * How far (0..1) the clip sheet has taken the place of the edit page's row of tools: in portrait together with the
+     * transport, which moves beside a tall picture (a portrait project, see App.kt) – the row goes as the picture grows,
+     * so the sheet stays put; sideways the sheet over the timeline goes up to the top.
+     */
+    var sideTransport by mutableFloatStateOf(0f)
     /** The row shown when nothing is selected: add media, sound, a title, captions or a voice-over (set by the app). */
     var onAddAction: ((AddAction) -> Unit)? by mutableStateOf(null)
     /** A tab a page should open at once (its tag, e.g. "audioTab:sounds"); the page clears it when it has. */
     var openTab by mutableStateOf<String?>(null)
+    /** The clip whose blend modes are on the screen (its layer is made ready for the first press, see BlendRoutes). */
+    var blendOpen by mutableStateOf<Long?>(null)
     /** The audio and text pages' current tab (the dock at the bottom shows and changes it). */
     var audioTab by mutableStateOf(0)
     /** The track whose effects the sound page's Effects tab shows (0 = A1, 1 = A2 …). */
@@ -647,8 +704,26 @@ class EditorState(initial: List<Clip> = initialClips()) {
     /** Live values for the selected clip while a slider/gesture is dragged (previewed in the image). */
     var live by mutableStateOf<ClipProps?>(null)
     var liveToken = 0
-    /** The playhead is moved by hand (scrubbing) – the program monitor shows stills meanwhile. */
+    /** The playhead is moved by hand (scrubbing) – the program monitor follows the drag. */
     var scrubbing by mutableStateOf(false)
+    /**
+     * After 700 ms of waiting for a scrub landing: the program monitor keeps the still – a sharp one, as at
+     * rest, not the small quick one of the scrub (it stayed small until the next scrub or play) – while the player is
+     * tried again. Off once the player's frame is up, the playhead moves or play is pressed.
+     */
+    var holdStill by mutableStateOf(false)
+    /** Settled scrub, including retries. The place also guards a draw before the movement collector runs. */
+    var landing by mutableStateOf<Double?>(null)
+    /** Registered even before the layer loop sees a move. An empty picking set alone proves nothing then. */
+    val layerAtTarget = HashMap<String, () -> Boolean>()
+    /**
+     * Paused upper layers (by name) whose frame for the playhead's slot is not on their surface yet (UpperLayers' pick).
+     * A scrub's still stays until none is left: the main player's frame alone ended it, and a layer above still showed
+     * its frame from before the scrub – for 2 s, until its pick gave up (measured on the vivo, 4K APV in both layers).
+     */
+    val layersPicking = androidx.compose.runtime.mutableStateMapOf<String, Long>()
+    /** The upper layers' players on the screen now (by name): whether each has its picture for the playhead (UpperLayers). */
+    val layersReady = HashMap<String, () -> Boolean>()
     /**
      * While scrubbing, the timeline time of the picture the monitor shows when it is behind the playhead (its still for
      * the new place not decoded yet); null = the playhead's. The titles and captions over the picture follow it – drawn
@@ -657,6 +732,15 @@ class EditorState(initial: List<Clip> = initialClips()) {
     var pictureAt by mutableStateOf<Float?>(null)
     /** The scrub preview draws a picture of its own over the player's (then the picture's time is its to tell). */
     var previewCovers = false
+    internal var scrubFinger by mutableStateOf(false)
+    internal val dragSeeks = HashMap<String, (Double) -> Unit>()
+    internal val dragSurfaces = HashMap<String, (Double) -> ((Long) -> Boolean)?>()
+    /** Null when invisible at this target, otherwise whether its texture has caught up. */
+    internal val dragLayers = HashMap<String, (Double) -> Boolean?>()
+    internal val layerFilmUs = HashMap<String, (Long, Double) -> Long?>()
+    internal var playerScrub by mutableStateOf(false)
+    internal var dragTarget by mutableStateOf<Double?>(null)
+    internal var hidePlayer by mutableStateOf(false)
     /** While a clip edge is trimmed: the frame at the edit point (source time), as in other editing programs. */
     var trimView by mutableStateOf<TrimView?>(null)
     /** Each audio clip's level and its keyframes (the volume line on the clips). */
@@ -718,6 +802,10 @@ class EditorState(initial: List<Clip> = initialClips()) {
      * page's tool row step aside, so the field lies above the keyboard with the picture in view.
      */
     var typingInPanel by mutableStateOf(false)
+    // Transient space required above a lowered editor panel, including its seek strip.
+    internal var placementView by mutableStateOf<PlacementView?>(null)
+    var panelReserve by mutableStateOf<Float?>(null)
+    var graphExpanded by mutableStateOf(false)
     /** The next source opened shows its text first (opened from the media panel's text-based editing). */
     var sourceInText by mutableStateOf(false)
     /** The platform whose safe zones are drawn over the preview (a SafeZones.Platform key; null = none) – saved with the project. */
@@ -742,6 +830,24 @@ class EditorState(initial: List<Clip> = initialClips()) {
     var freshCaption by mutableStateOf<Long?>(null)
     /** The caption track the overview's style applies to, when there are several (see captionStyleTrack). */
     var captionTrack by mutableStateOf<Long?>(null)
+    /** Counts the caption files imported (the captions sheet goes on to the new track, [captionTrack]). */
+    var captionImports by mutableIntStateOf(0)
+    /**
+     * A sheet pinned to its content's height shows (the caption style; dp, the system bar under it not counted): the
+     * picture fits itself into the room above it.
+     */
+    var pinnedSheet by mutableStateOf<Float?>(null)
+    /** The caption style's Placement part shows for this caption track: its caption under the playhead is moved in the picture. */
+    var captionPlacing by mutableStateOf<Long?>(null)
+    /** The platform the captions were last fitted to here (its clear area is the one outlined while they are placed). */
+    var captionFitZone by mutableStateOf<String?>(null)
+    /**
+     * A phone held sideways: a sheet lies over the timeline on the right, not over the picture (the caption style – what
+     * it changes shows in the picture). The editor then keeps the timeline's column wide enough for it.
+     */
+    var sheetOverTimeline by mutableStateOf(false)
+    /** Where the timeline's column starts when the phone is held sideways (px from the left), once the editor has laid it out. */
+    var timelineLeftPx by mutableStateOf<Float?>(null)
     /** Add › Title being made: the text typed first, then its look (kept if the sheet closes; cleared when added). */
     val titleDraft = TitleDraft()
     /** Add › Captions › Write: the line being typed (kept if the sheet closes). */
@@ -867,19 +973,35 @@ class EditorState(initial: List<Clip> = initialClips()) {
     }
 
     /** Two clips on the same track that meet (left ends where right starts). */
-    fun cutPairs(): List<Pair<Clip, Clip>> {
+    fun cutPairs(): List<Pair<Clip, Clip>> = adjacentCuts
+    // Drawing the playhead must not rebuild track groups or sort clips.
+    internal val clipsById by androidx.compose.runtime.derivedStateOf { clips.associateBy { it.id } }
+    private val adjacentCuts by androidx.compose.runtime.derivedStateOf {
+        val excluded = removing.toHashSet()
         val out = ArrayList<Pair<Clip, Clip>>()
-        for ((_, list) in clips.filter { it.id !in removing }.groupBy { it.track }) {
+        for ((_, list) in clips.filter { it.id !in excluded }.groupBy { it.track }) {
             val sorted = list.sortedBy { it.start }
             for (i in 0 until sorted.size - 1) if (abs(sorted[i].end - sorted[i + 1].start) < 0.02f) out += sorted[i] to sorted[i + 1]
         }
-        return out
+        out.toList()
     }
 
-    /** Two video clips meet somewhere without a transition between them (the timeline shows a + on that edit point). */
-    fun hasBareVideoCut(): Boolean = cutPairs().any { (l, r) ->
-        l.kind.track == TrackKind.VIDEO && transitions.none { it.track == l.track && it.anchor == 0 && abs(it.cut - r.start) < 0.02f }
+    /** Keep the same strict tolerance as transition hit testing. */
+    internal val bareVideoCuts by androidx.compose.runtime.derivedStateOf {
+        val cuts = transitions.filter { it.anchor == 0 }.groupBy({ it.track }, { it.cut })
+            .mapValues { it.value.sorted() }
+        cutPairs().filter { (l, r) ->
+            if (l.kind.track != TrackKind.VIDEO) return@filter false
+            val times = cuts[l.track] ?: return@filter true
+            val index = times.binarySearch(r.start)
+            if (index >= 0) return@filter false
+            val i = -index - 1
+            (i == 0 || abs(times[i - 1] - r.start) >= 0.02f) &&
+                (i == times.size || abs(times[i] - r.start) >= 0.02f)
+        }
     }
+
+    fun hasBareVideoCut(): Boolean = bareVideoCuts.isNotEmpty()
 
     /** Several selected clips (lasso). Empty = normal selection via [selected]. */
     var multi by mutableStateOf<Set<Long>>(emptySet())
@@ -1085,6 +1207,9 @@ class EditorState(initial: List<Clip> = initialClips()) {
 
     /** Move the whole group (selected clips and captions) [dt] seconds – one undo step. */
     fun moveGroup(dt: Float, insert: Boolean) {
+        // (magnetic: the captions hang on the clips and go with them, whichever was taken hold of – an ordinary move wrote
+        // over the clips it landed on)
+        if (magnetic && clips.any { it.id in multi }) { magMoveBlock(multi, dt, multiCaptions); return }
         val caps = multiCaptions.filter { id -> captions.any { it.id == id } }
         if (caps.isEmpty()) { moveMarked(dt, insert); return }
         val list = clips.filter { it.id in multi && !locked(it.track) }
@@ -1204,6 +1329,8 @@ class EditorState(initial: List<Clip> = initialClips()) {
 
     /** A change outside the engine as an undo step. The redo steps (the engine's too) no longer apply. */
     fun recordSide(label: String, undo: () -> Unit, redo: () -> Unit) {
+        // a change still resting is older than this one: its step first (it went on top and was undone first)
+        if (!settling) settle()
         side.addLast(SideStep(engineTop(), label, undo, redo))
         if (side.size > 200) side.removeFirst()
         sideRedo.clear()
@@ -1227,15 +1354,25 @@ class EditorState(initial: List<Clip> = initialClips()) {
      * put in was filled.)
      */
     private val stepSides = HashMap<Long, Pair<() -> Unit, () -> Unit>>()
+    /** [linkToStep] for the timeline step just made (the local timeline's: the engine's are linked by the controller). */
+    fun linkToLastStep(undo: () -> Unit, redo: () -> Unit) { engineTop().takeIf { it != 0L }?.let { linkToStep(it, undo, redo) } }
+
     fun linkToStep(step: Long, undo: () -> Unit, redo: () -> Unit) {
         stepSides[step] = undo to redo
         if (stepSides.size > 200) stepSides.keys.minOrNull()?.let { stepSides.remove(it) }
     }
 
+    /** As [linkToStep], beside what the step already takes with it. */
+    fun alsoToStep(step: Long, undo: () -> Unit, redo: () -> Unit) {
+        val had = stepSides[step]
+        if (had == null) linkToStep(step, undo, redo)
+        else linkToStep(step, { undo(); had.first() }, { had.second(); redo() })
+    }
+
     private var nextId = 1000L
     fun newId() = nextId++
 
-    val projectEnd: Float get() = clips.maxOfOrNull { it.end } ?: 0f
+    val projectEnd: Float get() = maxOf(clips.maxOfOrNull { it.end } ?: 0f, captions.maxOfOrNull { it.end } ?: 0f)
 
     fun commit(newClips: List<Clip>) {
         undoStack.addLast(clips)
@@ -1248,8 +1385,20 @@ class EditorState(initial: List<Clip> = initialClips()) {
         syncCounts()
     }
 
+    /**
+     * A change shown but not yet made an undo step (the timeline look becomes one after a rest): made one now, before
+     * Undo or Redo – Undo took the edit before it and kept the change.
+     */
+    var settlePending: (() -> Unit)? = null
+    private var settling = false
+    private fun settle() { if (settling) return; settling = true; try { settlePending?.invoke() } finally { settling = false } }
+
+    /** Such a change is shown now: Undo is there for it (the button was off until it rested, with no step before it). */
+    var pendingChange by mutableStateOf(false)
+
     /** Undo the latest – a color step or a timeline step, in the order they were done. */
     fun undo(): Boolean {
+        settle()
         val s = side.lastOrNull()
         if (s != null && (!engineCanUndo() || s.anchor >= engineTop())) {
             side.removeLast()
@@ -1273,7 +1422,9 @@ class EditorState(initial: List<Clip> = initialClips()) {
         }
         if (usesEngine) return false
         val prev = undoStack.removeLastOrNull() ?: return false
-        localRedoIds.addLast(localIds.removeLast())
+        val undone = localIds.removeLast()
+        localRedoIds.addLast(undone)
+        stepSides[undone]?.first?.invoke()
         redoStack.addLast(clips)
         clips = prev
         if (selected != null && clips.none { it.id == selected }) selected = null
@@ -1283,6 +1434,7 @@ class EditorState(initial: List<Clip> = initialClips()) {
     }
 
     fun redo(): Boolean {
+        settle()
         val s = sideRedo.lastOrNull()
         if (s != null && (!engineCanRedo() || s.anchor <= engineTop())) {
             sideRedo.removeLast()
@@ -1304,7 +1456,9 @@ class EditorState(initial: List<Clip> = initialClips()) {
         }
         if (usesEngine) return false
         val next = redoStack.removeLastOrNull() ?: return false
-        localIds.addLast(localRedoIds.removeLast())
+        val redone = localRedoIds.removeLast()
+        localIds.addLast(redone)
+        stepSides[redone]?.second?.invoke()
         undoStack.addLast(clips)
         clips = next
         if (selected != null && clips.none { it.id == selected }) selected = null
@@ -1433,6 +1587,9 @@ class EditorState(initial: List<Clip> = initialClips()) {
 
     /** Receives a new timeline from the engine and prepares the animations for what changed. */
     /** Older form (tests): only whether there is anything to undo/redo. */
+    /** Counts the edits that changed nothing (refused): the timeline then lets go of what the drag showed. */
+    var putBack by androidx.compose.runtime.mutableIntStateOf(0)
+
     fun applyEngine(next: List<Clip>, canUndo: Boolean, canRedo: Boolean) =
         applyEngine(next, if (canUndo) listOf(1L) else emptyList(), if (canRedo) listOf(2L) else emptyList(), engineSerial.coerceAtLeast(0))
 
@@ -1449,6 +1606,9 @@ class EditorState(initial: List<Clip> = initialClips()) {
         }
         clips = next
         engineDriven = true
+        // a change still waiting to become its step (the look's 500 ms rest) is older than this edit: its step goes
+        // under it (it went on top, and Undo took it before the edit made after it)
+        if (editSerial != engineSerial && engineSerial >= 0) settle()
         engineIds = undoIds
         engineRedoIds = redoIds
         // a new edit in the timeline: the color redo steps no longer apply
@@ -1649,10 +1809,10 @@ class EditorState(initial: List<Clip> = initialClips()) {
      * being moved or trimmed and the linked partners that follow it – their edges are where its own were, so
      * snapping to them undid a short trim.
      */
-    fun snapCandidates(exclude: Set<Long> = emptySet()): List<Float> {
+    fun snapCandidates(exclude: Set<Long> = emptySet(), includePlayhead: Boolean = true): List<Float> {
         val out = ArrayList<Float>()
         out += 0f
-        out += playhead
+        if (includePlayhead) out += playhead
         out += markers
         for (c in clips) if (c.id !in exclude && c.id !in removing) { out += c.start; out += c.end }
         return out
