@@ -263,7 +263,9 @@ fun ExportOptions(
     // (keeping HDR keeps the first HDR clip's transfer: the phone must encode that one, not just some HDR)
     val keepsTransfer = caps.keeps(hdrPq) != se.gendut.klipp.engine.Support.NO
     Chips {
-        Choice("SDR · Rec.709", !plan.hdr && !plan.hlg, true, "exp:sdr") { onChange(s.copy(hdr = false, hlg = false)) }
+        // Klipp Lab: SDR clears Dolby Vision too - with Klipp's HDR format row hidden nothing else did, and an SDR pick after a
+        // Dolby Vision export stayed Dolby Vision ("H.264 10-bit · Dolby Vision")
+        Choice("SDR · Rec.709", !plan.hdr && !plan.hlg, true, "exp:sdr") { onChange(s.copy(hdr = false, hlg = false, dolby = false)) }
         // Klipp Lab: Dolby Vision as options of their own, one tap each (Klipp's "HDR format" row below isn't shown)
         val dv = se.gendut.klipp.engine.EncoderCaps.dolbyVisionSupported
         Choice(stringResource(R.string.exportui_hdr_keep), plan.hdr && !plan.effective.dolby, hdrPossible && hdrBlocked == null && keepsTransfer, "exp:hdr") { onChange(s.copy(hdr = true, hlg = false, dolby = false, codec = MimeTypes.VIDEO_H265)) }

@@ -568,6 +568,9 @@ private fun KlippAppContent(
         val inUse = gradesInUse(c.snapshot, gs.grades)
         val graded = inUse.any { !it.isNeutral } || !lookOf(grade).isNeutral
         val st = (if (graded) settings.copy(hdr = false) else settings).let { if (it.hlg && !hlgReadyOf(inUse, lookOf(grade))) it.copy(hlg = false) else it }
+            // Klipp Lab: Dolby Vision only with HDR or HLG - a Dolby Vision choice left saved under SDR showed "10-bit · Dolby
+            // Vision" on the export screen of an SDR export (the plan made it SDR; this summary reads these settings)
+            .let { if (it.dolby && !it.hdr && !it.hlg) it.copy(dolby = false) else it }
         // a ProRes clip that couldn't be converted can't be exported (nothing decodes it): said, nothing started
         val snap = if (st.soundOnly) se.gendut.klipp.engine.soundExportSnapshot(c.snapshot, mixMaster(mix)) else c.snapshot
         // APV the phone can't decode, without a playable copy: nothing started (it failed late, at 88 %) – asked again

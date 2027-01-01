@@ -31,6 +31,8 @@ From this fork:
   the screen) and is easier to catch. Klipp 0.23.0-alpha.17 capped the picture at its full-width height, where
   a 16:9 picture starts, so the grip did nothing. The clip sheet keeps Klipp's cap. Tested: a 16:9 project,
   the picture dragged taller and shorter.
+- Export screen: after a Dolby Vision export, an SDR export showed "10-bit · Dolby Vision" on the export
+  screen, though the file was SDR (8-bit, Rec.709). SDR now turns the saved Dolby Vision choice off.
 
 ## 0.23.0-alpha.17-17u.1
 
