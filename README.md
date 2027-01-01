@@ -42,7 +42,7 @@ Its focus: **log video, RAW video and HDR** from phone cameras, graded and expor
 - 🎥 **Movement presets** Punch-in and Shake, beside Klipp's Zoom in / out - ordinary keyframes, still editable
 - 🖐️ **Drag to reframe** a filling clip on the monitor: it stops at the frame's edge for good, so no black shows (Klipp's lets go when pushed on)
 - ⏱️ **Standard frame rates** for phone clips (58.6 → 60)
-- 📤 **Export screen** with progress, time left and speed, the screen kept on while exporting · clip count on the edit page
+- 📤 **Export screen** with progress, time left and speed, the screen kept on while exporting · clip count on the edit page · exports with several 4K APV layers at once (a split screen) no longer run out of memory
 - 🌗 **Titles in HDR exports** that keep HDR (Keep source HDR, Dolby Vision · keep HDR): titles and captions at 400 nits (at the 203-nit reference white they read as grey beside the clips' highlights), and an empty stretch on a layer in HDR black, so the export doesn't stop. In Klipp too since 0.23.0-alpha.17, its own version after Klipp Lab's (#25)
 - 📥 **Import:** delete files from the phone, a picture on ProRes and CineForm cards, tags on the cards (the log curve the file names, Xiaomi's LOG or Rawr's, HLG / PQ, DOLBY VISION, 10-BIT, the codec, LOG? for a MotionCam pair Klipp doesn't read) and a Log chip · ℹ️ **Clip details** (ⓘ): the last picked clip's specs - video or RAW (.mcraw, .rraw, DNG, .CRAW) - with HDR10's mastering display, MaxCLL and MaxFALL, and a Dolby Vision clip's brightness in nits from its own metadata. Tags and Clip details in Klipp too since 0.23.0-alpha.17 (#23)
 - 🎬 **Blackmagic Camera MOV** files open (Android refused their empty metadata fields) · **iPhone spatial audio** (APAC), which Android can't decode, is left off the timeline instead of coming in as a silent clip (in Klipp too since 0.23.0-alpha.16, #20, #21)
@@ -54,7 +54,7 @@ Its focus: **log video, RAW video and HDR** from phone cameras, graded and expor
 
 - 📖 **Guide** in Settings → Help: what to do with each kind of file, step by step
 - 💾 **Storage page:** what the app keeps on the phone, with a Clear for each kind
-- 🖥️ **Full screen**, three interface sizes, resizable picture in landscape
+- 🖥️ **Full screen**, three interface sizes, resizable picture in landscape, and a taller picture in portrait (the grip, up to 55 % of the screen)
 - 📋 **Share log** in Settings → About: the app's log saved to Download/Klipp Lab and shared, to send with a bug report
 
 <details open>

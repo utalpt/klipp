@@ -9,6 +9,29 @@ The fork's priority: log video, above all from George's camera mods for the Xiao
 other log profiles, HLG out); their Dolby Vision video next. All while staying a general video editor for any phone
 and any footage.
 
+## 0.23.0-alpha.17-17u.2
+
+Based on Klipp 0.23.0-alpha.17, as 17u.1.
+Everything below was tested on a Xiaomi 17 Ultra.
+
+From this fork:
+
+- Export with several 4K APV clips on screen at once (a split screen over a clip): the app ran out of memory
+  right after the export started and closed. Each clip's reader always read half a second ahead, about 110 MB
+  of APV, and four at once filled the app's 512 MB. A reader of pictures only now stops at 32 MB once it holds
+  0.15 s, and every reader waits while the memory is three quarters full. Tested: a 1 min 30 s 4K Dolby Vision
+  export with four APV clips at once - memory peaked at about 270 MB (before: 500 MB and a crash).
+- Export sound: a clip whose sound is prepared first (the "starts late or has gaps" notice) could go silent
+  partway through the export. The reading of a 6 GB APV file once stopped at 14.5 s of 26 s, and the rest was
+  filled with silence while the preview played another, whole copy. A reading that stops early is now an
+  error: the sound is prepared again (the export tries once more) or the export says so. All prepared sound is
+  made again once after updating. Tested: the same export, with its sound to the end (measured second by
+  second).
+- Picture height in portrait: the grip under the player makes a landscape picture taller again (up to 55 % of
+  the screen) and is easier to catch. Klipp 0.23.0-alpha.17 capped the picture at its full-width height, where
+  a 16:9 picture starts, so the grip did nothing. The clip sheet keeps Klipp's cap. Tested: a 16:9 project,
+  the picture dragged taller and shorter.
+
 ## 0.23.0-alpha.17-17u.1
 
 Based on Klipp 0.23.0-alpha.17 (see Klipp's changelog: among them fixes from a five-phone trial, steadier

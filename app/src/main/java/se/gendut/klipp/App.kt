@@ -138,7 +138,9 @@ internal fun previewLimits(
     // Keep the header, tabs, scrubber and first controls accessible. Both transport
     // arrangements consume the same total space (the picture takes over both rows).
     val panelLimit = if (inspecting) available - extra - 28.dp - 258.dp else height
-    val ceiling = minOf(height * 0.55f, maxByWidth, panelLimit).coerceAtLeast(MIN_MONITOR_H)
+    // Klipp Lab: up to 55 % of the screen as before - capped at the picture's width-fit height, a landscape picture (16:9 in
+    // a portrait window) starts at that cap and the grip could not make the picture taller; the cap stays for the clip sheet
+    val ceiling = minOf(height * 0.55f, if (inspecting) maxByWidth else height, panelLimit).coerceAtLeast(MIN_MONITOR_H)
     val railLimit = (inner - SIDE_TRANSPORT_MIN * 2) / aspect + 4.dp - extra
     val beside = inspecting && canUseSides && aspect < 1f &&
         railLimit >= minOf(ceiling, defaultPreviewHeight(width, height, aspect))
@@ -2265,7 +2267,8 @@ private fun MonitorHandle(inspecting: Boolean, onDrag: (Float) -> Unit, onEnd: (
     val end by rememberUpdatedState(onEnd)
     val reset by rememberUpdatedState(onReset)
     Box(
-        Modifier.fillMaxWidth().height(if (inspecting) 28.dp else 14.dp)
+        // Klipp Lab: 20 dp, easier to catch under the transport (it was 14)
+        Modifier.fillMaxWidth().height(if (inspecting) 28.dp else 20.dp)
             .pointerInput(Unit) { detectVerticalDragGestures(onDragEnd = { end() }, onDragCancel = { end() }) { ch, dy -> ch.consume(); drag(dy) } }
             .pointerInput(Unit) { detectTapGestures(onDoubleTap = { reset() }) }
             .testTag("monitorHandle"),
